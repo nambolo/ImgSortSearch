@@ -184,3 +184,20 @@ def test_dubletten_behalten_muss_noch_da_sein(zustand, heim):
     r = c.post("/api/dubletten/bereinigen", json={"quarantaene": str(heim / "qu"),
                                                    "gruppen": [{"behalten": [99999], "weg": [weg]}]})
     assert r.status_code == 400 and (q / "a.jpg").exists()
+
+
+def test_vorschau_erkennt_gleiche_bilder_im_selben_lauf(tmp_path):
+    # Zwei gleiche Dateien mit gleichem Namen aus verschiedenen Ordnern: die Vorschau muss
+    # dasselbe melden wie der echte Lauf (1 kopiert, 1 schon vorhanden), nicht 2 geplant.
+    for o in ("a", "b"):
+        (tmp_path / o).mkdir()
+        (tmp_path / o / "IMG.jpg").write_bytes(b"gleich")
+    (tmp_path / "c").mkdir()
+    (tmp_path / "c" / "IMG.jpg").write_bytes(b"anders")
+    auftraege = [sortieren.Auftrag(pfad=tmp_path / o / "IMG.jpg", kategorie="Privat", datum=None, kamera="",
+                                   tags=[], personen=[]) for o in ("a", "b", "c")]
+    s = {"modus": "kopieren", "ziel": str(tmp_path / "z"), "tags": "keine"}
+    vorschau = sortieren.ausfuehren(auftraege, s, tmp_path / "p")
+    echt = sortieren.ausfuehren(auftraege, s, tmp_path / "p", echt=True)
+    assert vorschau["zaehler"] == echt["zaehler"]
+    assert echt["zaehler"]["ok"] == 2 and echt["zaehler"]["duplikat"] == 1

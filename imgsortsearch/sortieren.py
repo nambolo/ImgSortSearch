@@ -79,10 +79,13 @@ def _gleich(a: Path, b: Path) -> bool:
     return a.stat().st_size == b.stat().st_size and _hash(a) == _hash(b)
 
 
-def _freier_pfad(ziel: Path, quelle: Path, belegt: set) -> tuple[Path, bool]:
+def _freier_pfad(ziel: Path, quelle: Path, belegt: dict) -> tuple[Path, bool]:
+    """Freier Zielpfad und ob dort schon dasselbe Bild liegt. ``belegt``: in diesem Lauf vergebene Ziele
+    -> ihre Quelle. So erkennt auch die Vorschau (die nichts kopiert) gleiche Bilder innerhalb des Laufs."""
     kandidat, n = ziel, 1
     while kandidat in belegt or kandidat.exists():
-        if kandidat.exists() and kandidat != quelle and _gleich(kandidat, quelle):
+        vorhanden = kandidat if kandidat.exists() else belegt.get(kandidat)
+        if kandidat != quelle and vorhanden != quelle and _gleich(vorhanden, quelle):
             return kandidat, True
         if kandidat == quelle:
             return kandidat, False
@@ -274,7 +277,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     if tags_modus == "einbetten" and not shutil.which("exiftool"):
         raise ValueError("Für eingebettete Tags wird exiftool gebraucht. Alternative: XMP-Datei daneben.")
 
-    belegt: set[Path] = set()
+    belegt: dict[Path, Path] = {}
     kopierte_xmp: set[Path] = set()
     eigene_sicherungen = _eigene_sicherungen(protokoll_ordner) if echt and tags_modus == "einbetten" else set()
     zaehler = {"ok": 0, "duplikat": 0, "fehlt": 0, "fehler": 0, "unveraendert": 0}
@@ -309,7 +312,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 zaehler["duplikat"] += 1
                 vorschau.append({"von": str(a.pfad), "nach": str(neu), "art": "duplikat"})
                 continue
-            belegt.add(neu)
+            belegt[neu] = a.pfad
             if neu == a.pfad and tags_modus == "keine":
                 zaehler["unveraendert"] += 1
                 continue

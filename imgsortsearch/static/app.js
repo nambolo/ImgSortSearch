@@ -339,6 +339,7 @@ function filterEntfernen() {
 
 function groesseText(n) {
   n = n || 0;
+  if (!n) return "0 KB";  // nichts (z. B. nichts angezeigt) nicht als „1 KB“ zeigen
   if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024)).toLocaleString("de")} KB`;
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toLocaleString("de", { maximumFractionDigits: 1 })} GB`;
   return `${(n / 1048576).toLocaleString("de", { maximumFractionDigits: 1 })} MB`;
@@ -1140,19 +1141,19 @@ $("#s-ausfuehren").onclick = async () => {
 async function ladeProtokolle() {
   const r = await api("/api/protokolle");
   $("#protokolle").innerHTML = r.protokolle.length ? r.protokolle.map((p) =>
-    `<div class="protokoll ${p.rueckgaengig ? "zurueck" : ""}"><div><b>${esc(datumText(p.zeit))}</b><br><span class="hinweis">${esc(p.beschreibung)}</span></div>
+    `<div class="protokoll ${p.rueckgaengig ? "zurueck" : ""}"><div><b>${esc(datumText(p.zeit))}</b><br><span class="hinweis">${esc(p.beschreibung.replace(/\b1 Dateien$/, "1 Datei"))}</span></div>
       ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
     : `<div class="hinweis">Noch keine Läufe.</div>`;
   $$("#protokolle [data-p]").forEach((b) => b.onclick = async () => {
     try {
       const v = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig`, { method: "POST" });
       const probleme = v.probleme || [];
-      const ok = await frage("Lauf rückgängig machen?", `${v.anzahl} Schritte werden zurückgenommen.${probleme.length ? `<br><br>${probleme.length} Einträge werden übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
+      const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length} Einträge werden übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
       if (!ok) return;
       b.disabled = true;  // kein doppelter Klick während des Laufs
       await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" });
       toast("Rückgängig gemacht");
-      if (/^Dubletten/.test(b.dataset.art || "")) {
+      if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "")) {
         // aussortierte Bilder wurden aus dem Index genommen: zurückgelegt nimmt der Index sie wieder auf
         await api("/api/index/start", { method: "POST" }).catch(() => {});
         toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
@@ -1447,6 +1448,11 @@ async function dubBereinigen(gruppen) {
     toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
     if (r.fehler.length) await frage("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
     await ladeDubletten();
+    if ($("#d-filter").value === "ordner" && !D.ordnerWeg.size) {
+      // die gewählten Ordner sind jetzt sauber: sonst bliebe nur „Keine Gruppen in gewählten Ordnern“ stehen
+      $("#d-filter").value = "";
+      zeichneDubletten();
+    }
     // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet
     if (S.bildSuche) {
       const weg = new Set(r.erledigt);

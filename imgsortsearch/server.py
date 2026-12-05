@@ -104,6 +104,11 @@ class Zustand:
         personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
 
 
+def _dateien(n: int) -> str:
+    """Anzahl für die Beschreibung eines Laufs: „1 Datei“, „2 Dateien“."""
+    return "1 Datei" if n == 1 else f"{n} Dateien"
+
+
 def erstelle_app(z: Zustand | None = None) -> FastAPI:
     z = z or Zustand()
     app = FastAPI(title="ImgSortSearch")
@@ -965,7 +970,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     with z.db.verbindung() as v:
                         v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                                   (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
-                                   f"{s['modus']}, {erg['zaehler']['ok']} Dateien"
+                                   f"{s['modus']}, {_dateien(erg['zaehler']['ok'])}"
                                    + (", umbenannt" if s.get("umbenennen") else "")))
                 erg.pop("pfad_aenderungen")
                 st["ergebnis"] = erg
@@ -1147,7 +1152,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             with z.db.verbindung() as v:
                 v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                           (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
-                           f"Dubletten aussortiert ({ort}), {len(erg['erledigt'])} Dateien"))
+                           f"Dubletten aussortiert ({ort}), {_dateien(len(erg['erledigt']))}"))
             erg["protokoll_id"] = z.db.eins("SELECT MAX(id) AS i FROM protokolle")["i"]
         bilder_entfernen(z.db, erg["erledigt"])  # Rückgängig legt sie zurück, der nächste Indexlauf nimmt sie auf
         # erledigte Gruppen aus der Liste nehmen (nicht verschobene Dateien bleiben in ihrer Gruppe sichtbar)
@@ -1266,7 +1271,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             with z.db.verbindung() as v:
                 v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                           (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
-                           f"Kaputte Dateien aussortiert ({ort}), {len(erg['erledigt'])} Dateien"))
+                           f"Kaputte Dateien aussortiert ({ort}), {_dateien(len(erg['erledigt']))}"))
             erg["protokoll_id"] = z.db.eins("SELECT MAX(id) AS i FROM protokolle")["i"]
         bilder_entfernen(z.db, erg["erledigt"])
         return erg
@@ -1299,7 +1304,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             with z.db.verbindung() as v:
                 v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                           (str(prot), datetime.now().isoformat(timespec="seconds"),
-                           f"Kaputte Bilder gerettet (Kopien), {len(gerettet)} Dateien"))
+                           f"Kaputte Bilder gerettet (Kopien), {_dateien(len(gerettet))}"))
         else:
             prot.unlink(missing_ok=True)
         return {"gerettet": gerettet, "fehler": fehler[:100]}
