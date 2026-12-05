@@ -180,3 +180,21 @@ def test_papierkorb_xmp_scheitert_bild_zaehlt_trotzdem(dub, heim, monkeypatch, z
     assert r["erledigt"] == [kopie["id"]] and r["fehler"]
     assert not zustand.db.eins("SELECT 1 FROM bilder WHERE id=?", (kopie["id"],))
     assert Path(kopie["pfad"] + ".xmp").is_file()
+
+
+@pytest.mark.skipif(not shutil.which("exiftool"), reason="exiftool fehlt")
+def test_rueckgaengig_einbetten_ueberschreibt_keine_bearbeitung(tmp_path):
+    """Tags eingebettet, danach das Bild bearbeitet: Rückgängig darf die Bearbeitung nicht mit dem
+    alten Stand überschreiben."""
+    from imgsortsearch import sortieren
+    a = foto(tmp_path / "q" / "a.jpg", 1)
+    b = foto(tmp_path / "q" / "b.jpg", 2)
+    vorher_b = sha(b)
+    erg = sortieren.ausfuehren([_auftrag(a), _auftrag(b)], {"modus": "nur_taggen", "tags": "einbetten"},
+                               tmp_path / "prot", echt=True)
+    assert erg["zaehler"]["ok"] == 2, erg["fehler"]
+    foto(a, 50)  # a nach dem Taggen bearbeitet
+    bearbeitet = sha(a)
+    u = sortieren.rueckgaengig(Path(erg["protokoll"]), echt=True)
+    assert sha(a) == bearbeitet and u["probleme"]
+    assert sha(b) == vorher_b  # unverändertes Bild: wie vorher

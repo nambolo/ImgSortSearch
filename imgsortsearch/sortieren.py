@@ -382,7 +382,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     _einbetten(neu, a, sicherung, exif)
                     if sicherung:
                         schreibe({"op": "eingebettet", "ziel": str(neu), "sicherung": str(neu) + "_original",
-                                  "sicherung_stand": _stand(Path(str(neu) + "_original")), "bild_id": a.bild_id})
+                                  "sicherung_stand": _stand(Path(str(neu) + "_original")), "bild_id": a.bild_id,
+                                  "stand": _stand(neu)})
                         # Dateigröße hat sich geändert: Index nachführen, sonst wird neu analysiert
                         pfad_aenderungen.append((a.bild_id, str(neu), str(neu)))
                 for x in neue_dateien:
@@ -456,7 +457,11 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                         ziel.unlink()
             elif op == "eingebettet":
                 sicherung = Path(e["sicherung"])
-                if sicherung.exists():
+                if sicherung.exists() and ziel.exists() and e.get("stand") and _stand(ziel) != e["stand"]:
+                    # seit dem Lauf bearbeitet: nicht mit dem alten Stand überschreiben, beide bleiben
+                    probleme.append(f"Übersprungen (seit dem Lauf verändert, bleibt erhalten; "
+                                    f"Fassung vor dem Lauf: {sicherung}): {ziel}")
+                elif sicherung.exists():  # fehlt sie, hat ein späterer Lauf sie beim Rückgängig verbraucht
                     schritte.append(f"Metadaten wiederherstellen: {ziel}")
                     if echt:
                         sicherung.replace(ziel)
