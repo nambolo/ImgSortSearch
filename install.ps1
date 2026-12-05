@@ -256,13 +256,21 @@ Pruefe "Paketinstallation"
 # Download-Zwischenspeicher leeren: die Pakete sind in die Umgebung kopiert (UV_LINK_MODE=copy),
 # im Zwischenspeicher laegen sie sonst ein zweites Mal (mehrere GB). Bei einem Update werden nur
 # neue oder geaenderte Pakete erneut geladen.
+# Achtung PowerShell 5.1: "2>$null" bei einem Programm, das auf stderr schreibt (uv meldet dort
+# "Clearing cache at ..."), bricht mit "Stop" ab. Daher hier "Continue" und den Fehlercode pruefen.
+$eap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
-    & $uv cache clean 2>$null | Out-Null
+    & $uv cache clean --quiet 2>&1 | Out-Null
+    $uvCode = $LASTEXITCODE
     $pipCache = Join-Path $Umg "cache\pip"
     if (Test-Path $pipCache) { Remove-Item -Recurse -Force $pipCache -ErrorAction SilentlyContinue }
-    Write-Host "Download-Zwischenspeicher geleert."
+    if ($uvCode -eq 0) { Write-Host "Download-Zwischenspeicher geleert." }
+    else { Write-Host "Download-Zwischenspeicher nicht ganz geleert (uv-Fehlercode $uvCode). Das Programm laeuft trotzdem." -ForegroundColor DarkGray }
 } catch {
-    Write-Warning "Download-Zwischenspeicher konnte nicht geleert werden ($_). Das Programm laeuft trotzdem."
+    Write-Host "Download-Zwischenspeicher nicht ganz geleert ($_). Das Programm laeuft trotzdem." -ForegroundColor DarkGray
+} finally {
+    $ErrorActionPreference = $eap
 }
 
 Schritt "5/6  exiftool laden"
