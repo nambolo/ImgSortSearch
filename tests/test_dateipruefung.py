@@ -220,6 +220,11 @@ def test_ablauf_finden_retten_aussortieren_rueckgaengig(kaputt, heim, zustand):
     assert len(r["gerettet"]) == 1 and not r["fehler"]
     assert (q / "urlaub" / "IMG_0001_repariert.jpg").is_file()
     assert sha(q / "urlaub" / "IMG_0001.jpg") == vorher
+    # nach dem nächsten Indexlauf gilt die Rettungskopie (nur der lesbare Teil) nicht als heile Fassung
+    c.post("/api/index/start")
+    warte(lambda: not c.get("/api/status").json()["index"]["laeuft"])
+    a2 = next(f for f in c.get("/api/dateipruefung").json()["dateien"] if f["name"] == "IMG_0001.jpg")
+    assert a2["ersatz"]["name"] == "IMG_0001.jpg" and "sicherung" in a2["ersatz"]["ordner"]
     # nur auffällige Dateien lassen sich retten oder aussortieren
     gut_id = zustand.db.eins("SELECT id FROM bilder WHERE pfad=?", (str(q / "gut.jpg"),))["id"]
     assert c.post("/api/dateipruefung/aussortieren", json={"ids": [gut_id]}).status_code == 400

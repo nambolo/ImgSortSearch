@@ -27,7 +27,7 @@ function toast(text, fehler = false) {
 }
 
 // Liefert true (Ja), false (Abbrechen) oder "drittes", wenn ein dritter Knopf angegeben ist
-function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "") {
+function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "", nurOk = false) {
   return new Promise((ok) => {
     $("#dialog-titel").textContent = titel;
     $("#dialog-text").innerHTML = html;
@@ -36,9 +36,11 @@ function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "") {
     $("#dialog-drittes").hidden = !drittesText;
     $("#dialog-viertes").textContent = viertesText;
     $("#dialog-viertes").hidden = !viertesText;
+    $("#dialog-nein").hidden = !!nurOk;
     $("#dialog").hidden = false;
     const fertig = (w) => {
       $("#dialog").hidden = true;
+      $("#dialog-nein").hidden = false;
       $("#dialog-ja").onclick = $("#dialog-nein").onclick = $("#dialog-drittes").onclick = $("#dialog-viertes").onclick = null;
       ok(w);
     };
@@ -49,6 +51,9 @@ function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "") {
     $("#dialog-viertes").onclick = () => fertig("viertes");
   });
 }
+
+/* Nur eine Mitteilung: ohne „Abbrechen“, es gibt nichts abzubrechen */
+function mitteilung(titel, html) { return frage(titel, html, "OK", "", "", true); }
 
 const S = {
   einst: null, kategorien: [], zusatz: [], farben: {},
@@ -1451,7 +1456,7 @@ async function dubBereinigen(gruppen) {
     const r = await api("/api/dubletten/bereinigen", { json: { ziel, quarantaene, gruppen: auftrag } });
     const m = r.erledigt.length;
     toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
-    if (r.fehler.length) await frage("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
     await ladeDubletten();
     if ($("#d-filter").value === "ordner" && !D.ordnerWeg.size) {
       // die gewählten Ordner sind jetzt sauber: sonst bliebe nur „Keine Gruppen in gewählten Ordnern“ stehen
@@ -1627,10 +1632,10 @@ async function kaputtRetten(ids) {
     const n = r.gerettet.length;
     if (n === 1 && !r.fehler.length) toast(`Gerettet als ${r.gerettet[0].ziel.split(/[\\/]/).pop()}`);
     else if (n) toast(`${n.toLocaleString("de")} Bilder als Kopie gerettet`);
-    if (r.fehler.length) await frage(n ? "Nicht alles ließ sich retten" : "Nichts zu retten", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
-    else if (n) await frage("Gerettet", `${n === 1 ? "Die Kopie liegt" : "Die Kopien liegen"} neben dem Original:<br>`
+    if (r.fehler.length) await mitteilung(n ? "Nicht alles ließ sich retten" : "Nichts zu retten", r.fehler.slice(0, 15).map(esc).join("<br>"));
+    else if (n) await mitteilung("Gerettet", `${n === 1 ? "Die Kopie liegt" : "Die Kopien liegen"} neben dem Original:<br>`
       + r.gerettet.slice(0, 10).map((g) => `<span class="hinweis">${esc(g.ziel)}</span>`).join("<br>")
-      + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`, "OK");
+      + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`);
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1638,7 +1643,7 @@ $("#k-retten").onclick = () => kaputtRetten(kaputtGewaehlt().filter((i) => kaput
   .then(() => {});
 $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
-  const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird" : "Dateien werden"} nicht mehr gemeldet, solange sie sich nicht ändern. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
+  const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
   try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); KD.wahl.clear(); ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
@@ -1660,7 +1665,7 @@ $("#k-aussortieren").onclick = async () => {
     const r = await api("/api/dateipruefung/aussortieren", { json: { ids, ziel, quarantaene } });
     const m = r.erledigt.length;
     toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
-    if (r.fehler.length) await frage("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
     suchen(false, true);

@@ -689,6 +689,10 @@ def _stamm(pfad: str) -> str:
     return s.strip()
 
 
+def _gerettet(pfad: str) -> bool:
+    return re.search(r"_(repariert|vorschau)(_\d+)?$", Path(pfad).stem.lower()) is not None
+
+
 def ersatz_finden(db: Datenbank, kaputte: list, kaputt_ids: set[int]) -> dict[int, dict]:
     """Intakte Fassung desselben Fotos im Index: gleicher Dateiname (ohne Kopie-Zusatz) und, wenn
     beide eine Aufnahmezeit der Kamera haben, dieselbe Aufnahmezeit; oder gleiche Aufnahmezeit und
@@ -699,7 +703,8 @@ def ersatz_finden(db: Datenbank, kaputte: list, kaputt_ids: set[int]) -> dict[in
     kandidaten_name: dict[str, list] = {}
     kandidaten_zeit: dict[str, list] = {}
     for b in db.abfrage("SELECT id, pfad, groesse, datum, datum_quelle, kamera, breite, hoehe FROM bilder"):
-        if b["id"] in kaputt_ids:
+        if b["id"] in kaputt_ids or _gerettet(b["pfad"]):
+            # eigene Rettungskopien (…_repariert, …_vorschau) sind nur der lesbare Teil, keine heile Fassung
             continue
         s = _stamm(b["pfad"])
         if s in stamm_gesucht:
