@@ -798,11 +798,12 @@ function farbeAus(kats, name) { const i = kats.findIndex((k) => k.name === name)
 $("#kat-neu").onclick = () => {
   const n = $("#neue-kat").value.trim();
   if (!n) return;
-  if (n === "Unklar" || themenDaten.kategorien.some((k) => k.name.toLowerCase() === n.toLowerCase())) { toast(`Die Kategorie „${n}“ gibt es schon.`, true); return; }
+  if (n.toLowerCase() === "unklar" || themenDaten.kategorien.some((k) => k.name.toLowerCase() === n.toLowerCase())) { toast(`Die Kategorie „${n}“ gibt es schon.`, true); return; }
   const neu = { name: n, farbe: FARBEN[themenDaten.kategorien.length % FARBEN.length] };
   if ($("#neue-kat-zusatz").checked) neu.zusatz = true;
   themenDaten.kategorien.push(neu);
   $("#neue-kat").value = "";
+  $("#neue-kat-zusatz").checked = false;
   themenAenderung();
   zeichneThemen();
 };
