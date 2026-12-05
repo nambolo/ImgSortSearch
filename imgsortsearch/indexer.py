@@ -278,6 +278,7 @@ def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> in
     zusatz = zusatz_kategorien(e.werte)
     # Themen, die auf eine Zusatzkategorie zeigen, vergeben sie automatisch (zusätzlich zur Hauptkategorie)
     thema_zusatz = {t["name"]: t["kategorie"] for t in e["themen"] if t.get("kategorie") in zusatz}
+    themen_namen = {t["name"] for t in e["themen"]}
     auswertung = {}
     if themen is not None and len(ids):
         for i, a in zip(ids, themen.auswerten(mat)):
@@ -287,9 +288,15 @@ def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> in
         d = dict(z)
         inh = auswertung.get(d["id"])
         erg = einordnen(d, inh, e.werte)
-        tags = ", ".join(inh["tags"]) if inh else d.get("tags") or ""
-        z_auto = ",".join(dict.fromkeys(thema_zusatz[t] for t in inh["tags"] if t in thema_zusatz)) if inh \
-            else d.get("zusatz_auto") or ""
+        if inh:
+            tags = ", ".join(inh["tags"])
+            z_auto = ",".join(dict.fromkeys(thema_zusatz[t] for t in inh["tags"] if t in thema_zusatz))
+        else:
+            # ohne Bildinhalt die bisherigen Themen behalten, aber keine gelöschten: die blieben sonst
+            # im Themenfilter und Suchtext stehen (z. B. nachdem alle Themen gelöscht wurden)
+            alt_tags = [t.strip() for t in (d.get("tags") or "").split(",") if t.strip()]
+            tags = ", ".join(t for t in alt_tags if t in themen_namen)
+            z_auto = (d.get("zusatz_auto") or "") if e["themen"] else ""
         updates.append((erg["kategorie"], erg["sicherheit"], erg["gruende"], tags, z_auto, d["id"]))
         if tags != (d.get("tags") or ""):
             tags_neu.append(d["id"])

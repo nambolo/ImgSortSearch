@@ -690,20 +690,24 @@ def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
     Groß-/Kleinschreibung und Umlaute egal ("Jürgen" = "jurgen"), Wortanfänge ab 3 Buchstaben
     reichen ("Marl" findet Marlena). Liefert (person_ids, übrige Wörter, alle Wörter exakt ein Name)."""
     from .datenbank import normalisiere
-    woerter = normalisiere(anfrage).split()
+    from .indexer import SATZZEICHEN
+    # Satzzeichen am Wortrand ("Anna," / „Anna“) gehören nicht zum Namen, wie bei der Textsuche
+    woerter = [w for w in (w.strip(SATZZEICHEN) for w in normalisiere(anfrage).split()) if w]
     if not woerter:
         return [], "", False
-    treffer, verbraucht, exakt = [], set(), set()
-    for z in db.abfrage("SELECT id, name FROM personen WHERE name IS NOT NULL"):
-        name = normalisiere(z["name"]).split()
+    personen = [(z["id"], normalisiere(z["name"]).split())
+                for z in db.abfrage("SELECT id, name FROM personen WHERE name IS NOT NULL")]
+    # Wörter, die bei irgendeiner Person ein ganzer Name sind: "Jan" meint dann Jan, nicht auch Jana und Janine
+    exakt = {i for i, w in enumerate(woerter) if any(w in name for _, name in personen)}
+    treffer, verbraucht = [], set()
+    for pid, name in personen:
         if not name:
             continue
         passend = {i for i, w in enumerate(woerter)
-                   if any(n == w or (len(w) >= 3 and n.startswith(w)) for n in name)}
+                   if w in name or (i not in exakt and len(w) >= 3 and any(n.startswith(w) for n in name))}
         if passend:
-            treffer.append(z["id"])
+            treffer.append(pid)
             verbraucht |= passend
-            exakt |= {i for i, w in enumerate(woerter) if w in name}
     rest = " ".join(w for i, w in enumerate(woerter) if i not in verbraucht)
     return treffer, rest, len(exakt) == len(woerter)
 
@@ -713,8 +717,9 @@ def bilder_mit_personen(db: Datenbank, person_ids: list[int]) -> list[int]:
 
 
 def aehnliche_gesichter(db: Datenbank, referenz: np.ndarray, schwelle: float = SUCH_SCHWELLE,
-                        limit: int = 2000) -> list[tuple[int, float]]:
-    """Bilder (bild_id, Ähnlichkeit), auf denen ein Gesicht der Referenz ähnelt. Beste zuerst."""
+                        limit: int | None = 2000) -> list[tuple[int, float]]:
+    """Bilder (bild_id, Ähnlichkeit), auf denen ein Gesicht der Referenz ähnelt. Beste zuerst.
+    ``limit=None``: alle über der Schwelle."""
     gids, bids, mat = db.gesicht_matrix(GESICHT_KENNUNG)
     if not len(gids) or mat.shape[1] != len(referenz):
         return []

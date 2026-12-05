@@ -351,7 +351,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not r or r["clip"] is None:
                 raise HTTPException(400, "Für dieses Bild gibt es noch keinen Bildvektor.")
             from .datenbank import blob_zu_vektor
-            rang = _vektor_rang(blob_zu_vektor(r["clip"]), schwelle=0.0, max_n=1000)
+            # mit Filtern weiter suchen, sonst blieben von den 1000 ähnlichsten kaum welche übrig
+            rang = _vektor_rang(blob_zu_vektor(r["clip"]), schwelle=0.0, max_n=1000 if wo == "1=1" else 10000)
         elif q.strip():
             rang = {}
             # Namen erkannter Personen: direkt über die Gesichter, egal welche Suchart eingestellt ist
@@ -500,7 +501,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         wo, par = bedingungen(kategorie, jahr, kamera, 0, thema, False, ort, bereich)
         # mit Filtern weiter suchen, sonst blieben von den 300 ähnlichsten kaum welche übrig
         rang = _vektor_rang(clip.bilder([img])[0], schwelle=0.0, max_n=300 if wo == "1=1" else 3000)
-        zeilen = _zeilen_mit_filter(rang, wo, par)[:300]
+        zeilen = _zeilen_mit_filter(rang, wo, par, max_n=300)
         return {"gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}
 
     @app.get("/api/bild/{bild_id}")
@@ -775,8 +776,22 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def personen_gruppieren():
         return personen.neu_gruppieren(z.db, z.e.werte)
 
+    def personen_pruefen(*ids) -> None:
+        """Gibt es diese Personen noch? Nach einem Neugruppieren (läuft nach jedem Indexlauf von selbst)
+        oder Zusammenführen kann die angezeigte Liste veraltet sein: dann eine verständliche Meldung
+        statt eines Serverfehlers oder einer Änderung, die still ins Leere geht."""
+        ids = {int(i) for i in ids}
+        if not ids:
+            return
+        da = {r["id"] for r in z.db.abfrage(
+            f"SELECT id FROM personen WHERE id IN ({','.join('?' * len(ids))})", list(ids))}
+        if ids - da:
+            raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
+                                     "neu laden und es noch einmal versuchen.")
+
     @app.post("/api/personen/{person_id}/name")
     def person_benennen(person_id: int, daten: dict = Body(...)):
+        personen_pruefen(person_id)
         return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
 
     vorschlag_cache: dict = {}
@@ -792,17 +807,20 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personen/vorschlag")
     def personen_vorschlag_anwenden(daten: dict = Body(...)):
+        personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
         ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
                                            [int(i) for i in daten.get("nein", [])])
         return {"ziel": ziel}
 
     @app.post("/api/personen/verschieden")
     def personen_verschieden(daten: dict = Body(...)):
+        personen_pruefen(daten["a"], daten["b"])
         personen.verschieden_merken(z.db, int(daten["a"]), int(daten["b"]))
         return {"ok": True}
 
     @app.post("/api/personen/zusammenfuehren")
     def person_zusammen(daten: dict = Body(...)):
+        personen_pruefen(daten["ziel"], *daten["quellen"])
         ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
         return {"ok": True, "ziel": ziel}
 
@@ -833,6 +851,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/zuweisen")
     def gesichter_zuweisen(daten: dict = Body(...)):
+        if int(daten.get("person") or 0):
+            personen_pruefen(daten["person"])
         pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
                                 daten.get("name", ""))
         return {"person": pid}
@@ -853,21 +873,35 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not gef:
             return {"gesichter": [], "bilder": [], "gesamt": 0}
         gef.sort(key=lambda g: -g["w"] * g["h"])
-        wahl = gef[min(gesicht, len(gef) - 1)]
-        rang = dict(personen.aehnliche_gesichter(z.db, wahl["vektor"], personen.schwellen(z.e.werte)["suche"]))
+        gesicht = max(0, min(gesicht, len(gef) - 1))
+        wahl = gef[gesicht]
         wo, par = bedingungen(kategorie, jahr, kamera, 0, thema, False, ort, bereich)
-        zeilen = _zeilen_mit_filter(rang, wo, par)
+        # mit Filtern unter allen ähnlichen Gesichtern suchen und erst danach kürzen: sonst blieben z. B. von
+        # den 2000 ähnlichsten (bei einer Person mit 20.000 Bildern) für ein bestimmtes Jahr kaum welche übrig
+        rang = dict(personen.aehnliche_gesichter(z.db, wahl["vektor"], personen.schwellen(z.e.werte)["suche"],
+                                                 limit=2000 if wo == "1=1" else None))
+        zeilen = _zeilen_mit_filter(rang, wo, par, max_n=2000)
         w, h = img.size
         return {"gesichter": [{"x": g["x"] / w, "y": g["y"] / h, "w": g["w"] / w, "h": g["h"] / h} for g in gef],
-                "gewaehlt": min(gesicht, len(gef) - 1), "gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}
+                "gewaehlt": gesicht, "gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}
 
-    def _zeilen_mit_filter(rang: dict, wo: str, par: list) -> list:
-        """Bilder aus rang (id -> Ähnlichkeit), die die Filter erfüllen, die ähnlichsten zuerst."""
-        ids, zeilen = list(rang), []
-        for i in range(0, len(ids), 900):
-            teil = ids[i:i + 900]
-            zeilen += z.db.abfrage(f"SELECT *, {KAT} AS kategorie FROM bilder WHERE {wo} AND id IN "
-                                   f"({','.join('?' * len(teil))})", (*par, *teil))
+    def _zeilen_mit_filter(rang: dict, wo: str, par: list, max_n: int | None = None) -> list:
+        """Bilder aus rang (id -> Ähnlichkeit), die die Filter erfüllen, die ähnlichsten zuerst (höchstens max_n).
+        Erst nur die Nummern filtern, dann die ganzen (breiten) Zeilen der behaltenen laden."""
+        ids, passend = list(rang), []
+        if wo == "1=1":
+            passend = ids
+        else:
+            for i in range(0, len(ids), 900):
+                teil = ids[i:i + 900]
+                passend += [r["id"] for r in z.db.abfrage(
+                    f"SELECT id FROM bilder WHERE {wo} AND id IN ({','.join('?' * len(teil))})", (*par, *teil))]
+        passend = sorted(passend, key=lambda i: -rang[i])[:max_n]
+        zeilen = []
+        for i in range(0, len(passend), 900):
+            teil = passend[i:i + 900]
+            zeilen += z.db.abfrage(f"SELECT *, {KAT} AS kategorie FROM bilder WHERE id IN "
+                                   f"({','.join('?' * len(teil))})", teil)
         return sorted(zeilen, key=lambda r: -rang[r["id"]])
 
     def _upload_bild(daten: bytes) -> Image.Image:
