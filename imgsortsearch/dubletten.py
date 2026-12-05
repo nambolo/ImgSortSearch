@@ -418,3 +418,44 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
         prot_datei.unlink(missing_ok=True)
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
             "fehler": fehler[:100]}
+
+
+# ---------------------------------------------------------------- Ergebnis merken
+
+def ergebnis_speichern(datei: Path, erg: dict | None) -> None:
+    """Letztes Suchergebnis aufheben, damit nach einem Neustart nicht neu gesucht werden muss."""
+    if not erg:
+        Path(datei).unlink(missing_ok=True)
+        return
+    tmp = Path(datei).with_suffix(".tmp")
+    tmp.write_text(json.dumps(erg, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, datei)
+
+
+def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
+    """Gespeichertes Ergebnis lesen und an den heutigen Stand anpassen: Bilder, die nicht mehr im Index
+    oder nicht mehr auf der Platte sind, fallen heraus; Gruppen mit weniger als zwei Bildern auch.
+    Hat sich eine Gruppe verändert, wird der Vorschlag (welches Bild bleibt) neu berechnet."""
+    try:
+        erg = json.loads(Path(datei).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    gruppen = erg.get("gruppen") or []
+    alle = [b["id"] for g in gruppen for b in g["bilder"]]
+    pfade = {}
+    for a in range(0, len(alle), 900):
+        teil = alle[a:a + 900]
+        pfade.update({r["id"]: r["pfad"] for r in db.abfrage(
+            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)})
+    neu = []
+    for g in gruppen:
+        ids = [b["id"] for b in g["bilder"]
+               if b["id"] in pfade and pfade[b["id"]] == b["pfad"] and Path(b["pfad"]).is_file()]
+        if len(ids) < 2:
+            continue
+        if len(ids) != len(g["bilder"]):
+            g = dict(gruppe_bauen(db, ids, g["art"]), nr=g["nr"])
+        neu.append(g)
+    erg["gruppen"] = neu
+    erg["gespeichert"] = True
+    return erg

@@ -1199,7 +1199,8 @@ function zeigeDublettenStatus(d) {
   }
   if (st.phase === "fehler") $("#d-meldung").textContent = st.meldung;
   if (d.ergebnis) {
-    if (st.phase !== "fehler") $("#d-meldung").textContent = `Stand ${datumText(d.ergebnis.zeit)}.${st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : ""}`;
+    if (st.phase !== "fehler") $("#d-meldung").textContent = `Stand ${datumText(d.ergebnis.zeit)}.${st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : ""}`
+      + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "");
     D.gruppen = d.ergebnis.gruppen;
     // Auswahl merken, solange die Gruppe noch da ist
     const neu = new Map();

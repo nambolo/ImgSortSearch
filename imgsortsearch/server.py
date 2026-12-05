@@ -44,7 +44,10 @@ class Zustand:
         self.dubletten_stop = threading.Event()
         self.dubletten = dubletten.Suche(self.db, vorschau_pfad, self.dubletten_stop)
         self.dubletten.drossel = Drossel(self.e)
+        # letztes Suchergebnis von der Platte, damit nach dem Neustart nicht neu gesucht werden muss
+        self.dubletten_datei = daten_ordner() / "dubletten-ergebnis.json"
         self.dubletten_ergebnis = None
+        self.dubletten_geladen = False
         self.kacheln = orte.Kacheln()
         self.indexer.nach_metadaten.append(lambda: self._orte_zuordnen(im_lauf=True))
         # ältere Indexe: Ortsnamen und Suchtext einmal nachtragen (geht schnell, es wird kein Bild geöffnet)
@@ -900,6 +903,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         for ordner in ("vorschau", "gesichter"):
             shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
         z.dubletten_ergebnis = None
+        z.dubletten_geladen = True
+        dubletten.ergebnis_speichern(z.dubletten_datei, None)
         z.indexer.status.update(phase="bereit", fertig=0, gesamt=0, meldung="Index zurückgesetzt.", fehler=[],
                                 aktuell=None, aktuell_pfad="")
         log.info("Index zurückgesetzt (%d Bilder entfernt)", n)
@@ -924,8 +929,22 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ Dubletten
 
+    def dubletten_merken():
+        try:
+            dubletten.ergebnis_speichern(z.dubletten_datei, z.dubletten_ergebnis)
+        except OSError:
+            log.exception("Dubletten-Ergebnis konnte nicht gespeichert werden")
+
+    def dubletten_auffrischen():
+        """Gespeichertes Ergebnis einmal laden (beim ersten Öffnen der Ansicht nach dem Start)."""
+        if not z.dubletten_geladen and not z.dubletten.status["laeuft"]:
+            z.dubletten_geladen = True
+            if z.dubletten_ergebnis is None:
+                z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+
     @app.get("/api/dubletten")
     def dubletten_lesen():
+        dubletten_auffrischen()
         d = z.e.get("dubletten") or {}
         return {"status": z.dubletten.status, "ergebnis": z.dubletten_ergebnis,
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
@@ -942,8 +961,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             try:
                 with z.dubletten.drossel.hintergrund():
                     erg = z.dubletten.ausfuehren()
+                z.dubletten_geladen = True
                 if not erg["abgebrochen"] or z.dubletten_ergebnis is None:
                     z.dubletten_ergebnis = erg
+                    dubletten_merken()
             except Exception as ex:
                 log.exception("Dublettensuche fehlgeschlagen")
                 z.dubletten.status.update(laeuft=False, phase="fehler", meldung=f"Fehler: {ex}")
@@ -961,6 +982,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """``gruppen``: [{"behalten": [ids], "weg": [ids]}]. Jede Gruppe muss ein Bild behalten."""
         if z.dubletten.status["laeuft"]:
             raise HTTPException(409, "Die Dublettensuche läuft noch.")
+        dubletten_auffrischen()
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
         if neu:
             z.e.aktualisieren({"dubletten": neu})
@@ -1011,6 +1033,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if len(bilder) >= 2 and (g["nr"] not in fertig or offen_weg):
                     rest.append(dict(g, bilder=bilder))
             z.dubletten_ergebnis["gruppen"] = rest
+            dubletten_merken()
         return erg
 
     # ------------------------------------------------------------ Oberfläche

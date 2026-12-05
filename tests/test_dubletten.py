@@ -290,3 +290,36 @@ def test_ordner_bereinigen_laesst_je_gruppe_eins(dub, heim):
     assert sorted(r.json()["erledigt"]) == sorted(weg)
     bleibt = [b for b in g["bilder"] if Path(b["pfad"]).exists()]
     assert [b["id"] for b in bleibt] == [g["behalten"]]
+
+
+def test_ergebnis_bleibt_nach_neustart(dub, heim):
+    """Nach einem Neustart ist das letzte Ergebnis ohne neue Suche da; aussortierte Bilder fehlen darin."""
+    from imgsortsearch.server import Zustand
+    c, q = dub
+    g = suchen(c)["ergebnis"]["gruppen"][0]
+    assert len(g["bilder"]) == 3
+    weg = next(b for b in g["bilder"] if not b["behalten"])
+    Path(weg["pfad"]).unlink()  # z. B. im Explorer gelöscht
+    z2 = Zustand()
+    z2.m._clip = FarbClip()
+    c2 = TestClient(erstelle_app(z2), headers={"X-ImgSortSearch": "1"})
+    d = c2.get("/api/dubletten").json()
+    assert d["status"]["laeuft"] is False and d["ergebnis"]["gespeichert"]
+    g2 = d["ergebnis"]["gruppen"][0]
+    assert g2["nr"] == g["nr"] and len(g2["bilder"]) == 2
+    assert weg["id"] not in {b["id"] for b in g2["bilder"]}
+    # zweites Bild weg: Gruppe hat nur noch eins und verschwindet
+    r = c2.post("/api/dubletten/bereinigen", json={"quarantaene": str(heim / "qu"), "gruppen": [
+        {"nr": g2["nr"], "behalten": [g2["behalten"]], "weg": [b["id"] for b in g2["bilder"] if not b["behalten"]]}]})
+    assert r.status_code == 200, r.text
+    z3 = Zustand()
+    d3 = TestClient(erstelle_app(z3)).get("/api/dubletten").json()
+    assert d3["ergebnis"]["gruppen"] == []
+
+
+def test_zuruecksetzen_vergisst_ergebnis(dub):
+    c, _ = dub
+    suchen(c)
+    assert c.post("/api/index/zuruecksetzen", json={"bestaetigt": True}).status_code == 200
+    from imgsortsearch.server import Zustand
+    assert TestClient(erstelle_app(Zustand())).get("/api/dubletten").json()["ergebnis"] is None
