@@ -361,6 +361,7 @@ class Indexer:
         self._start_lock = threading.Lock()
         self._zuletzt_aktiv: set[str] = set()
         self._gesicht_fehler, self._besch_fehler = FehlerFolge(5), FehlerFolge(3)
+        self._fehlt: set[int] = set()
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
 
@@ -391,6 +392,7 @@ class Indexer:
     def _lauf_innen(self, schritte):
         self._setze(laeuft=True, fehler=[], start=time.time(), meldung="", zeiten="")
         self.m.fehler_vergessen()  # Modelle, die beim letzten Mal fehlten, erneut versuchen
+        self._fehlt = set()  # Bilder, deren Datei in diesem Lauf nicht da war (Laufwerk getrennt)
         try:
             self._bildmodell_pruefen()
             self.dateien_einlesen()
@@ -403,9 +405,12 @@ class Indexer:
             # Während des Laufs zum Neu-Analysieren vorgemerkte Bilder gleich mitnehmen,
             # statt sie bis zum nächsten Indexlauf liegen zu lassen
             for _ in range(3):
-                if self._stop.is_set() or not self._offen(self._zuletzt_aktiv or None):
+                if self._stop.is_set() or not self._offen_ohne_fehlende(self._zuletzt_aktiv or None):
                     break
                 self.analysieren(schritte)
+            if self._fehlt:
+                self._fehler(f"{_zahl(len(self._fehlt))} Bilder nicht gefunden (Laufwerk getrennt?). "
+                             f"Sie werden beim nächsten Lauf analysiert, wenn sie wieder da sind.")
             if not self._stop.is_set():
                 self.satzvektoren_nachtragen()
             if not self._stop.is_set() and self.e["beschreibung"]["ausfuehrlich"]["aktiv"]:
@@ -608,10 +613,14 @@ class Indexer:
                                f"schritt_beschreibung FROM bilder WHERE ({' OR '.join(bedingungen)}) "
                                f"AND fehler IS NULL ORDER BY datum DESC")
 
+    def _offen_ohne_fehlende(self, aktiv: set[str] | None = None) -> list:
+        fehlt = self._fehlt
+        return [z for z in self._offen(aktiv) if z["id"] not in fehlt] if fehlt else self._offen(aktiv)
+
     def analysieren(self, schritte=None):
         aktiv = self._aktive_schritte()
         self._zuletzt_aktiv = aktiv  # Schritte, die dieser Durchgang wirklich bearbeitet (ohne fehlende Modelle)
-        offen = self._offen(aktiv)
+        offen = self._offen_ohne_fehlende(aktiv)
         self._setze(phase="analyse", gesamt=len(offen), fertig=0,
                     meldung=f"Analysiere {len(offen)} Bilder (beim ersten Mal werden Modelle geladen) ...")
         if not offen:
@@ -635,7 +644,7 @@ class Indexer:
                 schluessel = "beschreiber" if name == "beschreibung" else name
                 self._fehler(f"{name} übersprungen, Modell nicht verfügbar: {self.m.fehler.get(schluessel)}")
             aktiv -= fehlend
-            offen = self._offen(aktiv)
+            offen = self._offen_ohne_fehlende(aktiv)
             self._setze(gesamt=len(offen))
             if not offen:
                 return
@@ -748,6 +757,11 @@ class Indexer:
         Lade-Thread, damit die Grafikkarte nicht auf den Prozessor warten muss)."""
         if self._stop.is_set():
             return None
+        if not _datei_da(z["pfad"]):
+            # Laufwerk getrennt: gar nicht erst öffnen (bei fehlender Datei versucht bild_laden noch
+            # dreimal exiftool, bei 100.000 Bildern einer abgezogenen Platte wären das Stunden)
+            self._fehlt.add(z["id"])
+            return None
         try:
             with self.drossel.arbeit(self._stop):
                 with zeiten.messen("laden"):
@@ -759,10 +773,10 @@ class Indexer:
             return z, img
         except Exception as ex:
             if not _datei_da(z["pfad"]):
-                # Datei (oder das ganze Laufwerk) gerade nicht da: nicht dauerhaft als kaputt markieren,
-                # sonst wird das Bild nach dem Wiederanstecken nie analysiert. Der nächste Lauf trägt
-                # verschwundene Dateien aus oder analysiert sie, wenn sie wieder da sind.
-                self._fehler(f"Nicht gefunden (Laufwerk getrennt?): {z['pfad']}")
+                # Datei (oder das ganze Laufwerk) beim Lesen verschwunden: nicht dauerhaft als kaputt
+                # markieren, sonst wird das Bild nach dem Wiederanstecken nie analysiert. Der nächste Lauf
+                # trägt verschwundene Dateien aus oder analysiert sie, wenn sie wieder da sind.
+                self._fehlt.add(z["id"])
                 return None
             with self.db.verbindung() as v:
                 v.execute("UPDATE bilder SET fehler=? WHERE id=?", (str(ex)[:300], z["id"]))
@@ -921,6 +935,9 @@ class Indexer:
                     return
                 teil, geladen = offen[i:i + stapel], []
                 for z in teil:
+                    if not _datei_da(z["pfad"]):
+                        self._fehlt.add(z["id"])  # Laufwerk getrennt: beim nächsten Lauf nachholen
+                        continue
                     try:
                         geladen.append((z, modelle.bild_laden(Path(z["pfad"]), max_kante=1024)))
                         self._setze(aktuell=z["id"], aktuell_pfad=z["pfad"])

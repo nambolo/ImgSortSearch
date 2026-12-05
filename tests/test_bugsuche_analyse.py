@@ -171,3 +171,19 @@ def test_unlesbarer_unterordner_wird_nicht_aus_dem_index_entfernt(zustand, heim,
     (unter / "u1.jpg").unlink()
     _lauf(z)
     assert "u1.jpg" not in _zeilen(z)
+
+
+def test_abgezogene_platte_wird_nicht_bild_fuer_bild_geoeffnet(zustand, heim, monkeypatch):
+    """Ist die Quelle beim Start nicht erreichbar, bleiben ihre Bilder im Index. Sie dürfen dann nicht
+    einzeln geöffnet werden (bild_laden versucht bei fehlender Datei noch exiftool) und nicht mehrfach."""
+    from imgsortsearch import modelle
+    z = zustand
+    z.indexer.dateien_einlesen()  # Metadaten da, Analyse noch offen
+    shutil.move(heim / "backup", heim / "weg")
+    geladen = []
+    monkeypatch.setattr(modelle, "bild_laden", lambda p, max_kante=None: geladen.append(p))
+    s = _lauf(z)
+    assert s["phase"] == "fertig"
+    assert geladen == []
+    assert len(_zeilen(z)) == 5 and all(r["fehler"] is None for r in _zeilen(z).values())
+    assert any("nicht gefunden" in f for f in s["fehler"])
