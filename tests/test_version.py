@@ -53,3 +53,38 @@ def test_fenster_auf_kleinem_bildschirm_maximiert():
     assert app._bildschirm_zu_klein(Webview(1366, 768)) is True
     assert app._bildschirm_zu_klein(Webview(2560, 1440)) is False
     assert app._bildschirm_zu_klein(object()) is False  # ohne Angabe: normale Größe
+
+
+def test_zweiter_start_nur_einmal(monkeypatch, tmp_path):
+    """start.bat doppelt geklickt: die zweite Instanz bekommt die Sperre nicht."""
+    from imgsortsearch import app
+    monkeypatch.setenv("IMGSORTSEARCH_HOME", str(tmp_path))
+    erste = app._instanz_sperren()
+    assert erste is not None
+    assert app._instanz_sperren() is None
+    erste.close()  # Programm beendet: Sperre frei
+    zweite = app._instanz_sperren()
+    assert zweite is not None
+    zweite.close()
+
+
+def test_fenster_vorholen(zustand):
+    class Fenster:
+        def __init__(self):
+            self.aufrufe = []
+
+        def restore(self):
+            self.aufrufe.append("restore")
+
+        def __setattr__(self, name, wert):
+            if name == "on_top":
+                self.aufrufe.append(f"on_top={wert}")
+            object.__setattr__(self, name, wert)
+
+    with TestClient(erstelle_app(zustand)) as c:
+        kopf = {"x-imgsortsearch": "1"}
+        assert c.post("/api/fenster/vorholen", headers=kopf).json() == {"fenster": False}
+        zustand.fenster = Fenster()
+        assert c.post("/api/fenster/vorholen", headers=kopf).json() == {"fenster": True}
+    assert zustand.fenster.aufrufe == ["restore", "on_top=True", "on_top=False"]
+    zustand.fenster = None

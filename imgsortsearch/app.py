@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import socket
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 
 from .einstellungen import daten_ordner
@@ -39,6 +41,13 @@ def main(argv=None) -> int:
         handler.append(logging.StreamHandler())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handler)
+    sperre = _instanz_sperren()
+    if sperre is None:
+        # start.bat doppelt geklickt (das Fenster braucht ein paar Sekunden): kein zweites Programm auf
+        # demselben Index starten, sondern das laufende Fenster zeigen
+        logging.getLogger(__name__).info("ImgSortSearch läuft schon, hole das vorhandene Fenster nach vorne")
+        _vorhandenes_zeigen()
+        return 0
     import uvicorn
     from .server import Zustand, erstelle_app
 
@@ -54,6 +63,7 @@ def main(argv=None) -> int:
     # (WebView2) hielt sie dann eine Weile für frisch und zeigte nach einem Update die alte Oberfläche.
     # Eine neue Adresse je Stand umgeht diesen Zwischenspeicher sicher.
     fenster_url = f"{url}?stand={stand['commit'] or stand['version']}"
+    _instanz_merken(port)
 
     if args.ohne_fenster:
         print(f"ImgSortSearch läuft auf {url}")
@@ -102,6 +112,52 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     return _beenden(zustand, server, t)
+
+
+def _instanz_sperren():
+    """Sperrdatei im Datenordner, solange das Programm läuft (das System gibt sie beim Beenden frei,
+    auch nach einem Absturz). None: ein anderes ImgSortSearch hält sie schon."""
+    f = open(daten_ordner() / "instanz.lock", "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _instanz_merken(port: int) -> None:
+    try:
+        (daten_ordner() / "instanz.json").write_text(json.dumps({"port": port}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _vorhandenes_zeigen(warten: float = 20.0) -> bool:
+    """Das laufende Programm bitten, sein Fenster nach vorne zu holen; ohne eigenes Fenster den Browser öffnen.
+    Wartet, falls das andere Programm gerade erst startet."""
+    ende = time.monotonic() + warten
+    while True:
+        try:
+            port = int(json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"])
+            url = f"http://127.0.0.1:{port}/"
+            anfrage = urllib.request.Request(url + "api/fenster/vorholen", data=b"", method="POST",
+                                             headers={"x-imgsortsearch": "1"})
+            with urllib.request.urlopen(anfrage, timeout=3) as r:
+                if not json.loads(r.read() or b"{}").get("fenster"):
+                    webbrowser.open(url)
+            return True
+        except Exception:
+            if time.monotonic() > ende:
+                logging.getLogger(__name__).warning("Laufendes ImgSortSearch antwortet nicht")
+                return False
+            time.sleep(0.5)
 
 
 def _bildschirm_zu_klein(webview) -> bool:

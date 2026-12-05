@@ -220,6 +220,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         except Exception:
             log.exception("Neu einordnen fehlgeschlagen")
 
+    @app.post("/api/fenster/vorholen")
+    def fenster_vorholen():
+        """Zweiter Start (start.bat doppelt geklickt): das vorhandene Fenster nach vorne holen."""
+        f = z.fenster
+        if f is None:
+            return {"fenster": False}
+        try:
+            f.restore()      # falls minimiert
+            f.on_top = True  # kurz in den Vordergrund, danach wieder normal
+            f.on_top = False
+            return {"fenster": True}
+        except Exception:
+            log.exception("Fenster nach vorne holen fehlgeschlagen")
+            return {"fenster": False}
+
     @app.post("/api/ordner-waehlen")
     def ordner_waehlen():
         if z.fenster is not None:
