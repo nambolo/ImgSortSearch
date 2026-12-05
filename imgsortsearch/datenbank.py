@@ -123,6 +123,26 @@ def blobs_zu_matrix(blobs: list[bytes], dtype=np.float32) -> np.ndarray:
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 ZAEHL_SPALTEN = f"{KAT}, zusatz, schritt_clip, schritt_lang, fehler IS NULL, beschreibung_lang IS NOT NULL"
 
+# Schmale Indexe für die Oberfläche. Die Zeilen in "bilder" sind breit (Bildvektor, Suchtext, Texterkennung),
+# bei 260.000 Bildern rund 1 GB: ohne diese Indexe las jede Filterliste, Zählung, Textsuche, Sortierung
+# nach Name und die Karte die ganze Tabelle. Werden beim Start im Hintergrund einmal angelegt.
+OBERFLAECHEN_INDEXE = {
+    "ix_bilder_kamera": "bilder(kamera)",                       # Filterliste Kameras, Filter Kamera
+    "ix_bilder_ort": "bilder(ort_land, ort_stadt)",             # Filterliste Länder/Orte
+    "ix_bilder_tags": "bilder(tags)",                           # Filterliste Themen, Filter Thema (Zählen)
+    "ix_bilder_suche": "bilder(suchtext)",                      # Textsuche liest nur den Suchtext
+    "ix_bilder_name": "bilder(pfad COLLATE NOCASE, id)",        # Sortierung nach Name
+    "ix_bilder_kat_datum": f"bilder({KAT}, datum, id)",         # Filter Kategorie, neueste zuerst
+    "ix_bilder_unsicher": "bilder(kategorie_manuell IS NOT NULL, sicherheit, datum DESC, id DESC)",
+    "ix_bilder_karte": "bilder(datum, gps_lat, gps_lon, ort) WHERE gps_lat IS NOT NULL AND gps_lon IS NOT NULL",
+    "ix_bilder_datei": "bilder(groesse, mtime)",                # Kaputte Dateien: Überblick
+    "ix_bilder_ort_fuer": "bilder(gps_lat, gps_lon, ort_fuer)",  # Ortsnamen nachtragen (bei jedem Start)
+    "ix_bilder_gesichter_offen": "bilder(id) WHERE schritt_gesichter=0 AND fehler IS NULL",
+    # Personenliste: Bilder je Person zählen und Titelbild wählen, ohne die Gesichtsvektoren zu lesen
+    "ix_gesichter_titel": "gesichter(person_id, ignoriert, person_fest DESC, COALESCE(qualitaet, 0) DESC, "
+                          "score DESC, w DESC, bild_id)",
+}
+
 
 class Datenbank:
     def __init__(self, datei: Path):
@@ -159,6 +179,17 @@ class Datenbank:
             if "fest" not in {r[1] for r in v.execute("PRAGMA table_info(personen)")}:
                 # fest: vom Nutzer bearbeitet (benannt, zusammengeführt, korrigiert), wird nie aufgelöst
                 v.execute("ALTER TABLE personen ADD COLUMN fest INTEGER DEFAULT 0")
+
+    def indexe_anlegen(self) -> list[str]:
+        """Fehlende Oberflächen-Indexe anlegen (einmalig, bei 260.000 Bildern je einige Sekunden)."""
+        vorhanden = {r[0] for r in self.abfrage("SELECT name FROM sqlite_master WHERE type='index'")}
+        neu = []
+        for name, definition in OBERFLAECHEN_INDEXE.items():
+            if name not in vorhanden:
+                with self.verbindung() as v:
+                    v.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {definition}")
+                neu.append(name)
+        return neu
 
     def _con(self) -> sqlite3.Connection:
         con = getattr(self._lokal, "con", None)
@@ -365,7 +396,17 @@ class Datenbank:
         return ids, sims
 
     def beschreibung_matrix(self) -> tuple[np.ndarray, np.ndarray]:
-        """(bild_ids, Matrix) der Satzvektoren der ausführlichen Beschreibungen, eine Zeile je Satz."""
+        """(bild_ids, Matrix) der Satzvektoren der ausführlichen Beschreibungen, eine Zeile je Satz.
+        Bleibt im Speicher, bis in den Index geschrieben wurde (vorher bei jeder Suche neu gelesen)."""
+        cache = getattr(self, "_beschreibung_cache", None)
+        if cache is not None and cache[0] == self.stand:
+            return cache[1]
+        stand = self.stand
+        erg = self._beschreibung_matrix_lesen()
+        self._beschreibung_cache = (stand, erg)
+        return erg
+
+    def _beschreibung_matrix_lesen(self) -> tuple[np.ndarray, np.ndarray]:
         ids, teile = [], []
         for z in self.abfrage("SELECT id, beschreibung_lang_vek FROM bilder WHERE beschreibung_lang_vek IS NOT NULL"):
             v = blob_zu_vektor(z["beschreibung_lang_vek"])
