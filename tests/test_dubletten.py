@@ -76,7 +76,7 @@ def warte(bedingung, max_s=30):
 def suchen(c):
     assert c.post("/api/dubletten/suchen").json()["gestartet"]
     warte(lambda: not c.get("/api/dubletten").json()["status"]["laeuft"])
-    return c.get("/api/dubletten").json()
+    return c.get("/api/dubletten?gruppen=true").json()
 
 
 def test_findet_exakte_und_aehnliche_aber_keine_serienbilder(dub):
@@ -141,7 +141,7 @@ def test_quarantaene_und_rueckgaengig(dub, heim):
     # Ordnerstruktur bleibt erkennbar
     assert any(p.parent.name == "WhatsApp" for p in qu.rglob("*.jpg"))
     # aus Index und Liste verschwunden
-    assert c.get("/api/dubletten").json()["ergebnis"]["gruppen"] == []
+    assert c.get("/api/dubletten?gruppen=true").json()["ergebnis"]["gruppen"] == []
     namen = {b["name"] for b in c.get("/api/bilder").json()["bilder"]}
     assert "IMG_0001 - Kopie.jpg" not in namen and "IMG_0001.jpg" in namen
     # Indexlauf nimmt die Quarantäne nicht als neue Bilder auf (auch wenn sie in der Quelle läge)
@@ -303,7 +303,7 @@ def test_ergebnis_bleibt_nach_neustart(dub, heim):
     z2 = Zustand()
     z2.m._clip = FarbClip()
     c2 = TestClient(erstelle_app(z2), headers={"X-ImgSortSearch": "1"})
-    d = c2.get("/api/dubletten").json()
+    d = c2.get("/api/dubletten?gruppen=true").json()
     assert d["status"]["laeuft"] is False and d["ergebnis"]["gespeichert"]
     g2 = d["ergebnis"]["gruppen"][0]
     assert g2["nr"] == g["nr"] and len(g2["bilder"]) == 2
@@ -313,7 +313,7 @@ def test_ergebnis_bleibt_nach_neustart(dub, heim):
         {"nr": g2["nr"], "behalten": [g2["behalten"]], "weg": [b["id"] for b in g2["bilder"] if not b["behalten"]]}]})
     assert r.status_code == 200, r.text
     z3 = Zustand()
-    d3 = TestClient(erstelle_app(z3)).get("/api/dubletten").json()
+    d3 = TestClient(erstelle_app(z3)).get("/api/dubletten?gruppen=true").json()
     assert d3["ergebnis"]["gruppen"] == []
 
 
@@ -323,3 +323,19 @@ def test_zuruecksetzen_vergisst_ergebnis(dub):
     assert c.post("/api/index/zuruecksetzen", json={"bestaetigt": True}).status_code == 200
     from imgsortsearch.server import Zustand
     assert TestClient(erstelle_app(Zustand())).get("/api/dubletten").json()["ergebnis"] is None
+
+
+def test_oeffnen_laedt_nur_die_zahlen(dub, monkeypatch):
+    """Beim Öffnen der Ansicht nur Zahlen; das große Ergebnis wird erst auf Knopfdruck geladen und geprüft."""
+    from imgsortsearch.server import Zustand
+    c, _ = dub
+    suchen(c)
+    kurz = c.get("/api/dubletten").json()
+    assert kurz["ergebnis"]["anzahl"] == 1 and "gruppen" not in kurz["ergebnis"]
+    geladen = []
+    echt = dubletten.ergebnis_laden
+    monkeypatch.setattr(dubletten, "ergebnis_laden", lambda *a: geladen.append(1) or echt(*a))
+    c2 = TestClient(erstelle_app(Zustand()))
+    d = c2.get("/api/dubletten").json()
+    assert d["ergebnis"]["anzahl"] == 1 and d["ergebnis"]["gespeichert"] and not geladen
+    assert len(c2.get("/api/dubletten?gruppen=true").json()["ergebnis"]["gruppen"]) == 1 and geladen

@@ -960,10 +960,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
 
     @app.get("/api/dubletten")
-    def dubletten_lesen():
-        dubletten_auffrischen()
+    def dubletten_lesen(gruppen: bool = False):
+        """Ohne ``gruppen`` nur Status und Zahlen (schnell, auch beim Abfragen während der Suche).
+        Mit ``gruppen=true`` das ganze Ergebnis; ein gespeichertes wird dabei erst geladen und geprüft."""
+        if gruppen:
+            dubletten_auffrischen()
+            ergebnis = z.dubletten_ergebnis
+        elif z.dubletten_ergebnis is not None or z.dubletten_geladen:
+            ergebnis = dubletten.zusammenfassung(z.dubletten_ergebnis)
+        else:
+            ergebnis = dubletten.gespeicherte_zusammenfassung(z.dubletten_datei)
         d = z.e.get("dubletten") or {}
-        return {"status": z.dubletten.status, "ergebnis": z.dubletten_ergebnis,
+        return {"status": z.dubletten.status, "ergebnis": ergebnis, "mit_gruppen": gruppen,
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
 

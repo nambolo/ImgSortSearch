@@ -428,12 +428,43 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
 
 def ergebnis_speichern(datei: Path, erg: dict | None) -> None:
     """Letztes Suchergebnis aufheben, damit nach einem Neustart nicht neu gesucht werden muss."""
+    info = _info_datei(datei)
     if not erg:
         Path(datei).unlink(missing_ok=True)
+        info.unlink(missing_ok=True)
         return
     tmp = Path(datei).with_suffix(".tmp")
     tmp.write_text(json.dumps(erg, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, datei)
+    tmp.write_text(json.dumps(zusammenfassung(erg), ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, info)
+
+
+def _info_datei(datei: Path) -> Path:
+    return Path(datei).with_name(Path(datei).stem + "-info.json")
+
+
+def zusammenfassung(erg: dict | None) -> dict | None:
+    """Nur die Zahlen, ohne die Gruppen: so muss die Oberfläche beim Öffnen nicht alles laden."""
+    if not erg:
+        return None
+    gruppen = erg.get("gruppen") or []
+    return {"zeit": erg.get("zeit"), "abgebrochen": erg.get("abgebrochen", False),
+            "gespeichert": erg.get("gespeichert", False), "anzahl": len(gruppen),
+            "exakt": sum(1 for g in gruppen if g.get("art") == "exakt"),
+            "sparen": sum(g.get("sparen", 0) for g in gruppen)}
+
+
+def gespeicherte_zusammenfassung(datei: Path) -> dict | None:
+    """Zahlen des gespeicherten Ergebnisses, ohne die große Datei zu lesen und zu prüfen."""
+    try:
+        z = json.loads(_info_datei(datei).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        if not Path(datei).is_file():
+            return None
+        z = {"zeit": datetime.fromtimestamp(Path(datei).stat().st_mtime).isoformat(timespec="seconds"),
+             "anzahl": None}
+    return dict(z, gespeichert=True, ungeprueft=True)
 
 
 def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:

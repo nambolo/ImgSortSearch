@@ -1164,14 +1164,16 @@ async function ladeProtokolle() {
 
 /* ------------------------------------------------------------ Dubletten */
 
-const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set() };
+// anzeigen: Gruppen erst nach Klick auf „Ergebnis anzeigen“ laden (bei zehntausenden Gruppen dauert das)
+const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false };
 
 function gbText(n) {
   return n >= 1073741824 ? `${(n / 1073741824).toLocaleString("de", { maximumFractionDigits: 1 })} GB` : groesseText(n);
 }
 
 async function ladeDubletten() {
-  const d = await api("/api/dubletten");
+  let d = await api("/api/dubletten");
+  if (D.anzeigen && !d.status.laeuft && d.ergebnis) d = await api("/api/dubletten?gruppen=true");
   if (!D.geladen) {
     $(`input[name=d-ziel][value=${d.ziel === "papierkorb" && d.papierkorb ? "papierkorb" : "quarantaene"}]`).checked = true;
     $("#d-quarantaene").value = d.quarantaene;
@@ -1198,6 +1200,26 @@ function zeigeDublettenStatus(d) {
     return;
   }
   if (st.phase === "fehler") $("#d-meldung").textContent = st.meldung;
+  $("#d-anzeigen").hidden = !d.ergebnis || d.mit_gruppen;
+  if (d.ergebnis && !d.mit_gruppen) {
+    // nur die Zahlen: Gruppen und Vorschaubilder erst auf Knopfdruck
+    const e = d.ergebnis;
+    if (st.phase !== "fehler") $("#d-meldung").textContent = `Letztes Ergebnis vom ${datumText(e.zeit)}`
+      + (e.anzahl != null ? `: ${e.anzahl.toLocaleString("de")} Gruppen.` : ".")
+      + (st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : "")
+      + " Zum Durchsehen „Ergebnis anzeigen“ klicken.";
+    $("#d-zaehler").innerHTML = e.anzahl != null ? `
+      <div><b>${e.anzahl.toLocaleString("de")}</b>Gruppen</div>
+      <div><b>${e.exakt.toLocaleString("de")}</b>exakt gleich</div>
+      <div><b>${(e.anzahl - e.exakt).toLocaleString("de")}</b>ähnlich</div>` : "";
+    $("#d-anzeigen").disabled = false;
+    $("#d-anzeigen").textContent = "Ergebnis anzeigen";
+    $("#d-sammel").hidden = true;
+    $("#d-ordner-karte").hidden = true;
+    $("#d-gruppen").innerHTML = "";
+    D.gruppen = [];
+    return;
+  }
   if (d.ergebnis) {
     if (st.phase !== "fehler") $("#d-meldung").textContent = `Stand ${datumText(d.ergebnis.zeit)}.${st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : ""}`
       + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "");
@@ -1435,6 +1457,14 @@ async function dubBereinigen(gruppen) {
   } catch (e) { toast(e.message, true); }
 }
 $("#d-alle").onclick = () => dubBereinigen(dubAngezeigt());
+
+$("#d-anzeigen").onclick = async () => {
+  D.anzeigen = true;
+  $("#d-anzeigen").disabled = true;
+  $("#d-anzeigen").textContent = "Wird geladen …";
+  $("#d-meldung").textContent = "Ergebnis wird geladen und geprüft …";
+  try { await ladeDubletten(); } catch (e) { toast(e.message, true); $("#d-anzeigen").disabled = false; $("#d-anzeigen").textContent = "Ergebnis anzeigen"; }
+};
 
 $("#d-suchen").onclick = async () => {
   try {
