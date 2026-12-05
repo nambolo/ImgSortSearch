@@ -766,7 +766,13 @@ class Indexer:
             with self.drossel.arbeit(self._stop):
                 with zeiten.messen("laden"):
                     img = modelle.bild_laden(Path(z["pfad"]), max_kante=2000)
-                    vorschau_erzeugen(z["id"], img)
+                    try:
+                        vorschau_erzeugen(z["id"], img)
+                    except OSError as ex:
+                        # Vorschau ließ sich nicht speichern (z. B. Festplatte des Programmordners voll):
+                        # das Bild ist nicht kaputt, die Oberfläche erzeugt die Vorschau später selbst
+                        self._fehler(f"Vorschaubild {Path(z['pfad']).name} nicht gespeichert: {ex}")
+                        vorschau_pfad(z["id"]).unlink(missing_ok=True)
                 if tensoren is not None and not z["schritt_clip"] and hasattr(clip, "vorbereiten"):
                     with zeiten.messen("clip_vorbereiten"):
                         tensoren[z["id"]] = clip.vorbereiten(img)

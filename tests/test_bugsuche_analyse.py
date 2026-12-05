@@ -187,3 +187,16 @@ def test_abgezogene_platte_wird_nicht_bild_fuer_bild_geoeffnet(zustand, heim, mo
     assert geladen == []
     assert len(_zeilen(z)) == 5 and all(r["fehler"] is None for r in _zeilen(z).values())
     assert any("nicht gefunden" in f for f in s["fehler"])
+
+
+def test_vorschau_nicht_speicherbar_markiert_bild_nicht_als_kaputt(zustand, monkeypatch):
+    """Ist die Platte mit dem Programmordner voll, ist das Bild selbst trotzdem lesbar."""
+    import errno
+    from imgsortsearch import indexer as ix
+
+    def voll(bild_id, img):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(ix, "vorschau_erzeugen", voll)
+    s = _lauf(zustand)
+    zeilen = _zeilen(zustand)
+    assert all(r["fehler"] is None and r["schritt_clip"] == 1 for r in zeilen.values()), s["fehler"]
