@@ -379,6 +379,7 @@ function aktualisiereAuswahl() {
 function auswahlLeiste() {
   const n = S.gewaehlt.size;
   $("#auswahl-leiste").hidden = n === 0;
+  $("#ergebnis").classList.toggle("mit-leiste", n > 0);  // Liste und Bilddetails nicht unter der Leiste verstecken
   $("#auswahl-zahl").textContent = `${n} ausgewählt`;
   $("#auswahl-kategorien").innerHTML = S.kategorien.map((k) =>
     `<button class="kat-knopf" data-kat="${esc(k)}" style="border-color:${farbe(k)}">${esc(k)}</button>`).join("");
@@ -1741,7 +1742,7 @@ $("#e-index-zuruecksetzen").onclick = async () => {
     "Der Suchindex wird komplett gelöscht: alle Bilder im Index, erkannte Gesichter, Personen mit ihren Namen, " +
     "von Hand gesetzte Kategorien und Vorschaubilder. Das lässt sich nicht rückgängig machen.<br><br>" +
     "Deine Bilddateien, die Einstellungen, heruntergeladene Modelle und die Protokolle für „Rückgängig“ bleiben. " +
-    "Danach wird der Index neu aufgebaut, das dauert je nach Anzahl der Bilder einige Zeit.<br><br>" +
+    "Danach baust du den Index links unten mit „Index erstellen“ neu auf, das dauert je nach Anzahl der Bilder einige Zeit.<br><br>" +
     "Zum Bestätigen bitte <b>LÖSCHEN</b> eintippen:<br><input id=\"zurueck-wort\" autocomplete=\"off\">",
     "Index löschen");
   if (!ok) return;

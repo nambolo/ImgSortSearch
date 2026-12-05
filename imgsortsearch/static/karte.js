@@ -101,7 +101,12 @@ async function ladePunkte(anpassen) {
   K.gruppe.addLayers(neu);
   $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} Fotos mit Standort`
     + (r.ohne_gps ? ` · ${r.ohne_gps.toLocaleString("de")} ohne` : "");
-  if (anpassen && neu.length) K.karte.fitBounds(K.gruppe.getBounds(), { padding: [40, 40], maxZoom: 14 });
+  if (anpassen && neu.length) {
+    // Der Hinweis oben links liegt über der Karte: Fotos nicht darunter verstecken
+    const h = $("#k-hinweis");
+    const oben = h.hidden ? 40 : h.offsetTop + h.offsetHeight + 30;
+    K.karte.fitBounds(K.gruppe.getBounds(), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: 14 });
+  }
 }
 
 async function ladeKarte() {
@@ -112,10 +117,10 @@ async function ladeKarte() {
     $(nach).innerHTML = $(von).innerHTML;
     $(nach).value = alt;
   }
-  setTimeout(() => K.karte.invalidateSize(), 0);
+  setTimeout(() => K.karte.invalidateSize(), 0);  // war die Ansicht versteckt, kennt Leaflet die Größe nicht
   const online = !!(S.einst.karte && S.einst.karte.online);
-  if (online !== K.online) { K.online = online; K.kacheln.redraw(); }  // Einstellung geändert  // war die Ansicht versteckt, kennt Leaflet die Größe nicht
-  kartenHinweis();
+  if (online !== K.online) { K.online = online; K.kacheln.redraw(); }  // Einstellung geändert
+  await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
   await ladePunkte(!K.geladen && !K.ziel);
   K.geladen = true;
   if (K.ziel) { const z = K.ziel; K.ziel = null; springeZu(z); }

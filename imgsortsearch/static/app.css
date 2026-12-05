@@ -37,6 +37,14 @@ nav button.aktiv { background: linear-gradient(90deg, rgba(139,92,246,.22), rgba
 .index-bild.laeuft::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.12) 50%, transparent 70%); animation: glanz 1.6s infinite; }
 @keyframes glanz { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 .index-meldung { font-size: 12px; color: var(--text2); min-height: 32px; word-break: break-word; }
+/* Laptop-Bildschirme (z. B. 1366x768): Seitenleiste enger, damit die Kategorie-Zahlen nicht verschwinden */
+@media (max-height: 820px) {
+  .seite { padding: 12px 14px; gap: 10px; }
+  nav button { padding: 6px 12px; }
+  .index-karte { padding: 10px; gap: 7px; }
+  .index-bild { height: 64px; }
+  .index-meldung { min-height: 0; }
+}
 .balken { height: 6px; background: var(--bg2); border-radius: 6px; overflow: hidden; }
 .balken > div { height: 100%; width: 0; background: var(--verlauf); transition: width .4s; }
 
@@ -72,6 +80,9 @@ main { min-width: 0; min-height: 0; position: relative; }
 .ansicht.aktiv { display: block; }
 #ansicht-suche.aktiv { display: flex; flex-direction: column; padding-bottom: 0; overflow: hidden; }
 .titel { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }
+/* Speichern-Knopf bleibt beim Scrollen sichtbar (auf Laptops passt die Seite nicht auf den Bildschirm) */
+#ansicht-einstellungen > .titel, #ansicht-themen > .titel { position: sticky; top: -22px; z-index: 6; background: var(--bg);
+  margin: -22px -26px 18px; padding: 22px 26px 12px; border-bottom: 1px solid transparent; }
 .titel h1 { margin: 0 0 4px; font-size: 24px; font-weight: 700; }
 .titel p { margin: 0; color: var(--text2); }
 .karte { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; padding: 18px 20px; margin-bottom: 18px; }
@@ -102,6 +113,7 @@ main { min-width: 0; min-height: 0; position: relative; }
 .liste-flaeche { display: none; height: 100%; grid-template-columns: minmax(300px, 380px) 1fr; gap: 16px; padding-bottom: 16px; }
 .ergebnis.raster .raster-flaeche { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--kachel), 1fr)); gap: 8px; align-content: start; }
 .ergebnis.liste .liste-flaeche { display: grid; }
+.ergebnis.liste.mit-leiste .liste-flaeche { padding-bottom: 86px; }
 
 .kachel { position: relative; height: 0; padding-bottom: 100%; border-radius: 10px; overflow: hidden; background: var(--flaeche); cursor: pointer; outline: 2px solid transparent; transition: outline-color .1s, transform .15s; }
 .kachel img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .3s; }
