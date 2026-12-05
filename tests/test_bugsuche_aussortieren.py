@@ -110,3 +110,47 @@ def test_aussortieren_waehrend_sortieren_abgelehnt(dub, zustand):
     finally:
         zustand.sortier_status["laeuft"] = False
     assert all(Path(b["pfad"]).exists() for b in g["bilder"])
+
+
+# ---------------------------------------------------------------- Rückgängig löscht nichts Verändertes
+
+def _auftrag(p, kat="Privat"):
+    from imgsortsearch import sortieren
+    return sortieren.Auftrag(pfad=p, kategorie=kat, datum=None, kamera="", tags=["Strand"], personen=[])
+
+
+def test_rueckgaengig_kopieren_behaelt_bearbeitete_kopie(tmp_path):
+    from imgsortsearch import sortieren
+    q = tmp_path / "q"
+    a, b = foto(q / "a.jpg", 1), foto(q / "b.jpg", 2)
+    ziel = tmp_path / "ziel"
+    erg = sortieren.ausfuehren([_auftrag(a), _auftrag(b)], {"modus": "kopieren", "ziel": str(ziel),
+                                                            "tags": "sidecar"}, tmp_path / "prot", echt=True)
+    assert erg["zaehler"]["ok"] == 2
+    ka, kb = ziel / "Privat" / "a.jpg", ziel / "Privat" / "b.jpg"
+    xmp_a = ziel / "Privat" / "a.jpg.xmp"
+    assert ka.is_file() and xmp_a.is_file()
+    foto(kb, 99, groesse=(640, 480))  # Kopie b nach dem Sortieren bearbeitet
+    xmp_a.write_text(xmp_a.read_text("utf-8") + "<!-- Lightroom -->", "utf-8")  # XMP von a bearbeitet
+    vorher_b = sha(kb)
+    u = sortieren.rueckgaengig(Path(erg["protokoll"]), echt=True)
+    assert not ka.exists()                     # unveränderte Kopie: weg
+    assert kb.is_file() and sha(kb) == vorher_b  # bearbeitete Kopie: bleibt
+    assert xmp_a.is_file()                     # bearbeitete XMP: bleibt
+    assert not (ziel / "Privat" / "b.jpg.xmp").exists()
+    assert len(u["probleme"]) == 2
+    assert a.is_file() and b.is_file()
+
+
+def test_rueckgaengig_retten_behaelt_bearbeitete_kopie(kaputt, heim):
+    c, q = kaputt
+    d = pruefen(c)
+    a = next(f for f in d["dateien"] if f["name"] == "IMG_0001.jpg")
+    r = c.post("/api/dateipruefung/retten", json={"ids": [a["id"]]}).json()
+    kopie = Path(r["gerettet"][0]["ziel"])
+    foto(kopie, 5)  # gerettetes Bild nachbearbeitet
+    vorher = sha(kopie)
+    prot = c.get("/api/protokolle").json()["protokolle"]
+    eintrag = next(p for p in prot if p["beschreibung"].startswith("Kaputte Bilder gerettet"))
+    u = c.post(f"/api/protokolle/{eintrag['id']}/rueckgaengig?echt=true").json()
+    assert kopie.is_file() and sha(kopie) == vorher and u["probleme"]

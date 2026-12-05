@@ -324,10 +324,12 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     return neu.with_name(neu.name + ".xmp") if x.name.lower().endswith(
                         a.pfad.name.lower() + ".xmp") else neu.with_suffix(x.suffix)
 
+                neue_dateien = []  # Kopien und XMP-Dateien dieses Laufs: Stand am Ende merken
                 if modus == "kopieren":
                     alte_xmp = _sidecars(a.pfad)
                     shutil.copy2(a.pfad, neu)
                     schreibe({"op": "kopie", "quelle": str(a.pfad), "ziel": str(neu)})
+                    neue_dateien.append(neu)
                     # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen) gehören zur Kopie dazu
                     for x in alte_xmp:
                         x_neu = xmp_ziel(x)
@@ -335,6 +337,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                             shutil.copy2(x, x_neu)
                             schreibe({"op": "kopie", "quelle": str(x), "ziel": str(x_neu)})
                             kopierte_xmp.add(x_neu)
+                            neue_dateien.append(x_neu)
                 elif neu != a.pfad:
                     alte_xmp = _sidecars(a.pfad)
                     shutil.move(str(a.pfad), str(neu))
@@ -354,6 +357,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     if not xmp.exists():
                         xmp.write_text(xmp_sidecar(a), encoding="utf-8")
                         schreibe({"op": "sidecar", "ziel": str(xmp)})
+                        neue_dateien.append(xmp)
                     elif xmp in kopierte_xmp and shutil.which("exiftool"):
                         # mitkopierte XMP (z. B. Lightroom): Tags in die Kopie ergänzen, das Original bleibt
                         if exif is None:
@@ -378,6 +382,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                                   "sicherung_stand": _stand(Path(str(neu) + "_original")), "bild_id": a.bild_id})
                         # Dateigröße hat sich geändert: Index nachführen, sonst wird neu analysiert
                         pfad_aenderungen.append((a.bild_id, str(neu), str(neu)))
+                for x in neue_dateien:
+                    # Rückgängig löscht nur, was seitdem niemand verändert hat (z. B. in Lightroom bearbeitet)
+                    schreibe({"op": "stand", "ziel": str(x), "stand": _stand(x)})
                 zaehler["ok"] += 1
             except Exception as ex:
                 zaehler["fehler"] += 1
@@ -394,9 +401,24 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     eintraege = [json.loads(z) for z in protokoll.read_text("utf-8").splitlines() if z.strip()]
     ordner, schritte, probleme, pfad_aenderungen = set(), [], [], []
+    # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
+    staende = {}
+    for e in eintraege:
+        if e.get("stand") and e["op"] in ("kopie", "sidecar", "stand"):
+            staende[e["ziel"]] = e["stand"]
+
+    def veraendert(ziel: Path) -> bool:
+        soll = staende.get(str(ziel))
+        return bool(soll) and _stand(ziel) != soll
+
     for e in reversed(eintraege):
         op, ziel = e["op"], Path(e["ziel"])
         try:
+            if op == "stand":
+                continue
+            if op in ("kopie", "sidecar") and ziel.exists() and veraendert(ziel):
+                probleme.append(f"Übersprungen (seit dem Lauf verändert, bleibt erhalten): {ziel}")
+                continue
             if op == "kopie":
                 if ziel.exists() and Path(e["quelle"]).exists():  # Original muss noch da sein
                     schritte.append(f"Kopie löschen: {ziel}")

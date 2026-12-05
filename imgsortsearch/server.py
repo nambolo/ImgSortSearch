@@ -1259,6 +1259,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 gerettet.append(dict(r, id=i))
                 # "kopie": Rückgängig löscht die neue Datei wieder (solange das Original noch da ist)
                 f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
+                                    "stand": sortieren._stand(Path(r["ziel"])),
                                     "zeit": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False) + "\n")
         if gerettet:
             with z.db.verbindung() as v:
