@@ -122,8 +122,10 @@ async function status() {
     $("#e-status").innerHTML = statusText(s);
     zeigeAusfuehrlich(s.ausfuehrlich);
   } catch (e) { /* Server startet noch */ }
-  statusTimer = setTimeout(status, S.indexLief ? 1000 : 2500);
+  // Fenster im Hintergrund oder minimiert: seltener fragen, beim Zurückkommen sofort
+  statusTimer = setTimeout(status, S.indexLief ? 1000 : (document.hidden ? 15000 : 2500));
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden) status(); });
 
 function statusText(s) {
   const f = Object.entries(s.modell_fehler || {});

@@ -87,9 +87,9 @@ class Zustand:
     def ausfuehrlich_info(self) -> dict:
         a = self.e["beschreibung"]["ausfuehrlich"]
         sek = self.db.meta("lang_sek_pro_bild")
+        zahlen = self.db.zahlen(zusatz_kategorien(self.e.werte), drosseln=self.indexer.status["laeuft"])
         return {"aktiv": a["aktiv"], "modell": a["modell"], "vorhanden": modelle.ausfuehrlich_vorhanden(a["modell"]),
-                "offen": self.indexer.offen_lang(),
-                "fertig": self.db.eins("SELECT COUNT(*) AS n FROM bilder WHERE beschreibung_lang IS NOT NULL")["n"],
+                "offen": zahlen["offen_lang"], "fertig": zahlen["lang_fertig"],
                 "sek_pro_bild": float(sek) if sek else None, "download": self.m.download.status}
 
     def _personen_zuordnen(self):
@@ -139,13 +139,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status():
-        zahlen = {r["k"]: r["n"] for r in z.db.abfrage(f"SELECT {KAT} AS k, COUNT(*) AS n FROM bilder GROUP BY k")}
-        gesamt = sum(zahlen.values())
-        for k in zusatz_kategorien(z.e.werte):  # Zusatzkategorien zählen extra, ein Bild kann in mehreren sein
-            zahlen[k] = z.db.eins("SELECT COUNT(*) AS n FROM bilder WHERE instr(zusatz, ?) > 0", (f",{k},",))["n"]
-        offen = z.db.eins("SELECT COUNT(*) AS n FROM bilder WHERE schritt_clip=0 AND fehler IS NULL")["n"]
-        return {"index": z.indexer.status, "kategorien": zahlen, "gesamt": gesamt,
-                "offen": offen, "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
+        zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=z.indexer.status["laeuft"])
+        return {"index": z.indexer.status, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
+                "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
 
