@@ -86,6 +86,48 @@ class Zeitmessung:
 TEXT_ENDUNGEN = {".png"}  # Screenshots sind fast immer PNG
 
 
+class FehlerFolge:
+    """Fehler eines Analyseschritts (Gesichter, Beschreibung) auseinanderhalten:
+
+    - Einzelne Bilder, an denen das Modell scheitert, gelten als erledigt, sobald der Schritt bei anderen
+      Bildern klappt. Sonst würden sie bei jedem Lauf (und im selben Lauf mehrfach) neu geladen.
+    - Scheitert er bei ``grenze`` Bildern nacheinander, liegt es am Modell (Treiber, Speicher): der Schritt
+      wird für den Rest des Laufs ausgesetzt und die Bilder bleiben offen für den nächsten Lauf."""
+
+    def __init__(self, grenze: int):
+        self.grenze = grenze
+        self.folge = 0
+        self.geklappt = False
+        self.aus = False
+        self.offen: list[int] = []
+        self._lock = threading.Lock()
+
+    def fehler(self, ids: list[int]) -> bool:
+        """Liefert True, wenn der Schritt jetzt ausgesetzt wird."""
+        with self._lock:
+            self.offen += ids
+            self.folge += 1
+            if self.folge >= self.grenze and not self.aus:
+                self.aus, self.offen = True, []
+                return True
+            return False
+
+    def erfolg(self) -> list[int]:
+        """Der Schritt klappt: bisher gescheiterte Bilder sind Einzelfälle (als erledigt markieren)."""
+        with self._lock:
+            self.folge, self.geklappt = 0, True
+            ids, self.offen = self.offen, []
+            return ids
+
+    def abschluss(self) -> list[int]:
+        """Ende des Durchgangs: Einzelfälle, falls der Schritt überhaupt bei einem Bild geklappt hat."""
+        with self._lock:
+            if self.aus or not self.geklappt:
+                return []
+            ids, self.offen = self.offen, []
+            return ids
+
+
 def vorschau_pfad(bild_id: int) -> Path:
     p = daten_ordner() / "vorschau" / f"{bild_id // 1000:03d}" / f"{bild_id}.jpg"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -311,6 +353,7 @@ class Indexer:
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
         self._zuletzt_aktiv: set[str] = set()
+        self._gesicht_fehler, self._besch_fehler = FehlerFolge(5), FehlerFolge(3)
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
 
@@ -581,6 +624,8 @@ class Indexer:
             if not offen:
                 return
         stapel = int(e["clip"].get("stapel", 16))
+        self._gesicht_fehler = FehlerFolge(grenze=5)  # je Bild
+        self._besch_fehler = FehlerFolge(grenze=3)    # je Stapel bzw. Einzelversuch
         t0 = time.time()
         zeiten = Zeitmessung()
         stapel_liste = [offen[i:i + stapel] for i in range(0, len(offen), stapel)]
@@ -648,18 +693,11 @@ class Indexer:
                     self.db.clip_vergessen()
 
                 # Beschreibungen im Stapel (Grafikkarte)
-                if beschreiber:
+                if beschreiber and not self._besch_fehler.aus:
                     brauchen = [(z, img) for z, img in geladen if not z["schritt_beschreibung"]]
                     if brauchen:
-                        try:
-                            with drossel.arbeit(self._stop), zeiten.messen("beschreibung", len(brauchen)):
-                                texte = beschreiber.beschreiben([img for _, img in brauchen])
-                            with self.db.verbindung() as v:
-                                for (z, _), (de, en) in zip(brauchen, texte):
-                                    v.execute("UPDATE bilder SET beschreibung=?, beschreibung_en=?, "
-                                              "schritt_beschreibung=1 WHERE id=?", (de, en, z["id"]))
-                        except Exception as ex:
-                            self._fehler(f"Beschreibung: {ex}")
+                        with drossel.arbeit(self._stop), zeiten.messen("beschreibung", len(brauchen)):
+                            self._beschreiben_stapel(beschreiber, brauchen)
 
                 # Gesichter und Text des vorigen Stapels müssen fertig sein, bevor dieser startet
                 with zeiten.messen("warten_auf_gesichter_ocr"):
@@ -684,6 +722,9 @@ class Indexer:
                     f.cancel()
             lader.shutdown(wait=True, cancel_futures=True)
             nach.shutdown(wait=True)
+            # einzelne Bilder, an denen ein Modell scheiterte, das sonst lief: erledigt
+            self._als_erledigt("schritt_gesichter", self._gesicht_fehler.abschluss())
+            self._als_erledigt("schritt_beschreibung", self._besch_fehler.abschluss())
             zeiten.protokollieren(endgueltig=True)
 
     def _bild_vorbereiten(self, z, zeiten: "Zeitmessung", clip=None, tensoren: dict | None = None):
@@ -701,6 +742,12 @@ class Indexer:
                         tensoren[z["id"]] = clip.vorbereiten(img)
             return z, img
         except Exception as ex:
+            if not _datei_da(z["pfad"]):
+                # Datei (oder das ganze Laufwerk) gerade nicht da: nicht dauerhaft als kaputt markieren,
+                # sonst wird das Bild nach dem Wiederanstecken nie analysiert. Der nächste Lauf trägt
+                # verschwundene Dateien aus oder analysiert sie, wenn sie wieder da sind.
+                self._fehler(f"Nicht gefunden (Laufwerk getrennt?): {z['pfad']}")
+                return None
             with self.db.verbindung() as v:
                 v.execute("UPDATE bilder SET fehler=? WHERE id=?", (str(ex)[:300], z["id"]))
             return None
@@ -709,16 +756,63 @@ class Indexer:
         """Gesichter für einen Stapel (eigener Thread, parallel zur Texterkennung)."""
         if not gesichter:
             return
+        folge = self._gesicht_fehler
         for z, img in geladen:
-            if z["schritt_gesichter"]:
+            if z["schritt_gesichter"] or folge.aus:
                 continue
             try:
                 with self.drossel.arbeit(self._stop), zeiten.messen("gesichter"):
                     gef = gesichter.finde(img)
+            except Exception as ex:
+                self._fehler(f"Gesichter {Path(z['pfad']).name}: {ex}")
+                if folge.fehler([z["id"]]):
+                    self._schritt_aussetzen("gesichter", "Gesichtserkennung")
+                continue
+            try:
                 bw, bh = img.size  # Boxen relativ (0..1) speichern
                 self._gesichter_speichern(z["id"], gef, bw, bh, getattr(gesichter, "kennung", modelle.GESICHT_KENNUNG))
             except Exception as ex:
                 self._fehler(f"Gesichter {Path(z['pfad']).name}: {ex}")
+            self._als_erledigt("schritt_gesichter", folge.erfolg())
+
+    def _beschreiben_stapel(self, beschreiber, brauchen) -> None:
+        """Kurze Beschreibungen für einen Stapel. Scheitert der Stapel, einzeln versuchen: so hält ein
+        einzelnes Bild, an dem das Modell scheitert, nicht die anderen auf (und nicht jeden Lauf)."""
+        folge = self._besch_fehler
+        try:
+            ergebnisse = list(zip(brauchen, beschreiber.beschreiben([img for _, img in brauchen])))
+        except Exception as ex:
+            self._fehler(f"Beschreibung: {ex}")
+            if len(brauchen) == 1:
+                if folge.fehler([brauchen[0][0]["id"]]):
+                    self._schritt_aussetzen("beschreibung", "Bildbeschreibung")
+                return
+            ergebnisse = []
+            for z, img in brauchen:
+                if folge.aus or self._stop.is_set():
+                    break
+                try:
+                    ergebnisse.append(((z, img), beschreiber.beschreiben([img])[0]))
+                except Exception as ex1:
+                    self._fehler(f"Beschreibung {Path(z['pfad']).name}: {ex1}")
+                    if folge.fehler([z["id"]]):
+                        self._schritt_aussetzen("beschreibung", "Bildbeschreibung")
+        if ergebnisse:
+            with self.db.verbindung() as v:
+                for (z, _), (de, en) in ergebnisse:
+                    v.execute("UPDATE bilder SET beschreibung=?, beschreibung_en=?, "
+                              "schritt_beschreibung=1 WHERE id=?", (de, en, z["id"]))
+            self._als_erledigt("schritt_beschreibung", folge.erfolg())
+
+    def _schritt_aussetzen(self, schritt: str, name: str) -> None:
+        self._fehler(f"{name} für den Rest dieses Laufs ausgesetzt (scheitert bei mehreren Bildern nacheinander). "
+                     f"Die Bilder bleiben offen und kommen beim nächsten Lauf dran.")
+        self._zuletzt_aktiv.discard(schritt)  # nicht im selben Lauf gleich noch einmal versuchen
+
+    def _als_erledigt(self, spalte: str, ids: list[int]) -> None:
+        if ids:
+            with self.db.verbindung() as v:
+                v.executemany(f"UPDATE bilder SET {spalte}=1 WHERE id=?", [(i,) for i in ids])
 
     def _text_stapel(self, geladen, vek_map, ocr, zeiten: "Zeitmessung"):
         """Texterkennung für einen Stapel (eigener Thread, parallel zu den Gesichtern)."""
@@ -814,8 +908,10 @@ class Indexer:
                     try:
                         geladen.append((z, modelle.bild_laden(Path(z["pfad"]), max_kante=1024)))
                         self._setze(aktuell=z["id"], aktuell_pfad=z["pfad"])
-                    except Exception as ex:  # Datei weg oder kaputt: nicht bei jedem Lauf neu versuchen
+                    except Exception as ex:  # Datei kaputt: nicht bei jedem Lauf neu versuchen
                         self._fehler(f"Ausführliche Beschreibung {Path(z['pfad']).name}: {ex}")
+                        if not _datei_da(z["pfad"]):
+                            continue  # Laufwerk getrennt: beim nächsten Lauf nachholen
                         with self.db.verbindung() as v:
                             v.execute("UPDATE bilder SET schritt_lang=1 WHERE id=?", (z["id"],))
                 if not geladen:
@@ -892,6 +988,13 @@ class Indexer:
         log.warning(text)
         if len(self.status["fehler"]) < 50:
             self.status["fehler"].append(text)
+
+
+def _datei_da(pfad: str) -> bool:
+    try:
+        return Path(pfad).is_file()
+    except OSError:
+        return False
 
 
 def _zahl(n: int) -> str:
