@@ -1663,6 +1663,11 @@ async function ladeGrundlagen() {
     try { await ladeGrundlagen(); break; } catch { await new Promise((r) => setTimeout(r, 200)); }
   }
   if (!S.einst) { toast("Verbindung zum Programm fehlgeschlagen. Bitte neu starten.", true); return; }
+  api("/api/version").then((v) => {
+    const feld = document.getElementById("programm-version");
+    feld.textContent = v.text;
+    feld.title = v.commit ? `Programmstand ${v.commit}${v.datum ? " vom " + v.datum : ""} (wie in der Ausgabe von update.bat)` : "Kein git-Stand gefunden";
+  }).catch(() => {});
   await ladeFilter().catch(() => {});
   suchen();
   status();
