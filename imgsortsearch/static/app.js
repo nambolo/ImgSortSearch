@@ -52,6 +52,20 @@ function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "", n
   });
 }
 
+/* Fehlt das Vorschaubild (Datei beim Einlesen nicht lesbar, z. B. kaputt), statt des kaputten
+   Bild-Symbols des Browsers einen ruhigen Platzhalter zeigen */
+const KEINE_VORSCHAU = "data:image/svg+xml," + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#0b0d12"/>'
+  + '<path d="M50 41 L60 59 H40 Z" fill="none" stroke="#6b7280" stroke-width="2" stroke-linejoin="round"/>'
+  + '<path d="M50 48 V53 M50 56 V56.5" stroke="#6b7280" stroke-width="2" stroke-linecap="round"/></svg>');
+document.addEventListener("error", (ev) => {
+  const img = ev.target;
+  if (img.tagName !== "IMG" || !/\/api\/vorschau\//.test(img.src) || img.dataset.ohneVorschau) return;
+  img.dataset.ohneVorschau = "1";
+  img.src = KEINE_VORSCHAU;
+  if (!img.title) img.title = "Keine Vorschau: Die Datei ließ sich beim Einlesen nicht lesen (siehe „Kaputte Dateien“).";
+}, true);
+
 /* Nur eine Mitteilung: ohne „Abbrechen“, es gibt nichts abzubrechen */
 function mitteilung(titel, html) { return frage(titel, html, "OK", "", "", true); }
 
