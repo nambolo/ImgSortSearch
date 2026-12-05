@@ -43,6 +43,7 @@ def test_alter_index_bekommt_neue_spalten(tmp_path):
     datei = tmp_path / "alt.sqlite"
     Datenbank(datei)
     con = sqlite3.connect(datei)  # Stand vor den Zusatzkategorien nachbauen
+    con.execute("DROP INDEX ix_bilder_zaehlen")
     con.execute("ALTER TABLE bilder DROP COLUMN zusatz")
     con.execute("ALTER TABLE bilder DROP COLUMN zusatz_auto")
     con.execute("INSERT INTO bilder (pfad, kategorie_manuell) VALUES ('C:/a.jpg', 'Arbeit')")

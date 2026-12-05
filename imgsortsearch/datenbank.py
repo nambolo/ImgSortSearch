@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -119,9 +120,15 @@ def blobs_zu_matrix(blobs: list[bytes], dtype=np.float32) -> np.ndarray:
     return np.frombuffer(b"".join(blobs), dtype=np.float16).reshape(len(blobs), -1).astype(dtype)
 
 
+KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
+ZAEHL_SPALTEN = f"{KAT}, zusatz, schritt_clip, schritt_lang, fehler IS NULL, beschreibung_lang IS NOT NULL"
+
+
 class Datenbank:
     def __init__(self, datei: Path):
         self.datei = Path(datei)
+        self.stand = 0  # zählt jede Schreibtransaktion: Zwischenergebnisse wissen so, ob sie noch gelten
+        self._zahlen = None  # (stand, zusatz, zeitpunkt, dauer, ergebnis)
         self._lokal = threading.local()
         self.schreib_lock = threading.RLock()
         with self.verbindung() as v:
@@ -142,6 +149,9 @@ class Datenbank:
                 if spalte not in spalten:
                     v.execute(f"ALTER TABLE bilder ADD COLUMN {spalte} {typ}")
             v.execute("CREATE INDEX IF NOT EXISTS ix_bilder_gps ON bilder(gps_lat, gps_lon)")
+            # Zählen für die Statusanzeige nur über diesen schmalen Index statt über die ganze Tabelle
+            # (bei 250.000 Bildern sonst rund 1 GB lesen, alle paar Sekunden)
+            v.execute(f"CREATE INDEX IF NOT EXISTS ix_bilder_zaehlen ON bilder({ZAEHL_SPALTEN})")
             spalten = {r[1] for r in v.execute("PRAGMA table_info(gesichter)")}
             for spalte, typ in (("qualitaet", "REAL"), ("modell", "TEXT"), ("ignoriert", "INTEGER DEFAULT 0")):
                 if spalte not in spalten:  # ignoriert: vom Nutzer als "kein Gesicht" markiert
@@ -171,12 +181,39 @@ class Datenbank:
             except Exception:
                 con.rollback()
                 raise
+            finally:
+                self.stand += 1
 
     def abfrage(self, sql: str, params=()) -> list[sqlite3.Row]:
         return self._con().execute(sql, params).fetchall()
 
     def eins(self, sql: str, params=()):
         return self._con().execute(sql, params).fetchone()
+
+    def zahlen(self, zusatz: list[str], drosseln: bool = False) -> dict:
+        """Bilder je Kategorie und offene Schritte für die Statusanzeige, die alle paar Sekunden fragt.
+        Gerechnet wird nur neu, wenn seither geschrieben wurde. Mit drosseln (während eines Indexlaufs,
+        dauernd Änderungen) höchstens so oft, dass das Zählen selbst kaum Rechenzeit kostet."""
+        zusatz = tuple(zusatz)
+        jetzt = time.monotonic()
+        alt = self._zahlen
+        if alt and alt[1] == zusatz and (alt[0] == self.stand or (drosseln and jetzt - alt[2] < max(2.0, 20 * alt[3]))):
+            return alt[4]
+        stand = self.stand
+        spalten = "".join(f", SUM(instr(zusatz, ?) > 0) AS z{i}" for i in range(len(zusatz)))
+        zeilen = self.abfrage(
+            f"SELECT {KAT} AS k, COUNT(*) AS n, SUM(schritt_clip=0 AND fehler IS NULL) AS offen, "
+            "SUM(schritt_lang=0 AND schritt_clip=1 AND fehler IS NULL) AS offen_lang, "
+            f"SUM(beschreibung_lang IS NOT NULL) AS lang{spalten} FROM bilder INDEXED BY ix_bilder_zaehlen GROUP BY k",
+            tuple(f",{k}," for k in zusatz))
+        kategorien = {r["k"]: r["n"] for r in zeilen}
+        erg = {"kategorien": kategorien, "gesamt": sum(kategorien.values()),
+               "offen": sum(r["offen"] for r in zeilen), "offen_lang": sum(r["offen_lang"] for r in zeilen),
+               "lang_fertig": sum(r["lang"] for r in zeilen)}
+        for i, k in enumerate(zusatz):  # Zusatzkategorien zählen extra, ein Bild kann in mehreren sein
+            kategorien[k] = sum(r[f"z{i}"] for r in zeilen)
+        self._zahlen = (stand, zusatz, jetzt, time.monotonic() - jetzt, erg)
+        return erg
 
     def meta(self, schluessel: str) -> str | None:
         r = self.eins("SELECT wert FROM meta WHERE schluessel=?", (schluessel,))
@@ -223,6 +260,7 @@ class Datenbank:
             con = self._con()
             con.commit()
             con.execute("VACUUM")  # Platz auf der Festplatte wieder freigeben
+            self.stand += 1
         self.clip_vergessen()
         return n
 
