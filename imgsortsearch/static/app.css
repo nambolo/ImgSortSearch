@@ -336,3 +336,6 @@ main { min-width: 0; min-height: 0; position: relative; }
 #d-ordner-suche { min-width: 240px; }
 #d-ordner-aktion { justify-content: flex-end; flex-wrap: wrap; }
 #d-ordner-info { margin-right: auto; }
+
+/* Laufende Version unten rechts (zum Prüfen nach update.bat) */
+.programm-version { position: fixed; right: 8px; bottom: 6px; font-size: 11px; color: var(--text3); background: rgba(14,16,22,.85); padding: 2px 8px; border-radius: 8px; z-index: 4; user-select: text; cursor: default; font-variant-numeric: tabular-nums; }

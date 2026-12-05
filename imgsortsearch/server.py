@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from . import dubletten, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
+from .version import programm_version
 from .datenbank import Datenbank
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
@@ -142,6 +143,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 "offen": offen, "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
+
+    @app.get("/api/version")
+    def version():
+        return programm_version()
 
     @app.get("/api/einstellungen")
     def einstellungen_lesen():
