@@ -443,6 +443,7 @@ class Indexer:
     def dateien_einlesen(self):
         self._setze(phase="suchen", meldung="Suche Dateien ...", fertig=0, gesamt=0)
         gefunden: list[tuple[Path, int, float]] = []  # (Pfad, Größe, mtime)
+        unlesbar: list[str] = []  # Ordner/Dateien, die sich gerade nicht lesen ließen
         for q in self.e["quellen"]:
             if self._stop.is_set():
                 return
@@ -450,7 +451,7 @@ class Indexer:
             if qp.is_dir():
                 schon = len(gefunden)
                 gefunden += metadata.finde_bilder_mit_stat(
-                    qp, videos=False,
+                    qp, videos=False, unlesbar=unlesbar,
                     gefunden=lambda n: self._setze(meldung=f"Suche Dateien ... {schon + n:,} gefunden".replace(",", ".")))
         if self._stop.is_set():
             return
@@ -460,7 +461,15 @@ class Indexer:
         # verschwundene Dateien austragen (nur unterhalb erreichbarer Quellen)
         erreichbar = [str(Path(q)) for q in self.e["quellen"] if Path(q).is_dir()]
         vorhanden = {str(p) for p, _, _ in gefunden}
-        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar)]
+        # Was in einem Ordner liegt, der sich gerade nicht lesen ließ (keine Rechte, Netzlaufwerk hakt,
+        # Platte während der Suche abgezogen), ist nicht unbedingt weg: nicht austragen, sonst gingen Namen,
+        # Personen und von Hand gesetzte Kategorien verloren
+        unlesbar_set = set(unlesbar)
+        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar)
+               and pfad not in unlesbar_set and not (unlesbar and _unter(pfad, unlesbar))]
+        if unlesbar:
+            self._fehler(f"{_zahl(len(unlesbar))} Ordner/Dateien ließen sich nicht lesen und wurden übersprungen, "
+                         f"z. B. {unlesbar[0]}")
         if weg:
             bilder_entfernen(self.db, weg)
 

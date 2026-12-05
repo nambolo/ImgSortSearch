@@ -58,12 +58,15 @@ def finde_bilder(quelle: Path, videos: bool = False) -> list[Path]:
     return [p for p, _, _ in finde_bilder_mit_stat(quelle, videos)]
 
 
-def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None) -> list[tuple[Path, int, float]]:
+def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
+                          unlesbar: list[str] | None = None) -> list[tuple[Path, int, float]]:
     """Wie ``finde_bilder``, liefert aber gleich Größe und Änderungszeit mit: (Pfad, Größe, mtime).
 
     Unter Windows stehen diese Angaben schon im Ordnerverzeichnis (os.scandir), dann muss nicht jede
     Datei einzeln abgefragt werden. Bei 100.000+ Bildern auf einer externen Platte oder einem NAS
-    spart das viele Minuten. ``gefunden(n)`` wird ab und zu mit der bisherigen Anzahl aufgerufen."""
+    spart das viele Minuten. ``gefunden(n)`` wird ab und zu mit der bisherigen Anzahl aufgerufen.
+    In ``unlesbar`` (falls angegeben) landen Ordner und Dateien, die sich nicht lesen ließen: deren Bilder
+    sind nicht unbedingt weg (keine Rechte, Netzlaufwerk hakt) und dürfen nicht ausgetragen werden."""
     endungen = BILD_ENDUNGEN | (VIDEO_ENDUNGEN if videos else set())
     treffer = []
     stapel = [str(quelle)]
@@ -72,6 +75,8 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None) -> 
         try:
             eintraege = list(os.scandir(ordner))
         except OSError:  # keine Rechte, Laufwerk weg: wie os.walk überspringen
+            if unlesbar is not None:
+                unlesbar.append(ordner)
             continue
         for d in eintraege:
             name = d.name
@@ -86,6 +91,8 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None) -> 
                     continue
                 st = d.stat()
             except OSError:
+                if unlesbar is not None:
+                    unlesbar.append(d.path)
                 continue
             treffer.append((Path(d.path), st.st_size, st.st_mtime))
             if gefunden is not None and len(treffer) % 2000 == 0:

@@ -142,3 +142,32 @@ def test_einzelner_beschreibungsfehler_im_stapel_haelt_andere_nicht_auf(zustand)
     assert zeilen["a.jpg"]["beschreibung"] == "Ein Bild"
     assert zeilen["b.jpg"]["beschreibung"] is None
     assert all(r["schritt_beschreibung"] == 1 for r in zeilen.values())
+
+
+def test_unlesbarer_unterordner_wird_nicht_aus_dem_index_entfernt(zustand, heim, monkeypatch):
+    """Lässt sich ein Unterordner beim nächsten Lauf nicht lesen (Netzlaufwerk hakt, Rechte), dürfen
+    seine Bilder nicht ausgetragen werden: sonst sind Personen-Namen und Kategorien von Hand weg."""
+    import os
+    from conftest import mache_bild
+    z = zustand
+    unter = heim / "backup" / "urlaub"
+    mache_bild(unter / "u1.jpg", "iPhone 13", "2024:03:20 11:00:00", farbe=(20, 20, 220))
+    _lauf(z)
+    with z.db.verbindung() as v:
+        v.execute("UPDATE bilder SET kategorie_manuell='Privat' WHERE pfad LIKE '%u1.jpg'")
+    echt = os.scandir
+
+    def scandir(pfad):
+        if str(pfad) == str(unter):
+            raise PermissionError("Zugriff verweigert")
+        return echt(pfad)
+    monkeypatch.setattr(os, "scandir", scandir)
+    s = _lauf(z)
+    zeilen = _zeilen(z)
+    assert "u1.jpg" in zeilen and zeilen["u1.jpg"]["kategorie_manuell"] == "Privat"
+    assert any("nicht lesen" in f for f in s["fehler"])
+    # wieder lesbar und dann wirklich gelöscht: jetzt austragen
+    monkeypatch.setattr(os, "scandir", echt)
+    (unter / "u1.jpg").unlink()
+    _lauf(z)
+    assert "u1.jpg" not in _zeilen(z)
