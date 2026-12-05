@@ -264,3 +264,29 @@ def test_kopie_ohne_exif_verbindet_keine_serienbilder(zustand, heim):
     warte(lambda: not c.get("/api/status").json()["index"]["laeuft"])
     for g in suchen(c)["ergebnis"]["gruppen"]:
         assert not {"s1.jpg", "s2.jpg"} <= {b["name"] for b in g["bilder"]}
+
+
+def test_behalten_aus_fremder_gruppe_zaehlt_nicht(dub):
+    """Ordner-Auswahl: von jeder Gruppe muss ein eigenes Bild bleiben."""
+    c, _ = dub
+    g = suchen(c)["ergebnis"]["gruppen"][0]
+    alle = [b["id"] for b in g["bilder"]]
+    r = c.post("/api/dubletten/bereinigen", json={"gruppen": [{"nr": g["nr"], "behalten": [999999], "weg": alle}]})
+    assert r.status_code == 400
+    assert all(Path(b["pfad"]).exists() for b in g["bilder"])
+
+
+def test_ordner_bereinigen_laesst_je_gruppe_eins(dub, heim):
+    """Wie die Oberfläche bei gewählten Ordnern: alles in den Ordnern weg, außer die letzte Fassung."""
+    c, q = dub
+    g = suchen(c)["ergebnis"]["gruppen"][0]
+    gewaehlt = {str(q / "sicherung"), str(q / "WhatsApp"), str(q / "urlaub")}  # alle Kopien in gewählten Ordnern
+    weg = [b["id"] for b in g["bilder"] if b["ordner"] in gewaehlt]
+    behalten = [b["id"] for b in g["bilder"] if b["ordner"] not in gewaehlt] or [g["behalten"]]
+    weg = [i for i in weg if i not in behalten]
+    r = c.post("/api/dubletten/bereinigen", json={"quarantaene": str(heim / "qu"),
+                                                   "gruppen": [{"nr": g["nr"], "behalten": behalten, "weg": weg}]})
+    assert r.status_code == 200, r.text
+    assert sorted(r.json()["erledigt"]) == sorted(weg)
+    bleibt = [b for b in g["bilder"] if Path(b["pfad"]).exists()]
+    assert [b["id"] for b in bleibt] == [g["behalten"]]

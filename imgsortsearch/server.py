@@ -966,8 +966,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
         weg, behalten = [], set()
+        bekannt = {g["nr"]: {b["id"] for b in g["bilder"]} for g in (z.dubletten_ergebnis or {}).get("gruppen", [])}
         for g in daten.get("gruppen", []):
             b = {int(i) for i in g.get("behalten", [])}
+            mitglieder = bekannt.get(g.get("nr"))
+            if mitglieder is not None:
+                # Ordner-Auswahl: das behaltene Bild muss aus derselben Gruppe stammen, sonst bliebe von
+                # dieser Gruppe nichts übrig; aussortiert wird nur, was wirklich zur Gruppe gehört
+                b &= mitglieder
+                g = dict(g, weg=[i for i in g.get("weg", []) if int(i) in mitglieder])
             if not b:
                 raise HTTPException(400, "In jeder Gruppe muss mindestens ein Bild behalten werden.")
             # das behaltene Bild muss wirklich noch da sein, sonst wäre danach keine Fassung mehr übrig

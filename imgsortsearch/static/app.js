@@ -1164,7 +1164,7 @@ async function ladeProtokolle() {
 
 /* ------------------------------------------------------------ Dubletten */
 
-const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false };
+const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set() };
 
 function gbText(n) {
   return n >= 1073741824 ? `${(n / 1073741824).toLocaleString("de", { maximumFractionDigits: 1 })} GB` : groesseText(n);
@@ -1210,11 +1210,99 @@ function zeigeDublettenStatus(d) {
       neu.set(g.nr, k && k.size ? k : new Set(g.bilder.filter((b) => b.behalten).map((b) => b.id)));
     });
     D.wahl = neu;
+    // gewählte Ordner, in denen keine Dubletten mehr liegen, vergessen
+    const ordnerDa = new Set(D.gruppen.flatMap((g) => g.bilder.map((b) => b.ordner)));
+    D.ordnerWeg = new Set([...D.ordnerWeg].filter((o) => ordnerDa.has(o)));
     zeichneDubletten();
   }
 }
 
-function dubAngezeigt() { const f = $("#d-filter").value; return D.gruppen.filter((g) => !f || g.art === f); }
+function dubAngezeigt() {
+  const f = $("#d-filter").value;
+  if (f === "ordner") return D.gruppen.filter(dubImOrdner);
+  return D.gruppen.filter((g) => !f || g.art === f);
+}
+
+function dubImOrdner(g) { return g.bilder.some((b) => D.ordnerWeg.has(b.ordner)); }
+
+/* Auswahl nach Ordnern: Bilder in gewählten Ordnern aussortieren, alle anderen behalten.
+   Liegt die ganze Gruppe in gewählten Ordnern, bleibt das vorgeschlagene Bild (sonst das erste)
+   erhalten: von jeder Gruppe bleibt immer mindestens ein Exemplar. Gruppen ohne gewählten Ordner
+   gehen auf den Vorschlag zurück. */
+function dubOrdnerAnwenden(gruppen) {
+  gruppen.forEach((g) => {
+    let k;
+    if (!dubImOrdner(g)) k = g.bilder.filter((b) => b.behalten).map((b) => b.id);
+    else {
+      k = g.bilder.filter((b) => !D.ordnerWeg.has(b.ordner)).map((b) => b.id);
+      if (!k.length) k = [(g.bilder.find((b) => b.behalten) || g.bilder[0]).id];
+    }
+    if (!k.length) k = [g.bilder[0].id];
+    D.wahl.set(g.nr, new Set(k));
+  });
+}
+
+/* Übersicht: je Ordner, wie viele Dubletten dort liegen und wie viele davon aussortiert würden */
+function dubOrdnerListe() {
+  const m = new Map();
+  // bei „Nur gewählte Ordner“ trotzdem alle Ordner zeigen, sonst ließe sich nichts dazuwählen
+  const basis = $("#d-filter").value === "ordner" ? D.gruppen : dubAngezeigt();
+  basis.forEach((g) => {
+    const k = D.wahl.get(g.nr);
+    const hier = new Map();
+    g.bilder.forEach((b) => {
+      let o = m.get(b.ordner);
+      if (!o) { o = { ordner: b.ordner, id: b.id, dateien: 0, gruppen: 0, weg: 0, wegBytes: 0, bytes: 0, allein: 0 }; m.set(b.ordner, o); }
+      o.dateien++;
+      o.bytes += b.groesse;
+      if (!k.has(b.id)) { o.weg++; o.wegBytes += b.groesse; }
+      hier.set(b.ordner, (hier.get(b.ordner) || 0) + 1);
+    });
+    hier.forEach((n, ordner) => {
+      const o = m.get(ordner);
+      o.gruppen++;
+      if (n === g.bilder.length) o.allein++;  // alle Kopien der Gruppe liegen in diesem Ordner
+    });
+  });
+  return [...m.values()].sort((a, b) => b.dateien - a.dateien || a.ordner.localeCompare(b.ordner));
+}
+
+function zeichneOrdner() {
+  $("#d-ordner-karte").hidden = !D.gruppen.length;
+  if (!D.gruppen.length) return;
+  const alle = dubOrdnerListe();
+  const such = $("#d-ordner-suche").value.trim().toLowerCase();
+  const liste = such ? alle.filter((o) => o.ordner.toLowerCase().includes(such)) : alle;
+  // gewählte Ordner immer oben zeigen, auch wenn sie nicht zum Filter passen
+  const gewaehlt = alle.filter((o) => D.ordnerWeg.has(o.ordner) && !liste.includes(o));
+  const zeigen = [...gewaehlt, ...liste.slice(0, 300)];
+  $("#d-ordner").innerHTML = `<div class="d-ordner-zeile kopf"><span></span><span>Ordner</span><span>Dubletten</span><span>Gruppen</span><span>Aussortieren</span><span></span></div>`
+    + zeigen.map((o) => `<label class="d-ordner-zeile ${D.ordnerWeg.has(o.ordner) ? "gewaehlt" : ""}" title="${esc(o.ordner)}">
+      <input type="checkbox" data-ordner="${esc(o.ordner)}" ${D.ordnerWeg.has(o.ordner) ? "checked" : ""}>
+      <span class="d-ordner-pfad">${esc(o.ordner)}${o.allein ? `<small class="hinweis"> · ${o.allein} ${o.allein === 1 ? "Gruppe liegt" : "Gruppen liegen"} nur hier</small>` : ""}</span>
+      <span><b>${o.dateien.toLocaleString("de")}</b> <small class="hinweis">${gbText(o.bytes)}</small></span>
+      <span>${o.gruppen.toLocaleString("de")}</span>
+      <span class="${o.weg ? "d-ordner-weg" : "hinweis"}">${o.weg ? `${o.weg.toLocaleString("de")} · ${gbText(o.wegBytes)}` : "–"}</span>
+      <button class="knopf leicht klein" data-ordner-explorer="${o.id}" title="Im Explorer zeigen">Öffnen</button>
+    </label>`).join("")
+    + (liste.length > 300 ? `<div class="hinweis">… und ${(liste.length - 300).toLocaleString("de")} weitere Ordner. Zum Eingrenzen oben filtern.</div>` : "")
+    + (!zeigen.length ? `<div class="hinweis">Kein Ordner passt zum Filter.</div>` : "");
+  const gr = dubOrdnerGruppen();
+  const weg = gr.flatMap(dubWeg);
+  const nurHier = gr.filter((g) => g.bilder.every((b) => D.ordnerWeg.has(b.ordner))).length;
+  $("#d-ordner-info").innerHTML = D.ordnerWeg.size
+    ? `${D.ordnerWeg.size.toLocaleString("de")} Ordner gewählt, ${gr.length.toLocaleString("de")} Gruppen betroffen.`
+      + (nurHier ? ` Bei ${nurHier.toLocaleString("de")} ${nurHier === 1 ? "Gruppe liegen" : "Gruppen liegen"} alle Kopien in gewählten Ordnern: dort bleibt je eine erhalten.` : "")
+    : `${alle.length.toLocaleString("de")} Ordner enthalten Dubletten.`;
+  $("#d-ordner-bereinigen").textContent = `Gewählte Ordner bereinigen (${weg.length.toLocaleString("de")} Dateien)`;
+  $("#d-ordner-bereinigen").disabled = !weg.length;
+  $("#d-ordner-leeren").hidden = !D.ordnerWeg.size;
+}
+
+function dubOrdnerGruppen() {
+  const f = $("#d-filter").value;
+  return D.gruppen.filter((g) => dubImOrdner(g) && (f === "ordner" || !f || g.art === f));
+}
 
 function dubWeg(g) { const k = D.wahl.get(g.nr); return g.bilder.filter((b) => !k.has(b.id)); }
 
@@ -1230,12 +1318,14 @@ function zeichneDubletten() {
   $("#d-sammel").hidden = !D.gruppen.length;
   $("#d-alle").textContent = `Alle angezeigten bereinigen (${wegAlle.length.toLocaleString("de")} Dateien)`;
   $("#d-alle").disabled = !wegAlle.length;
+  zeichneOrdner();
   if (!D.gruppen.length) {
     $("#d-gruppen").innerHTML = `<div class="karte hinweis">Keine Dubletten gefunden.</div>`;
     return;
   }
   if (!gr.length) {
-    $("#d-gruppen").innerHTML = `<div class="karte hinweis">Keine ${$("#d-filter").value === "exakt" ? "exakt gleichen" : "ähnlichen"} Gruppen. `
+    const f = $("#d-filter").value;
+    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${f === "ordner" ? "Keine Gruppen in gewählten Ordnern. Oben unter „Ordner mit Dubletten“ Ordner anhaken." : `Keine ${f === "exakt" ? "exakt gleichen" : "ähnlichen"} Gruppen.`} `
       + `Unter „Alle Gruppen“ sind ${D.gruppen.length.toLocaleString("de")} zu sehen.</div>`;
     return;
   }
@@ -1266,6 +1356,28 @@ function zeichneDubletten() {
 }
 
 $("#d-filter").onchange = zeichneDubletten;
+$("#d-ordner-suche").oninput = zeichneOrdner;
+$("#d-ordner").addEventListener("click", (ev) => {
+  const ex = ev.target.closest("[data-ordner-explorer]");
+  if (!ex) return;
+  ev.preventDefault();
+  api(`/api/bilder/${ex.dataset.ordnerExplorer}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true));
+});
+$("#d-ordner").addEventListener("change", (ev) => {
+  const cb = ev.target.closest("[data-ordner]");
+  if (!cb) return;
+  const o = cb.dataset.ordner;
+  if (cb.checked) D.ordnerWeg.add(o); else D.ordnerWeg.delete(o);
+  dubOrdnerAnwenden(D.gruppen.filter((g) => g.bilder.some((b) => b.ordner === o)));
+  zeichneDubletten();
+});
+$("#d-ordner-leeren").onclick = () => {
+  const betroffen = D.gruppen.filter(dubImOrdner);
+  D.ordnerWeg.clear();
+  dubOrdnerAnwenden(betroffen);
+  zeichneDubletten();
+};
+$("#d-ordner-bereinigen").onclick = () => dubBereinigen(dubOrdnerGruppen());
 
 $("#d-gruppen").addEventListener("click", (ev) => {
   const ex = ev.target.closest("[data-explorer]");

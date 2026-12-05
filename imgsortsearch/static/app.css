@@ -324,3 +324,15 @@ main { min-width: 0; min-height: 0; position: relative; }
 .modell-name small { color: var(--text3); font-size: 12px; }
 .modell-groesse { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .modelle-summe { margin-top: 2px; }
+.d-ordner-liste { display: flex; flex-direction: column; max-height: 420px; overflow-y: auto; border: 1px solid var(--linie); border-radius: 10px; }
+.d-ordner-zeile { display: grid; grid-template-columns: 28px minmax(0, 1fr) 130px 80px 150px 76px; gap: 10px; align-items: center; padding: 7px 12px; border-bottom: 1px solid var(--linie); font-size: 13px; cursor: pointer; }
+.d-ordner-zeile:last-child { border-bottom: 0; }
+.d-ordner-zeile:hover { background: var(--bg2); }
+.d-ordner-zeile.kopf { position: sticky; top: 0; background: var(--flaeche); color: var(--text3); font-size: 12px; cursor: default; z-index: 1; }
+.d-ordner-zeile.gewaehlt { background: rgba(239,68,68,.08); }
+.d-ordner-pfad { word-break: break-all; }
+.d-ordner-weg { color: var(--schlecht); font-weight: 600; }
+.d-ordner-zeile .knopf.klein { padding: 3px 9px; font-size: 12px; }
+#d-ordner-suche { min-width: 240px; }
+#d-ordner-aktion { justify-content: flex-end; flex-wrap: wrap; }
+#d-ordner-info { margin-right: auto; }

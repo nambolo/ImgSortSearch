@@ -246,10 +246,21 @@
           <div class="balken" id="d-balken-box" hidden><div id="d-balken"></div></div>
           <div class="zaehler abstand-oben" id="d-zaehler"></div>
           <div class="zeile abstand-oben" id="d-sammel" hidden>
-            <select id="d-filter"><option value="">Alle Gruppen</option><option value="exakt">Nur exakt gleiche</option><option value="aehnlich">Nur ähnliche</option></select>
+            <select id="d-filter"><option value="">Alle Gruppen</option><option value="exakt">Nur exakt gleiche</option><option value="aehnlich">Nur ähnliche</option><option value="ordner">Nur gewählte Ordner</option></select>
             <button class="knopf primaer" id="d-alle">Alle angezeigten bereinigen</button>
           </div>
           <p class="hinweis">Klick auf ein Bild wechselt zwischen Behalten und Aussortieren. Jeder Lauf lässt sich unter „Sortieren → Bisherige Läufe“ rückgängig machen.</p>
+        </div>
+      </div>
+      <div class="karte abstand-oben" id="d-ordner-karte" hidden>
+        <div class="d-kopf"><div><h2>Ordner mit Dubletten</h2>
+          <p class="hinweis">Hake Ordner an, aus denen die Dubletten weg sollen. Aussortiert werden nur die doppelten Bilder darin, alle anderen Bilder im Ordner bleiben unberührt. Die Fassung in einem anderen Ordner bleibt erhalten. Liegen alle Kopien einer Gruppe in gewählten Ordnern, bleibt trotzdem eine erhalten (die vorgeschlagene).</p></div>
+          <input id="d-ordner-suche" placeholder="Ordner filtern …"></div>
+        <div class="d-ordner-liste" id="d-ordner"></div>
+        <div class="zeile abstand-oben" id="d-ordner-aktion">
+          <span class="hinweis" id="d-ordner-info"></span>
+          <button class="knopf leicht" id="d-ordner-leeren">Auswahl aufheben</button>
+          <button class="knopf primaer" id="d-ordner-bereinigen" disabled>Gewählte Ordner bereinigen</button>
         </div>
       </div>
       <div id="d-gruppen" class="d-gruppen"></div>
