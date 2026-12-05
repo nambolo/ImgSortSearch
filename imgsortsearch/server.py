@@ -60,6 +60,13 @@ class Zustand:
         threading.Thread(target=self._nachtragen, daemon=True).start()
 
     def _nachtragen(self):
+        try:
+            t = time.monotonic()
+            neu = self.db.indexe_anlegen()
+            if neu:
+                log.info("Indexe für die Oberfläche angelegt (%s) in %.1f s", ", ".join(neu), time.monotonic() - t)
+        except Exception:
+            log.exception("Indexe anlegen fehlgeschlagen")
         self._orte_zuordnen()
         try:
             self.db.suchtext_auffrischen()
@@ -254,27 +261,36 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ Bilder & Suche
 
+    filter_cache: dict = {}
+
     @app.get("/api/filter")
     def filter_werte():
+        # Die Listen ändern sich nur, wenn sich der Index ändert: so lange die letzte Antwort wiederverwenden
+        schluessel = (z.db.stand, json.dumps([t["name"] for t in z.e["themen"]]), json.dumps(z.e["kategorien"]))
+        if filter_cache.get("schluessel") != schluessel:
+            filter_cache["wert"] = _filter_berechnen()
+            filter_cache["schluessel"] = schluessel
+        return filter_cache["wert"]
+
+    def _filter_berechnen():
         jahre = [r["j"] for r in z.db.abfrage(
             "SELECT DISTINCT substr(datum,1,4) AS j FROM bilder WHERE datum IS NOT NULL ORDER BY j DESC")]
         kameras = [r["kamera"] for r in z.db.abfrage(
-            "SELECT kamera, COUNT(*) n FROM bilder GROUP BY kamera ORDER BY n DESC LIMIT 50")]
+            "SELECT kamera, COUNT(*) n FROM bilder GROUP BY kamera ORDER BY n DESC, kamera LIMIT 50")]
         # Themen, die bei mindestens einem Bild unter den erkannten Themen sind, mit Anzahl
         zaehler: dict[str, int] = {}
-        for r in z.db.abfrage("SELECT tags FROM bilder WHERE tags IS NOT NULL AND tags != ''"):
-            for t in r["tags"].split(","):
-                t = t.strip()
+        for r in z.db.abfrage("SELECT tags, COUNT(*) n FROM bilder WHERE tags IS NOT NULL AND tags != '' GROUP BY tags"):
+            for t in {t.strip() for t in r["tags"].split(",")}:
                 if t:
-                    zaehler[t] = zaehler.get(t, 0) + 1
+                    zaehler[t] = zaehler.get(t, 0) + r["n"]
         reihenfolge = [t["name"] for t in z.e["themen"]]
         themen = sorted(zaehler, key=lambda t: (reihenfolge.index(t) if t in reihenfolge else len(reihenfolge), t))
         laender = [{"name": r["ort_land"], "anzahl": r["n"]} for r in z.db.abfrage(
             "SELECT ort_land, COUNT(*) n FROM bilder WHERE ort_land IS NOT NULL AND ort_land != '' "
-            "GROUP BY ort_land ORDER BY n DESC")]
+            "GROUP BY ort_land ORDER BY n DESC, ort_land")]
         orte_liste = [{"name": r["ort_stadt"], "land": r["ort_land"], "anzahl": r["n"]} for r in z.db.abfrage(
             "SELECT ort_stadt, ort_land, COUNT(*) n FROM bilder WHERE ort_stadt IS NOT NULL AND ort_stadt != '' "
-            "GROUP BY ort_stadt, ort_land ORDER BY n DESC LIMIT 300")]
+            "GROUP BY ort_stadt, ort_land ORDER BY n DESC, ort_stadt LIMIT 300")]
         return {"jahre": jahre, "kameras": kameras, "laender": laender, "orte": orte_liste,
                 "themen": [{"name": t, "anzahl": zaehler[t]} for t in themen],
                 "kategorien": haupt_kategorien(z.e.werte) + [UNKLAR] + zusatz_kategorien(z.e.werte)}
@@ -657,13 +673,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """Alle Bilder mit GPS-Daten, kompakt: [id, Breite, Länge, Ortsnummer] und die Liste der Ortsnamen."""
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema)
         namen: dict[str, int] = {}
-        punkte = []
-        for r in z.db.abfrage(f"SELECT id, gps_lat, gps_lon, ort FROM bilder WHERE {wo} AND gps_lat IS NOT NULL "
-                              "AND gps_lon IS NOT NULL ORDER BY datum DESC", par):
-            n = namen.setdefault(r["ort"] or "", len(namen))
-            punkte.append([r["id"], round(r["gps_lat"], 6), round(r["gps_lon"], 6), n])
+        # schmaler Index (ix_bilder_karte) statt ganzer Zeilen; Antwort direkt als JSON (bei 100.000+ Punkten
+        # kostete FastAPIs allgemeine Umwandlung jedes einzelnen Werts spürbar Zeit)
+        zeilen = z.db.abfrage(f"SELECT id, gps_lat, gps_lon, ort FROM bilder WHERE {wo} AND gps_lat IS NOT NULL "
+                              "AND gps_lon IS NOT NULL ORDER BY datum DESC", par)
+        if zeilen:
+            ids_, lat, lon, ort = zip(*zeilen)
+            nummer = [namen.setdefault(o or "", len(namen)) for o in ort]
+            punkte = [list(x) for x in zip(ids_, np.round(lat, 6).tolist(), np.round(lon, 6).tolist(), nummer)]
+        else:
+            punkte = []
         ohne = z.db.eins(f"SELECT COUNT(*) n FROM bilder WHERE {wo} AND gps_lat IS NULL", par)["n"]
-        return {"punkte": punkte, "orte": list(namen), "ohne_gps": ohne}
+        return JSONResponse({"punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
 
     @app.get("/api/karte/info")
     def karte_info():
@@ -690,19 +711,40 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ Themen
 
+    themen_cache: dict = {}
+
+    def _themen_zaehlen(themen, ids, mat) -> tuple[dict, dict]:
+        """Je Thema: wie viele Bilder es als wahrscheinlichstes Thema haben, und die 6 deutlichsten.
+        Blockweise gerechnet: die ganze Matrix als float32 wären bei 260.000 Bildern über 500 MB."""
+        anzahl_t = len(themen.themen)
+        zaehl = np.zeros(anzahl_t, dtype=np.int64)
+        kandidaten = [[] for _ in range(anzahl_t)]  # je Thema (Wahrscheinlichkeit, Index) der besten
+        for a in range(0, len(ids), 20000):
+            p = themen.wahrscheinlichkeiten(mat[a:a + 20000].astype(np.float32))
+            top = np.argmax(p, axis=1)
+            zaehl += np.bincount(top, minlength=anzahl_t)
+            for j in np.unique(top):
+                treffer = np.where(top == j)[0]
+                beste = treffer[np.argsort(-p[treffer, j])][:6]
+                kandidaten[j] += [(float(p[i, j]), a + int(i)) for i in beste]
+        zaehler, beispiele = {}, {}
+        for j, t in enumerate(themen.themen):
+            zaehler[t["name"]] = int(zaehl[j])
+            beispiele[t["name"]] = [int(ids[i]) for _, i in sorted(kandidaten[j], key=lambda x: -x[0])[:6]]
+        return zaehler, beispiele
+
     @app.get("/api/themen")
     def themen_uebersicht():
         themen = lade_themen(z.db, z.e, z.m, laden=False)
-        ids, mat = z.db.clip_matrix()
+        ids, mat = z.db.clip_matrix(halb=True)
         zaehler, beispiele = {}, {}
         if themen is not None and len(ids):
-            p = themen.wahrscheinlichkeiten(mat)
-            top = np.argmax(p, axis=1)
-            for j, t in enumerate(themen.themen):
-                treffer = np.where(top == j)[0]
-                zaehler[t["name"]] = int(len(treffer))
-                beste = treffer[np.argsort(-p[treffer, j])][:6]
-                beispiele[t["name"]] = [int(ids[i]) for i in beste]
+            # gleiche Bildvektoren und gleiche Themen: Ergebnis vom letzten Mal (Rechnen kostet ~1 s)
+            schluessel = (getattr(z.db, "_clip_stand", 0), len(ids), themen.vektoren.tobytes(), json.dumps(themen.themen, sort_keys=True, default=str))
+            if themen_cache.get("schluessel") != schluessel:
+                themen_cache["wert"] = _themen_zaehlen(themen, ids, mat)
+                themen_cache["schluessel"] = schluessel
+            zaehler, beispiele = themen_cache["wert"]
         return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []))
                            for t in z.e["themen"]],
                 "kategorien": z.e["kategorien"]}
@@ -722,9 +764,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def person_benennen(person_id: int, daten: dict = Body(...)):
         return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
 
+    vorschlag_cache: dict = {}
+
     @app.get("/api/personen/vorschlaege")
     def personen_vorschlaege():
-        return personen.vorschlaege(z.db, z.e.werte)
+        # liest alle Gesichtsvektoren; unverändert seit dem letzten Mal: dieselbe Antwort
+        schluessel = (z.db.stand, json.dumps(z.e.werte, sort_keys=True, default=str))
+        if vorschlag_cache.get("schluessel") != schluessel:
+            vorschlag_cache["wert"] = personen.vorschlaege(z.db, z.e.werte)
+            vorschlag_cache["schluessel"] = schluessel
+        return vorschlag_cache["wert"]
 
     @app.post("/api/personen/vorschlag")
     def personen_vorschlag_anwenden(daten: dict = Body(...)):

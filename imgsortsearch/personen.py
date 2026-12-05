@@ -432,9 +432,16 @@ def vorschlaege(db: Datenbank, einstellungen: dict | None = None, limit: int = 8
     zeilen = db.abfrage("SELECT g.person_id, g.vektor FROM gesichter g "
                         "WHERE g.person_id IS NOT NULL AND g.ignoriert=0 AND g.modell=?", (GESICHT_KENNUNG,))
     summen: dict[int, np.ndarray] = {}
-    for z in zeilen:
-        v = blob_zu_vektor(z["vektor"])
-        summen[z["person_id"]] = summen.get(z["person_id"], 0) + v / (np.linalg.norm(v) + 1e-9)
+    if zeilen:  # alle Gesichter auf einmal (bei 100.000 Gesichtern einzeln über eine Sekunde)
+        mat = _blobs_zu_matrix([z["vektor"] for z in zeilen])
+        mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
+        pids_roh = np.array([z["person_id"] for z in zeilen], dtype=np.int64)
+        ordnung = np.argsort(pids_roh, kind="stable")
+        eindeutig, start = np.unique(pids_roh[ordnung], return_index=True)
+        mat = mat[ordnung]
+        ende = list(start[1:]) + [len(mat)]
+        erstes = ordnung[start]  # Reihenfolge wie bisher: nach dem ersten Auftreten der Person
+        summen = {int(eindeutig[k]): mat[start[k]:ende[k]].sum(axis=0) for k in np.argsort(erstes)}
     liste = {p["id"]: p for p in personen_liste(db, min_anzahl=1)}
     pids = [p for p in summen if p in liste and (liste[p]["bilder"] >= 2 or liste[p]["name"])]
     leer = {"gruppen": [], "offen": 0}
@@ -573,7 +580,15 @@ def _vertreter(db: Datenbank, person_id: int, anzahl: int = 5) -> list[int]:
                         "WHERE person_id=? AND ignoriert=0 AND modell=?", (person_id, GESICHT_KENNUNG))
     if not zeilen:
         return []
-    mat = _norm(np.stack([blob_zu_vektor(z["vektor"]) for z in zeilen]))
+    if len(zeilen) > 3000:
+        # sehr große Personen (oft man selbst, 20.000+ Gesichter): eine Stichprobe genügt, um die typischen
+        # Gesichter zu finden; alle zu gruppieren dauerte Sekunden. Bestätigte Gesichter bleiben alle dabei.
+        fest = [z for z in zeilen if z["person_fest"]]
+        rest = [z for z in zeilen if not z["person_fest"]]
+        auswahl = np.random.default_rng(int(person_id)).choice(len(rest), max(0, 3000 - len(fest)), replace=False) \
+            if len(rest) > 3000 - len(fest) else range(len(rest))
+        zeilen = fest[:3000] + [rest[i] for i in sorted(auswahl)]
+    mat = _norm(_blobs_zu_matrix([z["vektor"] for z in zeilen]))
     ok, zentren = _kern(mat, np.array([bool(z["person_fest"]) for z in zeilen]), schwellen())
     naehe = (mat @ np.stack(zentren).T).max(axis=1) + 0.2 * np.array([z["q"] for z in zeilen])
     reihe = [i for i in np.argsort(-naehe) if ok[i]]
