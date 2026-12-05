@@ -364,7 +364,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # und auch dann, wenn der Suchtext eines Bildes (noch) nicht aktuell ist
             pids, rest, exakt = personen.namen_treffer(z.db, q)
             if pids:
-                bilder_p = personen.bilder_mit_personen(z.db, pids)
+                bilder_p = personen.bilder_mit_namen(z.db, q)
                 if rest and bilder_p:
                     tb, tp = text_suche_bedingung(rest)
                     teil = set()

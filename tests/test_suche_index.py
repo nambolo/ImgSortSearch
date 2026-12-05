@@ -103,6 +103,24 @@ def test_name_und_begriff_nur_bilder_der_person(client, zustand):
     assert namen(client, q="ann urlaub")[0] == "c.jpg"
 
 
+def test_zwei_namen_nur_bilder_mit_beiden(client, zustand):
+    """ "Anna Ben" zeigte alle Bilder von Anna ODER Ben. Gemeint sind Bilder, auf denen beide sind;
+    ein vollständiger Name ("Anna Müller") findet nur diese Person, nicht jede Anna."""
+    indizieren(client)
+    _person_benennen(client, "Anna")
+    with zustand.db.verbindung() as v:
+        ben = v.execute("INSERT INTO personen (name) VALUES ('Ben')").lastrowid
+        am = v.execute("INSERT INTO personen (name) VALUES ('Anna Müller')").lastrowid
+        for datei, pid in (("d.jpg", ben), ("b.jpg", ben), ("a.jpg", am)):
+            bid = v.execute("SELECT id FROM bilder WHERE pfad LIKE ?", (f"%{datei}",)).fetchone()[0]
+            v.execute("INSERT INTO gesichter (bild_id, x, y, w, h, score, vektor, person_id) "
+                      "VALUES (?, 0, 0, .1, .1, .9, x'00', ?)", (bid, pid))
+    assert namen(client, q="Anna Ben") == ["d.jpg"]
+    assert set(namen(client, q="Ben")) == {"b.jpg", "d.jpg"}
+    assert namen(client, q="Anna Müller") == ["a.jpg"]
+    assert set(namen(client, q="Anna")) == {"a.jpg", "c.jpg", "d.jpg"}
+
+
 def test_satzzeichen_in_der_suche(client):
     indizieren(client)
     assert "a.jpg" in namen(client, q="„Rechnung“,", art="text")
