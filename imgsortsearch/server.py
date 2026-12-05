@@ -105,7 +105,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             return JSONResponse({"detail": "Nur lokal erreichbar"}, status_code=403)
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("x-imgsortsearch") != "1":
             return JSONResponse({"detail": "Anfrage abgelehnt"}, status_code=403)
-        return await call_next(request)
+        antwort = await call_next(request)
+        # Oberfläche (index.html, app.js, app.css) nach einem Update nie veraltet aus dem Zwischenspeicher
+        # des Fensters nehmen: jedes Mal nachfragen, unverändert kommt nur ein kurzes 304 zurück
+        if not request.url.path.startswith("/api/") and "cache-control" not in antwort.headers:
+            antwort.headers["Cache-Control"] = "no-cache"
+        return antwort
 
     def bild_oder_404(bild_id: int):
         r = z.db.eins(f"SELECT *, {KAT} AS kategorie FROM bilder WHERE id=?", (bild_id,))
