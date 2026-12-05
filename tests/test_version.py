@@ -37,3 +37,19 @@ def test_version_endpunkt(zustand):
     with TestClient(erstelle_app(zustand)) as c:
         v = c.get("/api/version").json()
     assert v["version"] == __version__ and "text" in v
+
+
+def test_fenster_auf_kleinem_bildschirm_maximiert():
+    from imgsortsearch import app
+
+    class Bildschirm:
+        def __init__(self, w, h):
+            self.width, self.height = w, h
+
+    class Webview:
+        def __init__(self, w, h):
+            self.screens = [Bildschirm(w, h)]
+
+    assert app._bildschirm_zu_klein(Webview(1366, 768)) is True
+    assert app._bildschirm_zu_klein(Webview(2560, 1440)) is False
+    assert app._bildschirm_zu_klein(object()) is False  # ohne Angabe: normale Größe

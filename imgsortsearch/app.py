@@ -47,6 +47,13 @@ def main(argv=None) -> int:
     app = erstelle_app(zustand)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None))
     url = f"http://127.0.0.1:{port}/"
+    from .version import programm_version
+    stand = programm_version()
+    logging.getLogger(__name__).info("ImgSortSearch %s", stand["text"])
+    # Startadresse mit Programmstand: Ältere Fassungen schickten index.html ohne Cache-Control, das Fenster
+    # (WebView2) hielt sie dann eine Weile für frisch und zeigte nach einem Update die alte Oberfläche.
+    # Eine neue Adresse je Stand umgeht diesen Zwischenspeicher sicher.
+    fenster_url = f"{url}?stand={stand['commit'] or stand['version']}"
 
     if args.ohne_fenster:
         print(f"ImgSortSearch läuft auf {url}")
@@ -76,8 +83,8 @@ def main(argv=None) -> int:
         webview = None
     if webview is not None:
         try:
-            fenster = webview.create_window("ImgSortSearch", url, width=1440, height=900, min_size=(960, 640),
-                                            background_color="#0f1115")
+            fenster = webview.create_window("ImgSortSearch", fenster_url, width=1440, height=900, min_size=(960, 640),
+                                            background_color="#0f1115", maximized=_bildschirm_zu_klein(webview))
             zustand.fenster = fenster
             # Browserdaten (localStorage, Cache) im Datenordner statt im Benutzerprofil, und dauerhaft
             webview.start(private_mode=False, storage_path=str(daten_ordner() / "fenster"))
@@ -87,7 +94,7 @@ def main(argv=None) -> int:
             logging.getLogger(__name__).exception("Eigenes Fenster nicht möglich, öffne den Browser")
             zustand.fenster = None
 
-    webbrowser.open(url)
+    webbrowser.open(fenster_url)
     print(f"ImgSortSearch läuft auf {url}  (Beenden mit Strg+C)")
     try:
         while t.is_alive():
@@ -95,6 +102,15 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     return _beenden(zustand, server, t)
+
+
+def _bildschirm_zu_klein(webview) -> bool:
+    """Auf Laptops (z. B. 1366x768) ragte das 1440x900-Fenster unten unter die Taskleiste: dann maximiert öffnen."""
+    try:
+        b = webview.screens[0]
+        return b.width < 1500 or b.height < 1000
+    except Exception:
+        return False
 
 
 def _nur_alter_internet_explorer() -> bool:
