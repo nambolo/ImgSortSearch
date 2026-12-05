@@ -978,6 +978,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/protokolle/{pid}/rueckgaengig")
     def protokoll_rueckgaengig(pid: int, echt: bool = False):
+        if echt:
+            _nicht_beim_sortieren()
         r = z.db.eins("SELECT * FROM protokolle WHERE id=?", (pid,))
         if not r:
             raise HTTPException(404)
@@ -1052,6 +1054,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """``gruppen``: [{"behalten": [ids], "weg": [ids]}]. Jede Gruppe muss ein Bild behalten."""
         if z.dubletten.status["laeuft"]:
             raise HTTPException(409, "Die Dublettensuche läuft noch.")
+        _nicht_beim_sortieren()
         dubletten_auffrischen()
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
         if neu:
@@ -1078,12 +1081,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                                          "neu starten.")
             behalten |= b
             weg += [int(i) for i in g.get("weg", [])]
+        # Seit der Suche verändert (bearbeitet) oder die Bildnummer gehört inzwischen einer anderen Datei
+        # (SQLite vergibt die Nummer gelöschter Bilder neu): solche Dateien bleiben liegen
+        weg, veraltet = _wie_bei_der_suche([i for i in weg if i not in behalten])
         quarantaene = quarantaene_ordner(z.e)
         try:
             erg = dubletten.bereinigen(z.db, weg, behalten, d.get("ziel", "quarantaene"), quarantaene,
                                        daten_ordner() / "protokolle")
         except ValueError as ex:
+            if veraltet:
+                raise HTTPException(400, veraltet[0] + " Bitte die Dublettensuche neu starten.")
             raise HTTPException(400, str(ex))
+        erg["fehler"] = (veraltet + erg["fehler"])[:100]
         if erg["protokoll"]:
             ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
             with z.db.verbindung() as v:
@@ -1105,6 +1114,32 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.dubletten_ergebnis["gruppen"] = rest
             dubletten_merken()
         return erg
+
+    def _wie_bei_der_suche(ids: list[int]) -> tuple[list[int], list[str]]:
+        """Nur Bilder, deren Datei noch so groß ist wie bei der Dublettensuche."""
+        erwartet = {b["id"]: b for g in (z.dubletten_ergebnis or {}).get("gruppen", []) for b in g["bilder"]}
+        pfade = {}
+        for a in range(0, len(ids), 900):
+            teil = ids[a:a + 900]
+            pfade.update({r["id"]: r["pfad"] for r in z.db.abfrage(
+                f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)})
+        ok, veraltet = [], []
+        for i in ids:
+            e, p = erwartet.get(i), pfade.get(i)
+            if e is not None and p is not None:
+                try:
+                    groesse = Path(p).stat().st_size
+                except OSError:
+                    groesse = None  # fehlt: meldet bereinigen
+                if groesse is not None and groesse != e["groesse"]:
+                    veraltet.append(f"Seit der Suche verändert, bleibt liegen: {p}")
+                    continue
+            ok.append(i)
+        return ok, veraltet
+
+    def _nicht_beim_sortieren():
+        if z.sortier_status["laeuft"]:
+            raise HTTPException(409, "Das Sortieren läuft noch. Bitte warten, bis es fertig ist.")
 
     # ------------------------------------------------------------ Kaputte Dateien
 
@@ -1161,12 +1196,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """Kaputte Dateien in Quarantäne oder Papierkorb (wie bei den Dubletten, mit Rückgängig)."""
         if z.pruefung.status["laeuft"]:
             raise HTTPException(409, "Die Prüfung läuft noch.")
+        _nicht_beim_sortieren()
         dateipruefung.schema(z.db)
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
-        weg = _auffaellig(daten.get("ids", []))
+        # nach der Prüfung ersetzt oder repariert? Dann jetzt neu prüfen, eine heile Datei bleibt liegen
+        gewaehlt = _auffaellig(daten.get("ids", []))
+        weg = dateipruefung.noch_kaputt(z.db, gewaehlt)
+        if gewaehlt and not weg:
+            raise HTTPException(400, "Die gewählten Dateien sind inzwischen in Ordnung und bleiben liegen.")
         try:
             erg = dubletten.bereinigen(z.db, weg, set(), d.get("ziel", "quarantaene"), quarantaene_ordner(z.e),
                                        daten_ordner() / "protokolle", name="kaputt")

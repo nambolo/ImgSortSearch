@@ -741,6 +741,41 @@ def _besser(alt, b, grund, sicher):
     return neu if schluessel(neu) > schluessel(alt) else alt
 
 
+def noch_kaputt(db: Datenbank, ids: list[int]) -> list[int]:
+    """Vor dem Aussortieren: Ist die Datei noch die geprüfte? Wurde sie seitdem ersetzt oder repariert
+    (andere Größe oder Zeit), wird sie jetzt neu geprüft. Liefert nur Bilder, die weiterhin auffällig
+    sind; eine inzwischen heile Datei bleibt liegen und verschwindet aus der Liste."""
+    schema(db)
+    erg = []
+    for a in range(0, len(ids), 900):
+        teil = [int(i) for i in ids[a:a + 900]]
+        zeilen = db.abfrage(
+            f"SELECT p.bild_id, p.groesse, p.mtime, p.befund, b.pfad FROM dateipruefung p JOIN bilder b "
+            f"ON b.id=p.bild_id WHERE p.bild_id IN ({','.join('?' * len(teil))})", teil)
+        for z in zeilen:
+            try:
+                st = Path(z["pfad"]).stat()
+            except OSError:
+                erg.append(z["bild_id"])  # fehlt: das Aussortieren meldet es
+                continue
+            if st.st_size == z["groesse"] and abs(st.st_mtime - (z["mtime"] or 0)) <= 1:
+                if z["befund"] in BEFUNDE:
+                    erg.append(z["bild_id"])
+                continue
+            neu = pruefen(Path(z["pfad"]), "gruendlich")
+            if neu is None:
+                erg.append(z["bild_id"])
+                continue
+            with db.verbindung() as v:
+                v.execute("UPDATE dateipruefung SET modus=?, befund=?, detail=?, rettung=?, zeit=? WHERE bild_id=?",
+                          (neu["modus"], neu["befund"], neu["detail"],
+                           json.dumps(neu["rettung"]) if neu.get("rettung") else None,
+                           datetime.now().isoformat(timespec="seconds"), z["bild_id"]))
+            if neu["befund"] in BEFUNDE:
+                erg.append(z["bild_id"])
+    return erg
+
+
 def als_ok_markieren(db: Datenbank, ids: list[int]) -> int:
     """'Ist in Ordnung': bleibt so, bis sich die Datei ändert."""
     schema(db)

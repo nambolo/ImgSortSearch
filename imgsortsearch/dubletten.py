@@ -367,6 +367,16 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     platz = ",".join("?" * len(weg_ids))
     pfade = {r["id"]: Path(r["pfad"]) for r in db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({platz})",
                                                           weg_ids)}
+    # Dieselbe Datei über zwei Wege im Index (Verknüpfung, Junction, zweimal eingetragener Ordner):
+    # die "Kopie" ist in Wahrheit das behaltene Bild selbst und darf nicht weg
+    behalten_dateien = set()
+    behalten_liste = list(behalten_ids)
+    for a in range(0, len(behalten_liste), 900):
+        teil = behalten_liste[a:a + 900]
+        for r in db.abfrage(f"SELECT pfad FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil):
+            k = _datei_kennung(Path(r["pfad"]))
+            if k:
+                behalten_dateien.add(k)
     protokoll_ordner.mkdir(parents=True, exist_ok=True)
     # eigener Name je Lauf, auch bei zwei Läufen in derselben Sekunde: sonst landen beide im selben
     # Protokoll (Rückgängig nimmt beide zurück) und im selben Quarantäne-Ordner
@@ -390,6 +400,9 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             p = pfade.get(i)
             if p is None or not p.exists():
                 fehler.append(f"Nicht gefunden: {p or i}")
+                continue
+            if _datei_kennung(p) in behalten_dateien:
+                fehler.append(f"Ist dieselbe Datei wie das behaltene Bild (Verknüpfung), bleibt liegen: {p}")
                 continue
             try:
                 groesse = p.stat().st_size
@@ -422,6 +435,15 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
         prot_datei.unlink(missing_ok=True)
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
             "fehler": fehler[:100]}
+
+
+def _datei_kennung(p: Path) -> tuple[int, int] | None:
+    """Laufwerk und Dateinummer: gleich, wenn zwei Pfade auf dieselbe Datei zeigen."""
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
 # ---------------------------------------------------------------- Ergebnis merken
