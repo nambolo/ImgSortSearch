@@ -104,6 +104,10 @@ async function status() {
       bild.innerHTML = "";
     }
     bild.hidden = !i.laeuft && !letzteAktuell;
+    if (!letzteAktuell) {  // noch kein Vorschaubild: nicht "Kein Lauf aktiv" zeigen, während der Lauf schon vorbereitet
+      const t = i.laeuft ? "Wird vorbereitet …" : "Kein Lauf aktiv";
+      if (bild.textContent !== t) bild.innerHTML = `<span>${t}</span>`;
+    }
     const kz = $("#kat-zahlen");
     kz.innerHTML = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
       `<div data-kat="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
