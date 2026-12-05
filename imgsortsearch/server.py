@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import shutil
 import threading
@@ -15,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from . import dubletten, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
+from . import dateipruefung, dubletten, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
 from .version import programm_version
 from .datenbank import Datenbank
 from .drossel import Drossel
@@ -49,6 +50,10 @@ class Zustand:
         self.dubletten_datei = daten_ordner() / "dubletten-ergebnis.json"
         self.dubletten_ergebnis = None
         self.dubletten_geladen = False
+        self.pruef_stop = threading.Event()
+        self.pruefung = dateipruefung.Pruefung(self.db, self.pruef_stop)
+        self.pruefung.drossel = Drossel(self.e)
+        dateipruefung.schema(self.db)
         self.kacheln = orte.Kacheln()
         self.indexer.nach_metadaten.append(lambda: self._orte_zuordnen(im_lauf=True))
         # ältere Indexe: Ortsnamen und Suchtext einmal nachtragen (geht schnell, es wird kein Bild geöffnet)
@@ -907,8 +912,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         Die Bilddateien selbst werden nicht angefasst."""
         if daten.get("bestaetigt") is not True:
             raise HTTPException(400, "Bitte bestätigen.")
-        if z.indexer.status["laeuft"] or z.sortier_status["laeuft"] or z.dubletten.status.get("laeuft"):
-            raise HTTPException(409, "Es läuft gerade etwas (Index, Sortieren oder Dublettensuche). Bitte erst anhalten.")
+        if (z.indexer.status["laeuft"] or z.sortier_status["laeuft"] or z.dubletten.status.get("laeuft")
+                or z.pruefung.status.get("laeuft")):
+            raise HTTPException(409, "Es läuft gerade etwas (Index, Sortieren, Dublettensuche oder Dateiprüfung). "
+                                     "Bitte erst anhalten.")
         n = z.db.zuruecksetzen()
         for ordner in ("vorschau", "gesichter"):
             shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
@@ -1045,6 +1052,119 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.dubletten_ergebnis["gruppen"] = rest
             dubletten_merken()
         return erg
+
+    # ------------------------------------------------------------ Kaputte Dateien
+
+    @app.get("/api/dateipruefung")
+    def pruefung_lesen():
+        d = z.e.get("dubletten") or {}
+        # während des Laufs nur den Fortschritt (die Liste braucht den ganzen Index, die Oberfläche fragt oft)
+        laeuft = z.pruefung.status["laeuft"]
+        return {"status": z.pruefung.status, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
+                "dateien": None if laeuft else dateipruefung.liste(z.db),
+                "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
+                "papierkorb": papierkorb.verfuegbar()}
+
+    @app.post("/api/dateipruefung/starten")
+    def pruefung_starten(daten: dict = Body(default={})):
+        if z.pruefung.status["laeuft"]:
+            return {"gestartet": False}
+        modus = daten.get("modus", "gruendlich")
+        if modus not in ("schnell", "gruendlich"):
+            raise HTTPException(400, "Unbekannte Prüfart")
+        z.pruef_stop.clear()
+        z.pruefung.status.update(laeuft=True, phase="start", fertig=0, gesamt=0, gefunden=0, modus=modus,
+                                 meldung="Wird gestartet ...")
+
+        def lauf():
+            try:
+                with z.pruefung.drossel.hintergrund():
+                    z.pruefung.ausfuehren(modus, alles=bool(daten.get("alles")))
+            except Exception as ex:
+                log.exception("Dateiprüfung fehlgeschlagen")
+                z.pruefung.status.update(laeuft=False, phase="fehler", meldung=f"Fehler: {ex}")
+
+        threading.Thread(target=lauf, daemon=True).start()
+        return {"gestartet": True}
+
+    @app.post("/api/dateipruefung/stop")
+    def pruefung_stop():
+        z.pruef_stop.set()
+        return {"ok": True}
+
+    def _auffaellig(ids) -> list[int]:
+        """Nur Bilder, die die Prüfung als kaputt oder beschädigt gemeldet hat."""
+        ids = [int(i) for i in ids]
+        erg = []
+        for a in range(0, len(ids), 900):
+            teil = ids[a:a + 900]
+            erg += [r["bild_id"] for r in z.db.abfrage(
+                f"SELECT bild_id FROM dateipruefung WHERE bild_id IN ({','.join('?' * len(teil))}) "
+                f"AND befund IN ({','.join('?' * len(dateipruefung.BEFUNDE))})", teil + list(dateipruefung.BEFUNDE))]
+        return erg
+
+    @app.post("/api/dateipruefung/aussortieren")
+    def pruefung_aussortieren(daten: dict = Body(...)):
+        """Kaputte Dateien in Quarantäne oder Papierkorb (wie bei den Dubletten, mit Rückgängig)."""
+        if z.pruefung.status["laeuft"]:
+            raise HTTPException(409, "Die Prüfung läuft noch.")
+        dateipruefung.schema(z.db)
+        neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
+        if neu:
+            z.e.aktualisieren({"dubletten": neu})
+        d = z.e["dubletten"]
+        weg = _auffaellig(daten.get("ids", []))
+        try:
+            erg = dubletten.bereinigen(z.db, weg, set(), d.get("ziel", "quarantaene"), quarantaene_ordner(z.e),
+                                       daten_ordner() / "protokolle", name="kaputt")
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        if erg["protokoll"]:
+            ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
+            with z.db.verbindung() as v:
+                v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                          (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
+                           f"Kaputte Dateien aussortiert ({ort}), {len(erg['erledigt'])} Dateien"))
+            erg["protokoll_id"] = z.db.eins("SELECT MAX(id) AS i FROM protokolle")["i"]
+        bilder_entfernen(z.db, erg["erledigt"])
+        return erg
+
+    @app.post("/api/dateipruefung/retten")
+    def pruefung_retten(daten: dict = Body(...)):
+        """Lesbaren Teil als neue Datei neben dem Original speichern. Das Original bleibt unverändert."""
+        ids = _auffaellig(daten.get("ids", []))
+        if not ids:
+            raise HTTPException(400, "Keine kaputten Dateien gewählt.")
+        pfade = {r["id"]: r["pfad"] for r in z.db.abfrage(
+            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(ids))})", ids)}
+        protokolle_ordner = daten_ordner() / "protokolle"
+        protokolle_ordner.mkdir(parents=True, exist_ok=True)
+        prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
+        gerettet, fehler = [], []
+        with open(prot, "a", encoding="utf-8") as f:
+            for i in ids:
+                try:
+                    r = dateipruefung.retten(Path(pfade[i]))
+                except Exception as ex:
+                    fehler.append(f"{Path(pfade[i]).name}: {ex}")
+                    continue
+                gerettet.append(dict(r, id=i))
+                # "kopie": Rückgängig löscht die neue Datei wieder (solange das Original noch da ist)
+                f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
+                                    "zeit": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False) + "\n")
+        if gerettet:
+            with z.db.verbindung() as v:
+                v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                          (str(prot), datetime.now().isoformat(timespec="seconds"),
+                           f"Kaputte Bilder gerettet (Kopien), {len(gerettet)} Dateien"))
+        else:
+            prot.unlink(missing_ok=True)
+        return {"gerettet": gerettet, "fehler": fehler[:100]}
+
+    @app.post("/api/dateipruefung/in-ordnung")
+    def pruefung_in_ordnung(daten: dict = Body(...)):
+        """Fehlalarm: Datei nicht mehr melden, bis sie sich ändert."""
+        return {"geaendert": dateipruefung.als_ok_markieren(z.db, _auffaellig(daten.get("ids", [])))}
 
     # ------------------------------------------------------------ Oberfläche
 

@@ -8,6 +8,7 @@ Lokales Programm für Windows, das ein großes Foto-Backup durchsuchbar macht un
 - **Ergebnisse:** als Raster mit Vorschaubildern oder als Liste mit großer Ansicht; markierte Bilder mit **Strg+C** kopieren und im Explorer mit **Strg+V** einfügen
 - **Kategorien selbst festlegen** (z. B. Arbeit, Privat, Natur, Tiere): automatisch über Themen („Whiteboard“, „Technische Zeichnung“ → Arbeit), Aufnahmezeit und eigene Regeln, oder per Hand für ganze Suchergebnisse
 - **Sortieren:** kopieren, verschieben oder an Ort und Stelle taggen, **Umbenennen optional**, Tags als XMP-Datei oder in die Datei; jeder Lauf ist **rückgängig** zu machen, Originale werden nie gelöscht
+- **Kaputte Dateien:** prüft alle Bilder auf Dateifehler, rettet Lesbares als Kopie, sortiert Kaputtes rückgängig machbar aus
 - **Dubletten:** findet exakt gleiche Dateien und ähnliche Fassungen (verkleinert, neu komprimiert, WhatsApp-Kopien), zeigt sie nebeneinander mit Auflösung, Größe und Aufnahmedaten und schlägt vor, welche Datei bleibt; Aussortiertes kommt in einen Quarantäne-Ordner oder den Papierkorb, rückgängig machbar
 - **Karte:** Fotos mit Standort (GPS) auf einer Karte, nach Ort gruppiert; Klick auf eine Gruppe zeigt alle Fotos von dort, ein Rechteck aufziehen zeigt alle Fotos in diesem Bereich. Beim einzelnen Bild eine kleine Karte. Suche nach Orten („München“, „Italien“), auch ohne Internet
 - **Index fortsetzen:** Start per Knopf, jederzeit anhalten; beim nächsten Mal werden nur neue oder geänderte Bilder analysiert
@@ -95,6 +96,14 @@ Laufwerke beim Aussortieren den Quarantäne-Ordner wählen.
    grün markiert, das bleiben soll (höchste Auflösung, Aufnahmedaten der Kamera, größte Datei, Name ohne „Kopie“,
    älteste Datei). Per Klick umstellen, dann die Gruppe oder alle angezeigten Gruppen bereinigen. Serienbilder
    (andere Aufnahmezeit laut Kamera) gelten nicht als Dubletten.
+9. **Kaputte Dateien:** prüft alle Bilder im Index auf Dateifehler (leer, nur Nullbytes, falscher Dateikopf, abgeschnitten,
+   nicht entschlüsselbar; bei JPEG auch Nullbyte-Lücken und ungültige Daten mitten im Bild). „Schnell“ liest nur Anfang
+   und Ende jeder Datei (Minuten), „Gründlich“ jede Datei ganz (je nach Festplatte Stunden). Anhalten und Fortsetzen
+   jederzeit, unveränderte Dateien werden nicht noch einmal geprüft. Aussortieren wie bei den Dubletten (Quarantäne
+   oder Papierkorb, rückgängig). Reparieren: Prüfsummen neu rechnen geht nicht, JPEG hat keine. „Retten“ speichert den
+   noch lesbaren Teil (bei abgeschnittenen JPEGs das Bild bis zur Bruchstelle, sonst die eingebettete Vorschau) als neue
+   Datei `…_repariert.jpg` neben dem Original; das Original bleibt unverändert. Liegt dasselbe Foto heil an anderer
+   Stelle (gleicher Name und Aufnahmezeit), wird es daneben angezeigt.
 
 ## Karte und Internet
 

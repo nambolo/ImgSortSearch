@@ -339,3 +339,20 @@ main { min-width: 0; min-height: 0; position: relative; }
 
 /* Laufende Version unten rechts (zum Prüfen nach update.bat) */
 .programm-version { position: fixed; right: 8px; bottom: 6px; font-size: 11px; color: var(--text3); background: rgba(14,16,22,.85); padding: 2px 8px; border-radius: 8px; z-index: 4; user-select: text; cursor: default; font-variant-numeric: tabular-nums; }
+
+/* Kaputte Dateien */
+.k-liste { display: flex; flex-direction: column; gap: 8px; }
+.k-zeile { display: grid; grid-template-columns: 26px 110px minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; background: var(--bg2); border: 1px solid var(--linie); border-radius: 11px; padding: 10px; }
+.k-zeile.gewaehlt { border-color: var(--akzent); }
+.k-zeile > input { margin-top: 6px; }
+.k-bild { width: 110px; height: 82px; border-radius: 8px; background: #0b0d12; display: flex; align-items: center; justify-content: center; overflow: hidden; color: var(--text3); font-size: 26px; cursor: zoom-in; }
+.k-bild img { width: 100%; height: 100%; object-fit: contain; }
+.k-info { display: flex; flex-direction: column; gap: 3px; font-size: 13px; word-break: break-all; min-width: 0; }
+.k-art { align-self: flex-start; font-size: 12px; padding: 2px 9px; border-radius: 8px; background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.45); }
+.k-art.beschaedigt { background: rgba(245,158,11,.15); border-color: rgba(245,158,11,.45); }
+.k-ersatz { display: flex; gap: 10px; font-size: 12.5px; word-break: break-all; min-width: 0; }
+.k-ersatz .k-bild { width: 80px; height: 60px; flex: none; }
+.k-ersatz .gut { color: var(--gut); }
+.k-knoepfe { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.k-knoepfe .knopf { padding: 3px 9px; font-size: 12px; }
+@media (max-width: 900px) { .k-zeile { grid-template-columns: 26px 90px minmax(0, 1fr); } .k-ersatz { grid-column: 2 / -1; } }

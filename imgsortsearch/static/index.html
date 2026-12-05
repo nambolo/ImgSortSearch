@@ -6,7 +6,7 @@
 <title>ImgSortSearch</title>
 <link rel="stylesheet" href="vendor/leaflet.css">
 <link rel="stylesheet" href="vendor/MarkerCluster.css">
-<link rel="stylesheet" href="app.css?v=2026-12-05c">
+<link rel="stylesheet" href="app.css?v=2026-12-05k">
 </head>
 <body>
 <div class="app">
@@ -22,6 +22,7 @@
       <button data-ansicht="karte"><i>⌖</i>Karte</button>
       <button data-ansicht="sortieren"><i>⇄</i>Sortieren</button>
       <button data-ansicht="dubletten"><i>⧉</i>Dubletten</button>
+      <button data-ansicht="kaputt"><i>⚠</i>Kaputte Dateien</button>
       <button data-ansicht="einstellungen"><i>⚙</i>Einstellungen</button>
     </nav>
     <div class="kategorie-zahlen" id="kat-zahlen"></div>
@@ -266,6 +267,46 @@
       <div id="d-gruppen" class="d-gruppen"></div>
     </section>
 
+    <!-- ======================= Kaputte Dateien ======================= -->
+    <section id="ansicht-kaputt" class="ansicht">
+      <header class="titel"><div><h1>Kaputte Dateien</h1><p>Prüft alle Bilder im Index auf Dateifehler: leer, abgeschnitten, ungültiger Dateikopf, beschädigte Bilddaten. Die Originale werden nur gelesen. Aussortieren geht wie bei den Dubletten in die Quarantäne oder den Papierkorb und lässt sich rückgängig machen.</p></div>
+        <button class="knopf primaer" id="k-starten">Prüfung starten</button></header>
+      <div class="spalten">
+        <div class="karte">
+          <h2>Prüfung</h2>
+          <div class="optionen">
+            <label><input type="radio" name="k-modus" value="gruendlich" checked><span><b>Gründlich</b><small>Liest jede Datei ganz und entschlüsselt das Bild. Findet auch beschädigte Bilddaten. Dauert bei sehr vielen Bildern Stunden, lässt sich jederzeit anhalten und später fortsetzen.</small></span></label>
+            <label><input type="radio" name="k-modus" value="schnell"><span><b>Schnell</b><small>Liest nur Anfang und Ende jeder Datei. Findet leere, abgeschnittene und falsche Dateien, aber keine Fehler mitten im Bild.</small></span></label>
+          </div>
+          <label class="schalter"><input type="checkbox" id="k-alles"><span></span>Alles neu prüfen (sonst nur neue und geänderte Dateien)</label>
+          <div id="k-meldung" class="hinweis abstand-oben">Noch nicht geprüft.</div>
+          <div class="balken abstand-oben" id="k-balken-box" hidden><div id="k-balken"></div></div>
+          <div class="zaehler abstand-oben" id="k-zaehler"></div>
+        </div>
+        <div class="karte">
+          <h2>Wohin mit aussortierten Dateien?</h2>
+          <div class="optionen">
+            <label><input type="radio" name="k-ziel" value="quarantaene" checked><span><b>Quarantäne-Ordner</b><small>Wie bei den Dubletten, in einem eigenen Unterordner „kaputt-…“ (empfohlen)</small></span></label>
+            <label id="k-papierkorb-wahl"><input type="radio" name="k-ziel" value="papierkorb"><span><b>Windows-Papierkorb</b><small>Wie Löschen im Explorer, Platz wird erst beim Leeren frei</small></span></label>
+          </div>
+          <div class="feld" id="k-quarantaene-feld"><label>Quarantäne-Ordner</label>
+            <div class="zeile"><input id="k-quarantaene"><button class="knopf leicht" id="k-quarantaene-waehlen">Wählen …</button></div></div>
+          <p class="hinweis"><b>Reparieren:</b> Prüfsummen neu rechnen hilft nicht, JPEG-Fotos haben keine. Gerettet wird, was noch lesbar ist, immer als neue Datei neben dem Original („…_repariert.jpg“). Gibt es dasselbe Foto heil an anderer Stelle, steht es daneben.</p>
+        </div>
+      </div>
+      <div class="karte abstand-oben" id="k-liste-karte" hidden>
+        <div class="d-kopf"><div class="zeile">
+            <select id="k-filter"><option value="">Alle</option><option value="kaputt">Nur kaputte</option><option value="beschaedigt">Nur beschädigte</option><option value="ersatz">Mit heiler Fassung woanders</option><option value="rettbar">Rettbar</option></select>
+            <input id="k-suche" placeholder="Name oder Ordner filtern …">
+            <label class="hinweis"><input type="checkbox" id="k-alle-wahl"> alle angezeigten wählen</label></div>
+          <div class="zeile"><span class="hinweis" id="k-wahl-info"></span>
+            <button class="knopf leicht" id="k-ok">Ist in Ordnung</button>
+            <button class="knopf" id="k-retten">Lesbares retten (Kopie)</button>
+            <button class="knopf primaer" id="k-aussortieren">Aussortieren</button></div></div>
+        <div id="k-liste" class="k-liste"></div>
+      </div>
+    </section>
+
     <!-- ======================= Einstellungen ======================= -->
     <section id="ansicht-einstellungen" class="ansicht">
       <header class="titel"><div><h1>Einstellungen</h1><p>Alles läuft auf diesem Rechner. Es werden keine Bilder ins Internet gesendet.</p></div>
@@ -355,7 +396,7 @@
 <div class="programm-version" id="programm-version"></div>
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/leaflet.markercluster.js"></script>
-<script src="app.js?v=2026-12-05c"></script>
-<script src="karte.js?v=2026-12-05c"></script>
+<script src="app.js?v=2026-12-05k"></script>
+<script src="karte.js?v=2026-12-05k"></script>
 </body>
 </html>

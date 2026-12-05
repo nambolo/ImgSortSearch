@@ -353,9 +353,10 @@ def _quarantaene_ziel(quarantaene: Path, lauf: str, pfad: Path) -> Path:
 
 
 def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: str, quarantaene: Path,
-               protokoll_ordner: Path) -> dict:
+               protokoll_ordner: Path, name: str = "dubletten") -> dict:
     """Dateien in Quarantäne oder Papierkorb legen. Ein Bild, das zum Behalten markiert ist,
-    wird nie angefasst. Liefert Protokolldatei, verschobene Bild-ids und Fehler."""
+    wird nie angefasst. Liefert Protokolldatei, verschobene Bild-ids und Fehler.
+    ``name``: Anfang des Protokollnamens; bei anderen als Dubletten auch Anfang des Quarantäne-Unterordners."""
     if art not in ("quarantaene", "papierkorb"):
         raise ValueError("Unbekanntes Ziel")
     if art == "papierkorb" and not papierkorb.verfuegbar():
@@ -369,12 +370,15 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     protokoll_ordner.mkdir(parents=True, exist_ok=True)
     # eigener Name je Lauf, auch bei zwei Läufen in derselben Sekunde: sonst landen beide im selben
     # Protokoll (Rückgängig nimmt beide zurück) und im selben Quarantäne-Ordner
-    basis = f"{datetime.now():%Y%m%d-%H%M%S}"
+    basis = ("" if name == "dubletten" else f"{name}-") + f"{datetime.now():%Y%m%d-%H%M%S}"
     lauf, n = basis, 1
-    while (protokoll_ordner / f"dubletten-{lauf}.jsonl").exists() or (quarantaene / lauf).exists():
+    def prot_name(x):
+        return f"dubletten-{x}.jsonl" if name == "dubletten" else f"{x}.jsonl"
+
+    while (protokoll_ordner / prot_name(lauf)).exists() or (quarantaene / lauf).exists():
         n += 1
         lauf = f"{basis}_{n}"
-    prot_datei = protokoll_ordner / f"dubletten-{lauf}.jsonl"
+    prot_datei = protokoll_ordner / prot_name(lauf)
     erledigt, fehler, bytes_ = [], [], 0
     with open(prot_datei, "a", encoding="utf-8") as prot:
         def schreibe(e):

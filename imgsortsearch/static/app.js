@@ -65,7 +65,7 @@ function farbe(kat) { return S.farben[kat] || "#475069"; }
 function zeige(ansicht) {
   $$("nav button").forEach((b) => b.classList.toggle("aktiv", b.dataset.ansicht === ansicht));
   $$(".ansicht").forEach((a) => a.classList.toggle("aktiv", a.id === "ansicht-" + ansicht));
-  const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, einstellungen: ladeEinstellungen, karte: window.ladeKarte }[ansicht];
+  const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, kaputt: ladeKaputt, einstellungen: ladeEinstellungen, karte: window.ladeKarte }[ansicht];
   if (laden) Promise.resolve().then(laden).catch((e) => toast(e.message, true));
 }
 $$("nav button").forEach((b) => b.addEventListener("click", () => zeige(b.dataset.ansicht)));
@@ -1442,6 +1442,199 @@ $("#d-suchen").onclick = async () => {
     if (d.status.laeuft) await api("/api/dubletten/stop", { method: "POST" });
     else { await api("/api/dubletten/suchen", { method: "POST" }); D.wahl = new Map(); }
     ladeDubletten();
+  } catch (e) { toast(e.message, true); }
+};
+
+/* ------------------------------------------------------------ Kaputte Dateien */
+
+const KD = { dateien: [], wahl: new Set(), timer: null, geladen: false };
+
+async function ladeKaputt() {
+  const d = await api("/api/dateipruefung");
+  if (!KD.geladen) {
+    $(`input[name=k-ziel][value=${d.ziel === "papierkorb" && d.papierkorb ? "papierkorb" : "quarantaene"}]`).checked = true;
+    $("#k-quarantaene").value = d.quarantaene;
+    KD.geladen = true;
+  }
+  $("#k-papierkorb-wahl").hidden = !d.papierkorb;
+  kaputtFelder();
+  zeigeKaputtStatus(d);
+}
+
+function kaputtFelder() { $("#k-quarantaene-feld").hidden = $("input[name=k-ziel]:checked").value !== "quarantaene"; }
+$$("input[name=k-ziel]").forEach((r) => r.onchange = kaputtFelder);
+$("#k-quarantaene-waehlen").onclick = () => ordnerWaehlen("#k-quarantaene");
+
+const K_TEXT = { schnell: "schnell", gruendlich: "gründlich" };
+
+function zeigeKaputtStatus(d) {
+  const st = d.status;
+  clearTimeout(KD.timer);
+  $("#k-balken-box").hidden = !st.laeuft;
+  $("#k-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
+  if (st.laeuft) {
+    $("#k-starten").textContent = "Anhalten";
+    $("#k-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`
+      + (st.gefunden ? ` · ${st.gefunden.toLocaleString("de")} auffällig` : "");
+    KD.timer = setTimeout(() => ladeKaputt().catch(() => {}), 1000);
+    return;
+  }
+  const u = d.ueberblick;
+  const offen = u.gesamt - u.geprueft;
+  $("#k-starten").textContent = !u.geprueft ? "Prüfung starten" : offen > 0 ? `Fortsetzen (${offen.toLocaleString("de")} offen)` : "Erneut prüfen";
+  let text = st.phase === "fehler" ? st.meldung : st.phase === "angehalten" ? st.meldung : "";
+  if (!text) text = !u.geprueft ? "Noch nicht geprüft." : `Zuletzt geprüft ${datumText(u.zeit)}.`
+    + (offen > 0 ? ` ${offen.toLocaleString("de")} Bilder sind neu, geändert oder noch nicht dran.` : " Alle Bilder im Index sind geprüft.");
+  $("#k-meldung").textContent = text;
+  KD.dateien = d.dateien || [];
+  const ids = new Set(KD.dateien.map((f) => f.id));
+  KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
+  const kaputt = KD.dateien.filter((f) => f.schwere === "kaputt").length;
+  $("#k-zaehler").innerHTML = u.geprueft ? `
+    <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.gruendlich < u.geprueft ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
+    <div><b>${kaputt.toLocaleString("de")}</b>kaputt</div>
+    <div><b>${(KD.dateien.length - kaputt).toLocaleString("de")}</b>beschädigt</div>
+    ${u.uebersprungen ? `<div title="Nur in der Cloud oder gesperrt, beim nächsten Lauf wieder dran"><b>${u.uebersprungen.toLocaleString("de")}</b>nicht prüfbar</div>` : ""}` : "";
+  zeichneKaputt();
+}
+
+function kaputtAngezeigt() {
+  const f = $("#k-filter").value;
+  const such = $("#k-suche").value.trim().toLowerCase();
+  return KD.dateien.filter((x) => (!f || x.schwere === f || (f === "ersatz" && x.ersatz) || (f === "rettbar" && kaputtRettbar(x)))
+    && (!such || x.pfad.toLowerCase().includes(such)));
+}
+
+function kaputtRettbar(x) { return x.rettung && ["teilweise", "vorschau", "versuch"].includes(x.rettung.art); }
+
+function rettungText(r) {
+  if (!r) return "";
+  if (r.art === "teilweise") return r.progressiv ? "Rettbar: ganzes Bild, aber unscharf (progressives JPEG)"
+    : `Rettbar: etwa ${Math.round(r.anteil * 100)} % des Bildes von oben, der Rest grau`;
+  if (r.art === "vorschau") return `Rettbar: nur die eingebettete Vorschau (${r.breite} × ${r.hoehe})`;
+  if (r.art === "versuch") return "Retten lässt sich versuchen";
+  return "Nicht rettbar";
+}
+
+function zeichneKaputt() {
+  $("#k-liste-karte").hidden = !KD.dateien.length;
+  if (!KD.dateien.length) return;
+  const liste = kaputtAngezeigt();
+  const zeigen = liste.slice(0, 300);
+  $("#k-liste").innerHTML = zeigen.map((x) => {
+    const e = x.ersatz;
+    return `<div class="k-zeile ${KD.wahl.has(x.id) ? "gewaehlt" : ""}" data-id="${x.id}">
+      <input type="checkbox" data-wahl="${x.id}" ${KD.wahl.has(x.id) ? "checked" : ""}>
+      <div class="k-bild" data-vorschau="${x.id}" title="Vorschaubild aus dem Index, entstanden beim Einlesen. Die Datei selbst kann inzwischen schlechter aussehen."><img src="/api/vorschau/${x.id}" loading="lazy" alt="" onerror="this.replaceWith('⚠')"></div>
+      <div class="k-info"><b>${esc(x.name)}</b><span class="hinweis">${esc(x.ordner)}</span>
+        <span class="k-art ${x.schwere}">${x.schwere === "kaputt" ? "Kaputt" : "Beschädigt"}: ${esc(x.text)}</span>
+        <span class="hinweis">${groesseText(x.groesse)}${x.datum ? ` · ${esc(datumText(x.datum))}` : ""}${x.kamera ? ` · ${esc(x.kamera)}` : ""} · ${K_TEXT[x.modus] || ""} geprüft</span>
+        ${x.detail ? `<span class="hinweis" title="${esc(x.detail)}">${esc(x.detail.slice(0, 140))}</span>` : ""}
+        <span>${esc(x.schwere === "beschaedigt" ? "Lässt sich öffnen, zeigt aber vermutlich Fehler. Am besten selbst ansehen (Ordner öffnen) und entscheiden." : rettungText(x.rettung))}</span>
+        <div class="k-knoepfe">${kaputtRettbar(x) ? `<button class="knopf leicht" data-retten="${x.id}">Retten (Kopie)</button>` : ""}
+          <button class="knopf leicht" data-explorer="${x.id}">Ordner öffnen</button></div></div>
+      <div class="k-ersatz">${e ? `<div class="k-bild" data-gross="${e.id}"><img src="/api/vorschau/${e.id}" loading="lazy" alt=""></div>
+        <div class="k-info"><span class="${e.sicher ? "gut" : ""}">${e.sicher ? "✓ Heile Fassung gefunden" : "Vermutlich dasselbe Foto"}</span>
+          <b>${esc(e.name)}</b><span class="hinweis">${esc(e.ordner)}</span>
+          <span class="hinweis">${e.breite && e.hoehe ? `${e.breite} × ${e.hoehe} · ` : ""}${groesseText(e.groesse)} · ${esc(e.grund)}${e.geprueft ? " · geprüft, in Ordnung" : ""}</span>
+          <div class="k-knoepfe"><button class="knopf leicht" data-explorer="${e.id}">Ordner öffnen</button></div></div>`
+        : `<span class="hinweis">Keine andere Fassung im Index gefunden.</span>`}</div>
+    </div>`;
+  }).join("") + (liste.length > zeigen.length ? `<div class="hinweis">… und ${(liste.length - zeigen.length).toLocaleString("de")} weitere. „Alle angezeigten wählen“ gilt auch für diese.</div>` : "")
+    + (!liste.length ? `<div class="hinweis">Nichts passt zum Filter.</div>` : "");
+  const sichtbar = new Set(liste.map((x) => x.id));
+  const n = [...KD.wahl].filter((i) => sichtbar.has(i)).length;
+  $("#k-alle-wahl").checked = liste.length > 0 && n === liste.length;
+  $("#k-wahl-info").textContent = n ? `${n.toLocaleString("de")} gewählt` : "Nichts gewählt";
+  ["#k-ok", "#k-retten", "#k-aussortieren"].forEach((s) => $(s).disabled = !n);
+}
+
+function kaputtGewaehlt() { const ids = new Set(kaputtAngezeigt().map((x) => x.id)); return [...KD.wahl].filter((i) => ids.has(i)); }
+
+$("#k-filter").onchange = zeichneKaputt;
+$("#k-suche").oninput = zeichneKaputt;
+$("#k-alle-wahl").onchange = (ev) => {
+  kaputtAngezeigt().forEach((x) => ev.target.checked ? KD.wahl.add(x.id) : KD.wahl.delete(x.id));
+  zeichneKaputt();
+};
+$("#k-liste").addEventListener("click", (ev) => {
+  const ex = ev.target.closest("[data-explorer]");
+  if (ex) { api(`/api/bilder/${ex.dataset.explorer}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true)); return; }
+  const r = ev.target.closest("[data-retten]");
+  if (r) { kaputtRetten([+r.dataset.retten]); return; }
+  const v = ev.target.closest("[data-vorschau]");
+  if (v && v.querySelector("img")) {
+    $("#vollbild-img").src = `/api/vorschau/${v.dataset.vorschau}`;
+    $("#vollbild").hidden = false;
+    return;
+  }
+  const g = ev.target.closest("[data-gross]");
+  if (g) {
+    $("#vollbild-img").src = `/api/ansicht/${g.dataset.gross}?kante=3000`;
+    $("#vollbild").hidden = false;
+    return;
+  }
+  const cb = ev.target.closest("[data-wahl]");
+  if (cb) { if (cb.checked) KD.wahl.add(+cb.dataset.wahl); else KD.wahl.delete(+cb.dataset.wahl); zeichneKaputt(); }
+});
+
+async function kaputtRetten(ids) {
+  try {
+    const r = await api("/api/dateipruefung/retten", { json: { ids } });
+    const n = r.gerettet.length;
+    if (n === 1 && !r.fehler.length) toast(`Gerettet als ${r.gerettet[0].ziel.split(/[\\/]/).pop()}`);
+    else if (n) toast(`${n.toLocaleString("de")} Bilder als Kopie gerettet`);
+    if (r.fehler.length) await frage(n ? "Nicht alles ließ sich retten" : "Nichts zu retten", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
+    else if (n) await frage("Gerettet", `${n === 1 ? "Die Kopie liegt" : "Die Kopien liegen"} neben dem Original:<br>`
+      + r.gerettet.slice(0, 10).map((g) => `<span class="hinweis">${esc(g.ziel)}</span>`).join("<br>")
+      + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`, "OK");
+  } catch (e) { toast(e.message, true); }
+}
+
+$("#k-retten").onclick = () => kaputtRetten(kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))))
+  .then(() => {});
+$("#k-ok").onclick = async () => {
+  const ids = kaputtGewaehlt();
+  const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird" : "Dateien werden"} nicht mehr gemeldet, solange sie sich nicht ändern. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
+  if (!ok) return;
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); KD.wahl.clear(); ladeKaputt(); } catch (e) { toast(e.message, true); }
+};
+$("#k-aussortieren").onclick = async () => {
+  const ids = kaputtGewaehlt();
+  if (!ids.length) return;
+  const ziel = $("input[name=k-ziel]:checked").value;
+  const quarantaene = $("#k-quarantaene").value.trim();
+  const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
+  const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
+  const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;
+  const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene)}</span>`;
+  const ok = await frage(`${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei" : "Dateien"} aussortieren?`,
+    `<b>${ids.length.toLocaleString("de")}</b> ${ids.length === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${ids.length === 1 ? "wird" : "werden"} ${ort}`
+    + (ohneErsatz ? `<br><br>${ohneErsatz.toLocaleString("de")} davon ${ohneErsatz === 1 ? "ist" : "sind"} noch teilweise rettbar und ${ohneErsatz === 1 ? "hat" : "haben"} keine heile Fassung woanders. Vielleicht vorher „Lesbares retten“.` : "")
+    + `<br>Rückgängig unter „Sortieren → Bisherige Läufe“.`, "Aussortieren");
+  if (!ok) return;
+  try {
+    const r = await api("/api/dateipruefung/aussortieren", { json: { ids, ziel, quarantaene } });
+    const m = r.erledigt.length;
+    toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
+    if (r.fehler.length) await frage("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"), "OK");
+    r.erledigt.forEach((i) => KD.wahl.delete(i));
+    await ladeKaputt();
+    suchen(false, true);
+    status();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#k-starten").onclick = async () => {
+  try {
+    const d = await api("/api/dateipruefung");
+    if (d.status.laeuft) await api("/api/dateipruefung/stop", { method: "POST" });
+    else {
+      const alles = $("#k-alles").checked;
+      await api("/api/dateipruefung/starten", { json: { modus: $("input[name=k-modus]:checked").value, alles } });
+      $("#k-alles").checked = false;
+    }
+    ladeKaputt();
   } catch (e) { toast(e.message, true); }
 };
 
