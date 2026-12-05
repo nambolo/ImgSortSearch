@@ -1112,7 +1112,7 @@ function sortierNurZeichnen() {
 }
 
 async function ordnerWaehlen(feld) {
-  try { const r = await api("/api/ordner-waehlen", { method: "POST" }); if (r.pfad) $(feld).value = r.pfad; }
+  try { const r = await api("/api/ordner-waehlen", { method: "POST" }); if (r.pfad) { $(feld).value = r.pfad; $(feld).dispatchEvent(new Event("input")); } }
   catch (e) { toast(e.message, true); }
 }
 $("#s-ziel-waehlen").onclick = () => ordnerWaehlen("#s-ziel");
@@ -1193,14 +1193,26 @@ async function ladeDubletten() {
     $("#d-quarantaene").value = d.quarantaene;
     D.geladen = true;
   }
+  // leer gelassen: der Server nimmt den Standardordner, dann auch hier zeigen
+  if (!$("#d-quarantaene").value.trim()) $("#d-quarantaene").value = d.quarantaene;
   $("#d-papierkorb-wahl").hidden = !d.papierkorb;
   dublettenFelder();
   zeigeDublettenStatus(d);
 }
 
 function dublettenFelder() { $("#d-quarantaene-feld").hidden = $("input[name=d-ziel]:checked").value !== "quarantaene"; }
-$$("input[name=d-ziel]").forEach((r) => r.onchange = dublettenFelder);
+$$("input[name=d-ziel]").forEach((r) => r.onchange = () => {
+  dublettenFelder();
+  $(`input[name=k-ziel][value=${r.value}]`).checked = true;
+  kaputtFelder();
+});
 $("#d-quarantaene-waehlen").onclick = () => ordnerWaehlen("#d-quarantaene");
+// Dubletten und Kaputte Dateien teilen sich Ziel und Quarantäne-Ordner: beide Ansichten gleich halten,
+// sonst schriebe die andere Ansicht beim nächsten Aussortieren ihren alten Wert zurück
+function quarantaeneAbgleichen(von, nach) {
+  $(nach).value = $(von).value;
+}
+$("#d-quarantaene").addEventListener("input", () => quarantaeneAbgleichen("#d-quarantaene", "#k-quarantaene"));
 
 function zeigeDublettenStatus(d) {
   const st = d.status;
@@ -1446,7 +1458,7 @@ async function dubBereinigen(gruppen) {
   const ziel = $("input[name=d-ziel]:checked").value;
   const quarantaene = $("#d-quarantaene").value.trim();
   const bytes = gruppen.flatMap(dubWeg).reduce((s, b) => s + b.groesse, 0);
-  const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene)}</span>`;
+  const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const aehnlich = gruppen.filter((g) => g.art === "aehnlich").length;
   const ok = await frage(gruppen.length > 1 ? `${gruppen.length.toLocaleString("de")} Gruppen bereinigen?` : "Gruppe bereinigen?",
     `<b>${n.toLocaleString("de")}</b> ${n === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${n === 1 ? "wird" : "werden"} ${ort}<br><br>Je Gruppe bleibt das grün markierte Bild an seinem Platz.`
@@ -1505,13 +1517,19 @@ async function ladeKaputt() {
     $("#k-quarantaene").value = d.quarantaene;
     KD.geladen = true;
   }
+  if (!$("#k-quarantaene").value.trim()) $("#k-quarantaene").value = d.quarantaene;
   $("#k-papierkorb-wahl").hidden = !d.papierkorb;
   kaputtFelder();
   zeigeKaputtStatus(d);
 }
 
 function kaputtFelder() { $("#k-quarantaene-feld").hidden = $("input[name=k-ziel]:checked").value !== "quarantaene"; }
-$$("input[name=k-ziel]").forEach((r) => r.onchange = kaputtFelder);
+$$("input[name=k-ziel]").forEach((r) => r.onchange = () => {
+  kaputtFelder();
+  $(`input[name=d-ziel][value=${r.value}]`).checked = true;  // gemeinsame Einstellung, siehe oben
+  dublettenFelder();
+});
+$("#k-quarantaene").addEventListener("input", () => quarantaeneAbgleichen("#k-quarantaene", "#d-quarantaene"));
 $("#k-quarantaene-waehlen").onclick = () => ordnerWaehlen("#k-quarantaene");
 
 const K_TEXT = { schnell: "schnell", gruendlich: "gründlich" };
@@ -1656,7 +1674,7 @@ $("#k-aussortieren").onclick = async () => {
   const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
   const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
   const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;
-  const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene)}</span>`;
+  const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const ok = await frage(`${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei" : "Dateien"} aussortieren?`,
     `<b>${ids.length.toLocaleString("de")}</b> ${ids.length === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${ids.length === 1 ? "wird" : "werden"} ${ort}`
     + (ohneErsatz ? `<br><br>${ohneErsatz.toLocaleString("de")} davon ${ohneErsatz === 1 ? "ist" : "sind"} noch teilweise rettbar und ${ohneErsatz === 1 ? "hat" : "haben"} keine heile Fassung woanders. Vielleicht vorher „Lesbares retten“.` : "")
