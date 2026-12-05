@@ -410,9 +410,14 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                 if art == "papierkorb":
                     papierkorb.hineinlegen(p)
                     schreibe({"op": "papierkorb", "quelle": str(p), "ziel": str(p)})
+                    erledigt.append(i)  # Bild ist weg: zählt, auch wenn eine XMP-Datei danach scheitert
+                    bytes_ += groesse
                     for x in begleiter:
-                        papierkorb.hineinlegen(x)
-                        schreibe({"op": "papierkorb", "quelle": str(x), "ziel": str(x)})
+                        try:
+                            papierkorb.hineinlegen(x)
+                            schreibe({"op": "papierkorb", "quelle": str(x), "ziel": str(x)})
+                        except OSError as ex:
+                            fehler.append(f"{x}: {ex}")
                 else:
                     ziel = _quarantaene_ziel(quarantaene, lauf, p)
                     k = 1
@@ -422,13 +427,19 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                     ziel.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(p), str(ziel))
                     schreibe({"op": "verschoben", "quelle": str(p), "ziel": str(ziel)})
+                    erledigt.append(i)
+                    bytes_ += groesse
                     for x in begleiter:
-                        x_ziel = ziel.parent / x.name
-                        if not x_ziel.exists():
+                        x_ziel = ziel.parent / (ziel.name + x.name[len(p.name):]
+                                                if x.name.startswith(p.name) else x.name)
+                        if x_ziel.exists():
+                            fehler.append(f"XMP-Datei bleibt liegen (Name in der Quarantäne belegt): {x}")
+                            continue
+                        try:
                             shutil.move(str(x), str(x_ziel))
                             schreibe({"op": "verschoben", "quelle": str(x), "ziel": str(x_ziel)})
-                erledigt.append(i)
-                bytes_ += groesse
+                        except OSError as ex:
+                            fehler.append(f"{x}: {ex}")
             except Exception as ex:
                 fehler.append(f"{p}: {ex}")
     if not erledigt:

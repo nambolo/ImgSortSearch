@@ -154,3 +154,29 @@ def test_rueckgaengig_retten_behaelt_bearbeitete_kopie(kaputt, heim):
     eintrag = next(p for p in prot if p["beschreibung"].startswith("Kaputte Bilder gerettet"))
     u = c.post(f"/api/protokolle/{eintrag['id']}/rueckgaengig?echt=true").json()
     assert kopie.is_file() and sha(kopie) == vorher and u["probleme"]
+
+
+def test_papierkorb_xmp_scheitert_bild_zaehlt_trotzdem(dub, heim, monkeypatch, zustand):
+    """Bild liegt schon im Papierkorb, nur die XMP-Datei klappt nicht: das Bild gilt als aussortiert
+    (sonst bleibt es im Index und in der Liste, obwohl die Datei weg ist)."""
+    from imgsortsearch import papierkorb
+    c, q = dub
+    g = suchen(c)["ergebnis"]["gruppen"][0]
+    kopie = next(b for b in g["bilder"] if not b["behalten"])
+    Path(kopie["pfad"] + ".xmp").write_text("<x/>", "utf-8")
+    korb = heim / "korb"
+    korb.mkdir()
+
+    def hinein(p):
+        if str(p).endswith(".xmp"):
+            raise OSError("gesperrt")
+        shutil.move(str(p), str(korb / Path(p).name))
+
+    monkeypatch.setattr(papierkorb, "verfuegbar", lambda: True)
+    monkeypatch.setattr(papierkorb, "hineinlegen", hinein)
+    r = c.post("/api/dubletten/bereinigen", json={"ziel": "papierkorb", "gruppen": [
+        {"nr": g["nr"], "behalten": [g["behalten"]], "weg": [kopie["id"]]}]}).json()
+    c.post("/api/einstellungen", json={"dubletten": {"ziel": "quarantaene"}})
+    assert r["erledigt"] == [kopie["id"]] and r["fehler"]
+    assert not zustand.db.eins("SELECT 1 FROM bilder WHERE id=?", (kopie["id"],))
+    assert Path(kopie["pfad"] + ".xmp").is_file()
