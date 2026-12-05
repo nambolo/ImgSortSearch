@@ -1040,9 +1040,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
+            # gelöschte Kopien, die im Index stehen (z. B. gerettete Kopien neben dem Original), austragen
+            weg = []
+            for start in range(0, len(erg["geloescht"]), 500):
+                teil = erg["geloescht"][start:start + 500]
+                weg += [b["id"] for b in z.db.abfrage(
+                    f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(teil))})", teil)]
+            if weg:
+                bilder_entfernen(z.db, weg)
             with z.db.verbindung() as v:
                 v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
         erg.pop("pfad_aenderungen")
+        erg.pop("geloescht")
         return erg
 
     # ------------------------------------------------------------ Dubletten

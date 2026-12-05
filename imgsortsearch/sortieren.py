@@ -404,7 +404,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     eintraege = [json.loads(z) for z in protokoll.read_text("utf-8").splitlines() if z.strip()]
-    ordner, schritte, probleme, pfad_aenderungen = set(), [], [], []
+    ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
     staende = {}
     for e in eintraege:
@@ -428,6 +428,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                     schritte.append(f"Kopie löschen: {ziel}")
                     if echt:
                         ziel.unlink()
+                        geloescht.append(str(ziel))
                     ordner.add(ziel.parent)
                 else:
                     probleme.append(f"Übersprungen (Kopie oder Original fehlt): {ziel}")
@@ -474,4 +475,4 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                 o.rmdir()
                 o = o.parent
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
-            "pfad_aenderungen": pfad_aenderungen}
+            "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht}

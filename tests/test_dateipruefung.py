@@ -250,6 +250,8 @@ def test_ablauf_finden_retten_aussortieren_rueckgaengig(kaputt, heim, zustand):
     eintrag = next(p for p in prot if p["beschreibung"].startswith("Kaputte Bilder gerettet"))
     c.post(f"/api/protokolle/{eintrag['id']}/rueckgaengig?echt=true")
     assert not (q / "urlaub" / "IMG_0001_repariert.jpg").exists()
+    # die (inzwischen eingelesene) Kopie steht danach auch nicht mehr im Index
+    assert not zustand.db.eins("SELECT id FROM bilder WHERE pfad=?", (str(q / "urlaub" / "IMG_0001_repariert.jpg"),))
 
 
 def test_fortsetzen_und_in_ordnung(kaputt, zustand):
