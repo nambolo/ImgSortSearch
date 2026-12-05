@@ -134,8 +134,12 @@ main { min-width: 0; min-height: 0; position: relative; }
 
 .detail { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; overflow: auto; display: flex; flex-direction: column; }
 .detail .leer { margin: auto; color: var(--text3); }
-.detail-bild { flex: none; background: #07080b; display: grid; place-items: center; min-height: min(280px, calc(100vh - 400px)); padding: 10px; }
-.detail-bild img { display: block; max-width: 100%; max-height: min(58vh, calc(100vh - 420px)); object-fit: contain; cursor: zoom-in; }
+.detail-bild { flex: none; background: #07080b; display: grid; place-items: center; min-height: min(280px, calc(100vh - 480px)); padding: 10px; }
+.detail-bild img { display: block; max-width: 100%; max-height: min(58vh, calc(100vh - 490px)); object-fit: contain; cursor: zoom-in; }
+/* Laptop (1366x768): Bild nur so hoch, dass Name und Kategorie-Knöpfe darunter ohne Scrollen sichtbar bleiben,
+   auch wenn die Auswahlleiste unten Platz braucht */
+.ergebnis.liste.mit-leiste .detail-bild { min-height: min(280px, calc(100vh - 550px)); }
+.ergebnis.liste.mit-leiste .detail-bild img { max-height: min(58vh, calc(100vh - 560px)); }
 .detail-bild .box { position: absolute; border: 2px solid var(--akzent2); border-radius: 6px; pointer-events: none; }
 .detail-bild .box span { position: absolute; top: 100%; left: -2px; background: var(--akzent2); color: #001; font-size: 11px; padding: 1px 5px; border-radius: 0 0 5px 5px; white-space: nowrap; }
 .detail-info { padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
@@ -368,12 +372,3 @@ main { min-width: 0; min-height: 0; position: relative; }
 .k-knoepfe { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .k-knoepfe .knopf { padding: 3px 9px; font-size: 12px; }
 @media (max-width: 900px) { .k-zeile { grid-template-columns: 26px 90px minmax(0, 1fr); } .k-ersatz { grid-column: 2 / -1; } }
-
-/* Laptop (z. B. 1366x768): Während der Index läuft, drückte das Vorschaubild die Kategorie-Zahlen auf zwei Zeilen zusammen */
-@media (max-height: 820px) {
-  .seite { gap: 10px; padding-top: 14px; padding-bottom: 12px; }
-  nav button { padding: 7px 12px; }
-  .index-bild { height: 64px; }
-  .index-karte { gap: 7px; padding: 10px; }
-  .index-meldung { min-height: 0; }
-}
