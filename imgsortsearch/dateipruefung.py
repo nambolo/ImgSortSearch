@@ -630,7 +630,13 @@ class Pruefung:
         if not zeilen and not ids:
             return
         with self.db.verbindung() as v:
-            v.executemany("INSERT OR REPLACE INTO dateipruefung VALUES (?,?,?,?,?,?,?,?)", zeilen)
+            # nur Bilder, die noch im Index stehen (während der Prüfung ausgetragene: Fremdschlüssel);
+            # "Ist in Ordnung" von Hand bleibt, solange die Datei unverändert ist (auch bei "Alles neu prüfen")
+            v.executemany(
+                "INSERT OR REPLACE INTO dateipruefung SELECT ?,?,?,?,?,?,?,? "
+                "WHERE EXISTS (SELECT 1 FROM bilder WHERE id=?) AND NOT EXISTS (SELECT 1 FROM dateipruefung "
+                "WHERE bild_id=? AND befund='ok_manuell' AND groesse IS ? AND ABS(COALESCE(mtime,0)-COALESCE(?,0))<=1)",
+                [z + (z[0], z[0], z[1], z[2]) for z in zeilen])
             v.executemany("DELETE FROM dateipruefung WHERE bild_id=?", [(i,) for i in ids])
 
     def anzahl_befunde(self) -> int:
