@@ -57,7 +57,7 @@ nav button.aktiv { background: linear-gradient(90deg, rgba(139,92,246,.22), rgba
 .knopf.leicht { background: transparent; }
 .knopf.gefahr { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); }
 .knopf.breit { justify-content: center; width: 100%; }
-input:not([type=checkbox]):not([type=radio]):not([type=range]), select { background: var(--bg2); border: 1px solid var(--linie); border-radius: 9px; padding: 8px 10px; outline: none; min-width: 0; }
+input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), select { background: var(--bg2); border: 1px solid var(--linie); border-radius: 9px; padding: 8px 10px; outline: none; min-width: 0; }
 input:focus, select:focus { border-color: var(--akzent); box-shadow: 0 0 0 3px rgba(139,92,246,.2); }
 input[type=range] { accent-color: var(--akzent); }
 .zeile { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -123,7 +123,8 @@ main { min-width: 0; min-height: 0; position: relative; }
 .kachel .marke { position: absolute; right: 6px; bottom: 6px; font-size: 11px; padding: 2px 7px; border-radius: 10px; background: rgba(10,12,18,.75); backdrop-filter: blur(6px); }
 .kachel .marke.hand::after { content: " ✎"; }
 
-.liste { overflow: auto; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; padding: 6px; }
+/* #liste, nicht .liste: sonst greift das auch auf #ergebnis (Klasse „ergebnis liste“) und kostet unten ~100 px */
+#liste { overflow: auto; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; padding: 6px; }
 .eintrag { display: grid; grid-template-columns: 56px 1fr; gap: 10px; padding: 6px; border-radius: 9px; cursor: pointer; align-items: center; }
 .eintrag:hover { background: var(--flaeche2); }
 .eintrag.gewaehlt { background: rgba(34,211,238,.12); }
@@ -229,7 +230,7 @@ main { min-width: 0; min-height: 0; position: relative; }
 [hidden] { display: none !important; }
 
 /* Auswahlleiste darf die letzten Einträge und die Bilddetails nicht verdecken */
-.liste, .detail { padding-bottom: 80px; }
+#liste, #detail { padding-bottom: 80px; }
 .quelle.fehlt span { color: var(--schlecht); }
 .quelle.fehlt small { color: var(--schlecht); margin-left: 8px; white-space: nowrap; }
 #index-knopf:disabled { opacity: .7; cursor: progress; }
