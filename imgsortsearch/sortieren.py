@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -233,6 +234,52 @@ def _sidecars(pfad: Path) -> list[Path]:
     return erg
 
 
+BEGLEIT_ENDUNGEN = (".aae", ".mov", ".mp4")
+
+
+def _begleiter(pfad: Path) -> list[Path]:
+    """Begleitdateien mit gleichem Namen: iPhone-Bearbeitungen (.AAE) und der Film eines Live-Fotos
+    (.MOV/.MP4). Sie gehören zum Bild und wandern mit, sonst geht die Zuordnung verloren."""
+    erg: list[Path] = []
+    try:
+        namen = {x.name.lower(): x for x in pfad.parent.iterdir()
+                 if x.suffix.lower() in BEGLEIT_ENDUNGEN and x.stem.lower() == pfad.stem.lower()}
+    except OSError:
+        return erg
+    for e in BEGLEIT_ENDUNGEN:
+        x = namen.get(pfad.stem.lower() + e)
+        if x is not None and x.is_file() and x != pfad:
+            erg.append(x)
+    return erg
+
+
+TEIL_ENDUNG = ".imgsortsearch-teil"
+
+
+def _sicher_kopieren(quelle, ziel, **_) -> str:
+    """Wie shutil.copy2, aber erst in eine Zwischendatei: bricht das Kopieren ab (Platte voll, Laufwerk
+    abgezogen, Programm beendet), bleibt keine halbe Datei unter dem richtigen Namen liegen."""
+    ziel = Path(ziel)
+    teil = ziel.with_name(ziel.name + TEIL_ENDUNG)
+    try:
+        shutil.copy2(quelle, teil)
+        if ziel.exists():  # in der Zwischenzeit belegt: nie überschreiben
+            raise FileExistsError(f"Ziel inzwischen belegt: {ziel}")
+        os.replace(teil, ziel)
+    except BaseException:
+        try:
+            teil.unlink()
+        except OSError:
+            pass
+        raise
+    return str(ziel)
+
+
+def _verschieben(quelle: Path, ziel: Path) -> None:
+    """shutil.move, über Laufwerke hinweg mit sicherem Kopieren (keine Teildatei unter dem Zielnamen)."""
+    shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
+
+
 def _eigene_sicherungen(protokoll_ordner: Path) -> set[str]:
     """Sicherungen (*_original), die frühere Läufe angelegt haben und die noch da sind
     (ein Rückgängig verbraucht sie). So schlägt ein zweites Taggen nicht für jede Datei fehl."""
@@ -259,12 +306,17 @@ def _stand(p: Path) -> list | None:
 
 
 def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: bool = False,
-               fortschritt=None) -> dict:
+               fortschritt=None, protokoll_angelegt=None, pfade_melden=None) -> dict:
     """Führt die Aufträge aus (oder simuliert sie mit echt=False).
 
     ``s``: Sortier-Einstellungen (ziel, modus, umbenennen, name, ordner, tags).
     Liefert Zusammenfassung, Vorschau-Liste und bei echten Läufen Protokolldatei
-    und Pfadänderungen (für den Index) als (bild_id, alter Pfad, neuer Pfad)."""
+    und Pfadänderungen (für den Index) als (bild_id, alter Pfad, neuer Pfad).
+
+    ``protokoll_angelegt(datei)``: wird gleich zu Beginn aufgerufen, damit der Lauf auch nach einem Abbruch
+    (Fenster zu, Absturz) unter den bisherigen Läufen steht und rückgängig gemacht werden kann.
+    ``pfade_melden(liste)``: bekommt die Pfadänderungen laufend in Blöcken, damit der Index auch bei einem
+    Abbruch zu den Dateien passt; die Rückgabe enthält sie dann nicht mehr."""
     modus = s.get("modus", "kopieren")
     if modus not in ("kopieren", "verschieben", "nur_taggen"):
         raise ValueError("Unbekannter Modus")
@@ -284,6 +336,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     vorschau, fehler, pfad_aenderungen = [], [], []
     prot_datei = prot = exif = None
     if echt:
+        if auftraege:
+            ziel_relativ(auftraege[0], s)  # ungültige Vorlage melden, bevor ein leeres Protokoll entsteht
         protokoll_ordner.mkdir(parents=True, exist_ok=True)
         prot_datei = protokoll_ordner / f"protokoll-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
         n = 1
@@ -291,6 +345,14 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             n += 1
             prot_datei = prot_datei.with_name(f"{prot_datei.stem.split('_')[0]}_{n}.jsonl")
         prot = open(prot_datei, "a", encoding="utf-8")
+        if protokoll_angelegt:
+            protokoll_angelegt(str(prot_datei))
+
+    def melden(alles: bool = False):
+        if pfade_melden and pfad_aenderungen and (alles or len(pfad_aenderungen) >= 50):
+            teil = list(pfad_aenderungen)
+            pfad_aenderungen.clear()
+            pfade_melden(teil)
 
     def schreibe(e: dict):
         if prot:
@@ -305,9 +367,14 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             if not a.pfad.exists():
                 zaehler["fehlt"] += 1
                 continue
-            rel = ziel_relativ(a, s)
+            rel = ziel_relativ(a, s)  # ungültige Vorlage: betrifft alle Bilder, der Lauf endet mit Meldung
             soll = (a.pfad.parent / rel) if modus == "nur_taggen" else (ziel / rel)
-            neu, duplikat = _freier_pfad(soll, a.pfad, belegt)
+            try:
+                neu, duplikat = _freier_pfad(soll, a.pfad, belegt)
+            except OSError as ex:  # z. B. Datei gerade nicht lesbar (Vergleich per Hash): nur dieses Bild auslassen
+                zaehler["fehler"] += 1
+                fehler.append(f"{a.pfad}: {ex}")
+                continue
             if duplikat:
                 zaehler["duplikat"] += 1
                 vorschau.append({"von": str(a.pfad), "nach": str(neu), "art": "duplikat"})
@@ -330,27 +397,32 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 neue_dateien = []  # Kopien und XMP-Dateien dieses Laufs: Stand am Ende merken
                 if modus == "kopieren":
                     alte_xmp = _sidecars(a.pfad)
-                    shutil.copy2(a.pfad, neu)
+                    begleiter = _begleiter(a.pfad)
+                    _sicher_kopieren(a.pfad, neu)
                     schreibe({"op": "kopie", "quelle": str(a.pfad), "ziel": str(neu)})
                     neue_dateien.append(neu)
-                    # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen) gehören zur Kopie dazu
-                    for x in alte_xmp:
-                        x_neu = xmp_ziel(x)
+                    # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen), iPhone-Bearbeitungen (.AAE) und
+                    # der Film eines Live-Fotos gehören zur Kopie dazu
+                    for x in alte_xmp + begleiter:
+                        x_neu = xmp_ziel(x) if x in alte_xmp else neu.with_suffix(x.suffix)
                         if not x_neu.exists():
-                            shutil.copy2(x, x_neu)
+                            _sicher_kopieren(x, x_neu)
                             schreibe({"op": "kopie", "quelle": str(x), "ziel": str(x_neu)})
-                            kopierte_xmp.add(x_neu)
+                            if x in alte_xmp:
+                                kopierte_xmp.add(x_neu)
                             neue_dateien.append(x_neu)
                 elif neu != a.pfad:
                     alte_xmp = _sidecars(a.pfad)
-                    shutil.move(str(a.pfad), str(neu))
+                    begleiter = _begleiter(a.pfad)
+                    _verschieben(a.pfad, neu)
                     schreibe({"op": "verschoben", "quelle": str(a.pfad), "ziel": str(neu), "bild_id": a.bild_id})
                     pfad_aenderungen.append((a.bild_id, str(a.pfad), str(neu)))
-                    # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen) mitnehmen, sonst gehen sie verloren
-                    for x in alte_xmp:
-                        x_neu = xmp_ziel(x)
+                    # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen), .AAE und Live-Foto-Filme
+                    # mitnehmen, sonst gehen sie verloren bzw. passen nach dem Umbenennen nicht mehr zum Bild
+                    for x in alte_xmp + begleiter:
+                        x_neu = xmp_ziel(x) if x in alte_xmp else neu.with_suffix(x.suffix)
                         if not x_neu.exists():
-                            shutil.move(str(x), str(x_neu))
+                            _verschieben(x, x_neu)
                             schreibe({"op": "verschoben", "quelle": str(x), "ziel": str(x_neu)})
                 art = tags_modus
                 if art == "einbetten" and neu.suffix.lower() not in EINBETTEN_ENDUNGEN:
@@ -393,7 +465,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             except Exception as ex:
                 zaehler["fehler"] += 1
                 fehler.append(f"{a.pfad}: {ex}")
+            melden()
     finally:
+        melden(alles=True)
         if prot:
             prot.close()
         if exif is not None:
@@ -405,6 +479,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     eintraege = [json.loads(z) for z in protokoll.read_text("utf-8").splitlines() if z.strip()]
     ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
+    fehlgeschlagen = 0
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
     staende = {}
     for e in eintraege:
@@ -468,6 +543,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                         sicherung.replace(ziel)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
         except OSError as ex:
+            fehlgeschlagen += 1
             probleme.append(f"Fehler {ziel}: {ex}")
     if echt:
         for o in sorted(ordner, key=lambda p: len(p.parts), reverse=True):
@@ -475,4 +551,4 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                 o.rmdir()
                 o = o.parent
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
-            "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht}
+            "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -43,6 +44,9 @@ class Zustand:
             log.info("Gesichtsmodell gewechselt, Gesichter werden beim nächsten Indexlauf neu erkannt")
         self.fenster = None           # pywebview-Fenster, falls vorhanden
         self.sortier_status = {"laeuft": False, "fertig": 0, "gesamt": 0, "ergebnis": None}
+        # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
+        self.sortier_lock = threading.Lock()
+        self.aussortieren_lock = threading.Lock()
         self.dubletten_stop = threading.Event()
         self.dubletten = dubletten.Suche(self.db, vorschau_pfad, self.dubletten_stop)
         self.dubletten.drossel = Drossel(self.e)
@@ -174,6 +178,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt_beschl = z.e.get("beschleunigung")
         alt_lang = dict(z.e["beschreibung"]["ausfuehrlich"])
         alt_ocr = z.e["ocr"]["modus"]
+        if isinstance(neu.get("dubletten"), dict):
+            _quarantaene_pruefen(neu["dubletten"].get("quarantaene"))
         werte = z.e.aktualisieren(neu)
         if alt_ocr == "text_bilder" and werte["ocr"]["modus"] == "alle":
             # Bisher wurde nur bei Bildern mit Text gelesen. Die übrigen sind schon "erledigt" und kämen
@@ -271,6 +277,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def index_start():
         if not z.e["quellen"]:
             raise HTTPException(400, "Bitte zuerst einen Bilder-Ordner hinzufügen.")
+        _nicht_beim_sortieren()
         return {"gestartet": z.indexer.starten()}
 
     @app.post("/api/index/stop")
@@ -599,6 +606,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         ids = [int(i) for i in daten.get("ids", [])]
         if not ids:
             raise HTTPException(400, "Keine Bilder ausgewählt")
+        _nicht_beim_sortieren()
         with z.db.verbindung() as v:
             v.executemany("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, "
                           "schritt_beschreibung=0, schritt_lang=0, fehler=NULL WHERE id=?", [(i,) for i in ids])
@@ -966,29 +974,50 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/sortieren/ausfuehren")
     def sortieren_start(daten: dict = Body(...)):
-        if z.sortier_status["laeuft"]:
-            raise HTTPException(409, "Läuft bereits")
-        s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
-        z.e.aktualisieren({"sortieren": s})
-        auftraege = _auftraege(daten.get("nur"))
-        # schon hier setzen: sonst sieht die Oberfläche kurz "läuft nicht" und zeigt ein altes Ergebnis
-        z.sortier_status.update(laeuft=True, fertig=0, gesamt=len(auftraege), ergebnis=None)
+        with z.sortier_lock:
+            if z.sortier_status["laeuft"]:
+                raise HTTPException(409, "Läuft bereits")
+            if z.indexer.status["laeuft"]:
+                # der Indexlauf liest die Ordner ein: verschobene Bilder fielen sonst aus dem Index
+                # (mit ihren von Hand gesetzten Kategorien und Namen)
+                raise HTTPException(409, "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten, "
+                                         "dann sortieren.")
+            # schon hier setzen: sonst sieht die Oberfläche kurz "läuft nicht" und zeigt ein altes Ergebnis
+            z.sortier_status.update(laeuft=True, fertig=0, gesamt=0, ergebnis=None)
+        try:
+            s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
+            z.e.aktualisieren({"sortieren": s})
+            auftraege = _auftraege(daten.get("nur"))
+        except BaseException:
+            z.sortier_status["laeuft"] = False
+            raise
+        z.sortier_status.update(gesamt=len(auftraege))
+        beschreibung = f"{s['modus']}" + (", umbenannt" if s.get("umbenennen") else "")
+        prot_id = []
+
+        def angelegt(datei):
+            # gleich eintragen: auch ein abgebrochener Lauf (Fenster zu) lässt sich rückgängig machen
+            with z.db.verbindung() as v:
+                c = v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                              (datei, datetime.now().isoformat(timespec="seconds"),
+                               beschreibung + ", abgebrochen"))
+                prot_id.append(c.lastrowid)
 
         def lauf():
             st = z.sortier_status
             try:
                 erg = sortieren.ausfuehren(auftraege, s, daten_ordner() / "protokolle", echt=True,
-                                           fortschritt=lambda n, g: st.update(fertig=n, gesamt=g))
-                _pfade_aktualisieren(erg["pfad_aenderungen"])
-                if erg["protokoll"]:
+                                           fortschritt=lambda n, g: st.update(fertig=n, gesamt=g),
+                                           protokoll_angelegt=angelegt, pfade_melden=_pfade_aktualisieren)
+                _pfade_aktualisieren(erg.pop("pfad_aenderungen"))
+                if prot_id:
                     with z.db.verbindung() as v:
-                        v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
-                                  (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
-                                   f"{s['modus']}, {_dateien(erg['zaehler']['ok'])}"
-                                   + (", umbenannt" if s.get("umbenennen") else "")))
-                erg.pop("pfad_aenderungen")
+                        v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
+                                  (f"{s['modus']}, {_dateien(erg['zaehler']['ok'])}"
+                                   + (", umbenannt" if s.get("umbenennen") else ""), prot_id[0]))
                 st["ergebnis"] = erg
             except Exception as ex:
+                log.exception("Sortieren fehlgeschlagen")
                 st["ergebnis"] = {"fehler": [str(ex)]}
             finally:
                 st["laeuft"] = False
@@ -999,7 +1028,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _pfade_aktualisieren(aenderungen):
         """(bild_id, alter Pfad, neuer Pfad). Das Bild wird über den alten Pfad gefunden, nicht über die
         Nummer: nach einem Zurücksetzen des Index gehört die Nummer womöglich einem anderen Bild."""
-        geaendert = []
+        geaendert, veraltet = [], []
+        if not aenderungen:
+            return
         with z.db.verbindung() as v:
             for _bild_id, alt, pfad in aenderungen:
                 try:
@@ -1009,11 +1040,23 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 r = v.execute("SELECT id FROM bilder WHERE pfad=?", (alt,)).fetchone()
                 if not r:  # nicht (mehr) im Index: der nächste Indexlauf nimmt die Datei auf
                     continue
+                if pfad != alt:
+                    # Unter dem neuen Pfad steht noch ein veralteter Eintrag (die Datei dort wurde z. B. im
+                    # Explorer gelöscht; außerhalb der Bilder-Ordner räumt kein Indexlauf auf). Der Platz war
+                    # beim Verschieben frei, der Eintrag gehört also zu keiner Datei mehr: entfernen, sonst
+                    # bliebe die Änderung still aus und Kategorien/Personen hingen am falschen Bild.
+                    alt_eintrag = v.execute("SELECT id FROM bilder WHERE pfad=? AND id<>?", (pfad, r[0])).fetchone()
+                    if alt_eintrag:
+                        veraltet.append(alt_eintrag[0])
+                        v.execute("UPDATE bilder SET pfad=? WHERE id=?",
+                                  (f"{pfad}\0veraltet{alt_eintrag[0]}", alt_eintrag[0]))
                 # Größe mitführen (eingebettete Tags ändern sie), sonst gilt das Bild als geändert
                 # und wird beim nächsten Lauf komplett neu analysiert
                 v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
                           (pfad, st.st_mtime, st.st_size, r[0]))
                 geaendert.append(r[0])
+        if veraltet:
+            bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
 
     # ------------------------------------------------------------ Index zurücksetzen
@@ -1062,8 +1105,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(teil))})", teil)]
             if weg:
                 bilder_entfernen(z.db, weg)
-            with z.db.verbindung() as v:
-                v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
+            # nur als erledigt markieren, wenn nichts gescheitert ist (z. B. Datei in einem Bildbetrachter
+            # offen, Laufwerk abgezogen): sonst bleibt der Knopf, ein zweiter Versuch holt den Rest zurück
+            if not erg.get("fehlgeschlagen"):
+                with z.db.verbindung() as v:
+                    v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
         erg.pop("pfad_aenderungen")
         erg.pop("geloescht")
         return erg
@@ -1129,11 +1175,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.post("/api/dubletten/bereinigen")
     def dubletten_bereinigen(daten: dict = Body(...)):
         """``gruppen``: [{"behalten": [ids], "weg": [ids]}]. Jede Gruppe muss ein Bild behalten."""
+        # zwei Aufrufe gleichzeitig (Doppelklick) bekämen denselben Laufnamen und teilten sich ein Protokoll
+        if not z.aussortieren_lock.acquire(blocking=False):
+            raise HTTPException(409, "Es wird gerade schon aussortiert.")
+        try:
+            return _dubletten_bereinigen(daten)
+        finally:
+            z.aussortieren_lock.release()
+
+    def _dubletten_bereinigen(daten: dict):
         if z.dubletten.status["laeuft"]:
             raise HTTPException(409, "Die Dublettensuche läuft noch.")
         _nicht_beim_sortieren()
         dubletten_auffrischen()
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
+        _quarantaene_pruefen(neu.get("quarantaene"))
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
@@ -1151,8 +1207,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 raise HTTPException(400, "In jeder Gruppe muss mindestens ein Bild behalten werden.")
             # das behaltene Bild muss wirklich noch da sein, sonst wäre danach keine Fassung mehr übrig
             # (z. B. veraltetes Ergebnis, Datei inzwischen woanders)
+            # Und es muss dieselbe Datei wie bei der Suche sein: die Nummer eines gelöschten Bildes vergibt
+            # SQLite neu, dann gehörte sie einer fremden Datei und alle Exemplare kämen weg.
+            erwartet = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
+                        for bb in gg["bilder"]}
             da = [r["pfad"] for r in z.db.abfrage(
-                f"SELECT pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b))]
+                f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b))
+                if r["id"] not in erwartet or erwartet[r["id"]] == r["pfad"]]
             if not any(Path(p).is_file() for p in da):
                 raise HTTPException(400, "Das Bild zum Behalten ist nicht mehr da. Bitte die Dublettensuche "
                                          "neu starten.")
@@ -1208,6 +1269,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         ok, veraltet = [], []
         for i in ids:
             e, p = erwartet.get(i), pfade.get(i)
+            if e is not None and p is not None and e.get("pfad") and p != e["pfad"]:
+                veraltet.append(f"Bildnummer gehört inzwischen einer anderen Datei, bleibt liegen: {p}")
+                continue
             if e is not None and p is not None:
                 try:
                     groesse = Path(p).stat().st_size
@@ -1218,6 +1282,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     continue
             ok.append(i)
         return ok, veraltet
+
+    def _quarantaene_pruefen(q):
+        """Die Quarantäne darf kein Bilder-Ordner sein und keinen enthalten: der Indexlauf lässt alles
+        darunter aus, neue Fotos kämen sonst still nie mehr in den Index. Ein Unterordner geht."""
+        if not q:
+            return
+        def norm(p):
+            return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+        qn = norm(q)
+        for quelle in z.e["quellen"]:
+            qu = norm(quelle)
+            if qu == qn or qu.startswith(qn + os.sep):
+                raise HTTPException(400, f"Der Quarantäne-Ordner darf kein Bilder-Ordner sein und keinen "
+                                         f"enthalten ({quelle}). Bitte einen eigenen Ordner wählen, z. B. "
+                                         f"einen Unterordner wie {Path(quelle) / '_Aussortiert'}.")
 
     def _nicht_beim_sortieren():
         if z.sortier_status["laeuft"]:
@@ -1276,11 +1355,20 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.post("/api/dateipruefung/aussortieren")
     def pruefung_aussortieren(daten: dict = Body(...)):
         """Kaputte Dateien in Quarantäne oder Papierkorb (wie bei den Dubletten, mit Rückgängig)."""
+        if not z.aussortieren_lock.acquire(blocking=False):
+            raise HTTPException(409, "Es wird gerade schon aussortiert.")
+        try:
+            return _pruefung_aussortieren(daten)
+        finally:
+            z.aussortieren_lock.release()
+
+    def _pruefung_aussortieren(daten: dict):
         if z.pruefung.status["laeuft"]:
             raise HTTPException(409, "Die Prüfung läuft noch.")
         _nicht_beim_sortieren()
         dateipruefung.schema(z.db)
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
+        _quarantaene_pruefen(neu.get("quarantaene"))
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]

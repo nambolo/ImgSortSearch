@@ -99,6 +99,16 @@ function ExiftoolLaden($exDir) {
 
 function Pruefe($was) { if ($LASTEXITCODE -ne 0) { throw "$was fehlgeschlagen (Fehlercode $LASTEXITCODE)" } }
 
+# Laeuft das Programm noch? Dann sind Pakete (torch-DLLs) und exiftool in Benutzung und wuerden nur halb
+# ersetzt. Geprueft werden nur Prozesse aus diesem Ordner (Python der Umgebung, exiftool des Programms).
+$belegt = @(Get-Process python, pythonw, exiftool -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and $_.Path.StartsWith($Umg + "\", [StringComparison]::OrdinalIgnoreCase) })
+if ($belegt.Count) {
+    Write-Warning "ImgSortSearch laeuft noch. Installation wird nicht ausgefuehrt, damit nichts halb ersetzt wird."
+    Write-Host "Bitte das Programm schliessen (ggf. einen laufenden Indexlauf abwarten) und dann erneut starten."
+    exit 1
+}
+
 New-Item -ItemType Directory -Force -Path $Umg, $Daten, $UvDir | Out-Null
 
 if ($NurExiftool) {

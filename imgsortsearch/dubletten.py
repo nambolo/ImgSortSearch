@@ -17,13 +17,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from . import modelle, papierkorb
+from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
 from .sortieren import _hash, _sidecars
@@ -101,8 +102,12 @@ class Suche:
     def _speichern(self, eintraege: list[dict]) -> None:
         if eintraege:
             with self.db.verbindung() as v:
-                v.executemany("INSERT OR REPLACE INTO dubletten_cache VALUES (?,?,?,?,?)",
-                              [(e["bild_id"], e["groesse"], e["mtime"], e["sha1"], e["dhash"]) for e in eintraege])
+                # nur Bilder, die noch im Index stehen: während der Suche ausgetragene (Indexlauf, Ordner
+                # entfernt, kaputte aussortiert) ließen sonst den ganzen Lauf am Fremdschlüssel scheitern
+                v.executemany("INSERT OR REPLACE INTO dubletten_cache SELECT ?,?,?,?,? "
+                              "WHERE EXISTS (SELECT 1 FROM bilder WHERE id=?)",
+                              [(e["bild_id"], e["groesse"], e["mtime"], e["sha1"], e["dhash"], e["bild_id"])
+                               for e in eintraege])
 
     def ausfuehren(self) -> dict:
         schema(self.db)
@@ -297,6 +302,7 @@ def gruppe_bauen(db: Datenbank, ids: list[int], art: str) -> dict:
     zeilen = [dict(r) for r in db.abfrage(
         f"SELECT id, pfad, groesse, mtime, breite, hoehe, datum, datum_quelle, kamera FROM bilder "
         f"WHERE id IN ({platz})", ids)]
+    beschaedigt = _beschaedigt(db, zeilen, pruefen=art != "exakt")
     bilder = []
     for z in zeilen:
         p = Path(z["pfad"])
@@ -304,7 +310,8 @@ def gruppe_bauen(db: Datenbank, ids: list[int], art: str) -> dict:
                        "groesse": z["groesse"] or 0, "breite": z["breite"], "hoehe": z["hoehe"],
                        "datum": z["datum"], "datum_quelle": z["datum_quelle"], "kamera": z["kamera"] or "",
                        "geaendert": datetime.fromtimestamp(z["mtime"]).isoformat(sep=" ", timespec="seconds")
-                       if z["mtime"] else None, "_mtime": z["mtime"] or 0})
+                       if z["mtime"] else None, "_mtime": z["mtime"] or 0,
+                       "beschaedigt": z["id"] in beschaedigt})
     behalten, gruende = vorschlag(bilder)
     for b in bilder:
         b.pop("_mtime")
@@ -314,20 +321,52 @@ def gruppe_bauen(db: Datenbank, ids: list[int], art: str) -> dict:
     return {"art": art, "bilder": bilder, "behalten": behalten, "gruende": gruende, "sparen": sparen}
 
 
+def _beschaedigt(db: Datenbank, zeilen: list[dict], pruefen: bool) -> set[int]:
+    """Bilder der Gruppe, die die Dateiprüfung als kaputt/beschädigt kennt. Bei ähnlichen (nicht
+    bytegleichen) Bildern werden ungeprüfte jetzt geprüft: eine Fassung mit Bitfehlern sieht im
+    kleinen Vorschaubild gleich aus, darf aber nie die sein, die bleibt, während die heile Fassung
+    in die Quarantäne wandert."""
+    ids = [z["id"] for z in zeilen]
+    try:
+        befunde = {r["bild_id"]: r for r in db.abfrage(
+            f"SELECT bild_id, groesse, mtime, befund FROM dateipruefung WHERE bild_id IN ({','.join('?' * len(ids))})",
+            ids)}
+    except sqlite3.OperationalError:  # Dateiprüfung nie benutzt: Tabelle fehlt
+        befunde = {}
+    erg = set()
+    for z in zeilen:
+        r = befunde.get(z["id"])
+        if r is not None and r["groesse"] == z["groesse"] and abs((r["mtime"] or 0) - (z["mtime"] or 0)) <= 1 \
+                and r["befund"] not in dateipruefung.UEBERSPRUNGEN:
+            if r["befund"] in dateipruefung.BEFUNDE:
+                erg.add(z["id"])
+            continue
+        if pruefen:
+            try:
+                neu = dateipruefung.pruefen(Path(z["pfad"]), "gruendlich")
+            except Exception:  # Prüfung selbst gescheitert: lieber als fraglich einstufen
+                neu = {"befund": "defekt"}
+            if neu and neu["befund"] in dateipruefung.BEFUNDE:
+                erg.add(z["id"])
+    return erg
+
+
 def _kopie_name(b) -> bool:
     return bool(KOPIE_MUSTER.search(Path(b["name"]).stem)) or "whatsapp" in b["ordner"].lower()
 
 
 def vorschlag(bilder: list[dict]) -> tuple[int, list[str]]:
-    """Welches Bild behalten? Höchste Auflösung, Original-EXIF, größte Datei, Name ohne
+    """Welches Bild behalten? Nicht beschädigt, höchste Auflösung, Original-EXIF, größte Datei, Name ohne
     Kopie-Kennzeichen, älteste Datei, kürzester Pfad (in dieser Reihenfolge)."""
     def punkte(b):
-        return ((b["breite"] or 0) * (b["hoehe"] or 0), b["datum_quelle"] == "exif", b["groesse"],
+        return (not b.get("beschaedigt"), (b["breite"] or 0) * (b["hoehe"] or 0), b["datum_quelle"] == "exif", b["groesse"],
                 not _kopie_name(b), -b["_mtime"], -len(b["pfad"]))
 
     beste = max(bilder, key=punkte)
     andere = [b for b in bilder if b is not beste]
     gruende = []
+    if not beste.get("beschaedigt") and any(b.get("beschaedigt") for b in andere):
+        gruende.append("nicht beschädigt")
     px = (beste["breite"] or 0) * (beste["hoehe"] or 0)
     if any((b["breite"] or 0) * (b["hoehe"] or 0) < px for b in andere):
         gruende.append("höchste Auflösung")
