@@ -502,7 +502,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/suche-mit-bild")
     async def suche_mit_bild(datei: UploadFile = File(...), kategorie: str = "", jahr: str = "", kamera: str = "",
-                             thema: str = "", ort: str = "", bereich: str = ""):
+                             thema: str = "", ort: str = "", bereich: str = "", sortierung: str = "relevanz"):
         img = _upload_bild(await datei.read())
         clip = z.m.clip()
         if clip is None:
@@ -511,6 +511,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # mit Filtern weiter suchen, sonst blieben von den 300 ähnlichsten kaum welche übrig
         rang = _vektor_rang(clip.bilder([img])[0], schwelle=0.0, max_n=300 if wo == "1=1" else 3000)
         zeilen = _zeilen_mit_filter(rang, wo, par, max_n=300)
+        _sortieren(zeilen, rang, sortierung)  # gewählte Sortierung gilt auch hier (wurde früher still übergangen)
         return {"gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}
 
     @app.get("/api/bild/{bild_id}")
@@ -880,7 +881,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personensuche")
     async def personensuche(datei: UploadFile = File(...), gesicht: int = 0, kategorie: str = "", jahr: str = "",
-                            kamera: str = "", thema: str = "", ort: str = "", bereich: str = ""):
+                            kamera: str = "", thema: str = "", ort: str = "", bereich: str = "",
+                            sortierung: str = "relevanz"):
         img = _upload_bild(await datei.read())
         modell = z.m.gesichter()
         if modell is None:
@@ -897,6 +899,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         rang = dict(personen.aehnliche_gesichter(z.db, wahl["vektor"], personen.schwellen(z.e.werte)["suche"],
                                                  limit=2000 if wo == "1=1" else None))
         zeilen = _zeilen_mit_filter(rang, wo, par, max_n=2000)
+        _sortieren(zeilen, rang, sortierung)
         w, h = img.size
         return {"gesichter": [{"x": g["x"] / w, "y": g["y"] / h, "w": g["w"] / w, "h": g["h"] / h} for g in gef],
                 "gewaehlt": gesicht, "gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}

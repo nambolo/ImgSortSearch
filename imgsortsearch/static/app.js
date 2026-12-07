@@ -130,7 +130,8 @@ async function status() {
     const kz = $("#kat-zahlen");
     kz.innerHTML = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
       `<div data-kat="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
-    $$("div", kz).forEach((d) => d.onclick = () => { $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
+    // die Zahl daneben gilt für alle Bilder: andere Filter und alten Suchtext weg, sonst passt die Trefferzahl nicht
+    $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
     if (s.sortieren && s.sortieren.laeuft) {
       $("#s-balken-box").hidden = false;
       $("#s-balken").style.width = s.sortieren.gesamt ? `${(100 * s.sortieren.fertig) / s.sortieren.gesamt}%` : "3%";
@@ -214,9 +215,9 @@ async function ladeFilter() {
   return geaendert;  // true: ein Filter ist weggefallen, die Suche sollte neu laufen
 }
 
-function sortierungAnpassen() {
-  // "Beste Treffer zuerst" gibt es nur bei einer Suche; beim Start einer Suche ist es die Vorgabe
-  const s = $("#f-sort"), suche = !!($("#q").value.trim() || S.aehnlich), opt = s.querySelector('[value="relevanz"]');
+function sortierungAnpassen(fotoSuche = false) {
+  // "Beste Treffer zuerst" gibt es nur bei einer Suche (auch per Foto); beim Start einer Suche ist es die Vorgabe
+  const s = $("#f-sort"), suche = !!($("#q").value.trim() || S.aehnlich || fotoSuche), opt = s.querySelector('[value="relevanz"]');
   if (suche && !opt.hidden) return;
   opt.hidden = !suche;
   if (suche && s.value === "datum_ab") s.value = "relevanz";
@@ -252,10 +253,22 @@ function filterParameter() {
 
 // Suche per Foto (ähnliche Bilder oder Person): die Datei bleibt gemerkt, damit Filter die Treffer eingrenzen können
 async function fotoSuche(anfrage) {
+  const neu = anfrage !== S.fotoAnfrage;
+  if (neu) sortierungAnpassen(true);
   const fd = new FormData();
   fd.append("datei", anfrage.datei);
-  const r = await api(`${anfrage.pfad}?${filterParameter()}`, { method: "POST", body: fd });
+  const p = filterParameter();
+  p.set("sortierung", $("#f-sort").value);
+  const nr = ++suchNr;
+  const r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd });
+  if (nr !== suchNr) return r;  // inzwischen neu gesucht oder Filter erneut geändert: nur die letzte Antwort zählt
   if (anfrage.pfad === "/api/personensuche" && !r.gesichter.length) return r;
+  if (neu) {
+    // Suchtext, Person und „Ähnlich wie“ gelten für die Suche per Foto nicht: nicht stehen lassen, als ob
+    $("#q").value = "";
+    S.person = S.aehnlich = null;
+    $("#f-person-chip").hidden = $("#f-aehnlich-chip").hidden = true;
+  }
   zeigeTreffer(r.gesamt, r.bilder, anfrage.text);
   S.fotoAnfrage = anfrage;
   return r;
@@ -351,12 +364,15 @@ function aktiveFilter() {
   if ($("#q").value.trim() && $("#art").value !== "beides") erg.push(`Suchart: ${$("#art").selectedOptions[0].textContent}`);
   return erg;
 }
-function filterEntfernen() {
+function alleFilterLeeren() {
   FILTER_FELDER.forEach(([s]) => { if ($(s)) $(s).value = ""; });
   $("#art").value = "beides";
   S.person = null; S.aehnlich = null;
   $("#f-person-chip").hidden = true; $("#f-aehnlich-chip").hidden = true;
   if (typeof bereichEntfernen === "function") bereichEntfernen();
+}
+function filterEntfernen() {
+  alleFilterLeeren();
   filterGeaendert();
 }
 
@@ -645,6 +661,7 @@ async function zeigeDetail(id) {
 }
 
 function aehnlicheZeigen(id, name) {
+  $("#q").value = "";  // „Ähnliche“ beachtet keinen Suchtext
   S.aehnlich = id;
   const c = $("#f-aehnlich-chip");
   c.hidden = false;
@@ -683,6 +700,9 @@ window.bereichFilter = (bereich, text, filter = {}) => {
 };
 
 function personFilter(id, name) {
+  $("#q").value = "";  // „Alle Bilder dieser Person“: ein alter Suchtext ergäbe sonst oft 0 Treffer
+  S.aehnlich = null;
+  $("#f-aehnlich-chip").hidden = true;
   S.person = id;
   S.personName = name || "";
   const c = $("#f-person-chip");
@@ -702,8 +722,10 @@ function setzeModus(m) {
 $$("#ansicht-umschalter button").forEach((b) => b.onclick = () => { setzeModus(b.dataset.modus); zeichneErgebnis(); if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus); });
 
 let tipp;
-$("#q").addEventListener("input", () => { clearTimeout(tipp); tipp = setTimeout(() => suchen(), 350); });
-$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(tipp); suchen(); } });
+// Wer bei „Ähnlich wie …“ etwas eintippt, will danach suchen: der Ähnlich-Filter würde den Text sonst still übergehen
+function aehnlichBeiText() { if (S.aehnlich && $("#q").value.trim()) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; } }
+$("#q").addEventListener("input", () => { clearTimeout(tipp); tipp = setTimeout(() => { aehnlichBeiText(); suchen(); }, 350); });
+$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(tipp); aehnlichBeiText(); suchen(); } });
 ["#art", "#f-kategorie", "#f-thema", "#f-jahr", "#f-kamera", "#f-ort", "#f-sort"].forEach((s) => $(s).addEventListener("change", () => filterGeaendert()));
 $("#groesse").addEventListener("input", (e) => document.documentElement.style.setProperty("--kachel", e.target.value + "px"));
 
@@ -817,7 +839,7 @@ $("#kat-neu").onclick = () => {
   if ($("#neue-kat-zusatz").checked) neu.zusatz = true;
   themenDaten.kategorien.push(neu);
   $("#neue-kat").value = "";
-  $("#neue-kat-zusatz").checked = false;
+  $("#neue-kat-zusatz").checked = $("#neue-kat-zusatz").defaultChecked;
   themenAenderung();
   zeichneThemen();
 };
@@ -870,8 +892,21 @@ async function ladePersonen() {
     $("img", el).onclick = () => personOeffnen(id, name.value).catch((e) => toast(e.message, true));
     $(".bilder-link", el).onclick = (e) => { e.preventDefault(); personFilter(id, name.value); };
     name.onchange = async () => {
-      try { await api(`/api/personen/${id}/name`, { json: { name: name.value } }); toast("Name gespeichert"); await ladePersonen(); }
-      catch (e) { toast(e.message, true); }
+      // Gleicher Name wie eine andere Person: der Server führt beide zusammen. Nicht still tun, erst fragen.
+      const norm = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ").toLocaleLowerCase("de");
+      const neu = norm(name.value);
+      const andere = neu && personenDaten.find((x) => x.id !== id && norm(x.name) === neu);
+      if (andere) {
+        const ok = await frage("Personen zusammenführen?",
+          `Es gibt schon eine Person <b>${esc(andere.name)}</b> (${andere.bilder.toLocaleString("de")} Bilder). `
+          + `Mit diesem Namen werden beide Gruppen zu einer Person zusammengeführt.`, "Zusammenführen");
+        if (ok !== true) { name.value = personenDaten.find((x) => x.id === id)?.name || ""; return; }
+      }
+      try {
+        const r = await api(`/api/personen/${id}/name`, { json: { name: name.value } });
+        toast(r.id !== id ? `Mit ${andere ? andere.name : name.value.trim()} zusammengeführt` : "Name gespeichert");
+        await ladePersonen();
+      } catch (e) { toast(e.message, true); }
     };
     $(".wahl", el).onchange = (e) => {
       e.target.checked ? personenWahl.add(id) : personenWahl.delete(id);
