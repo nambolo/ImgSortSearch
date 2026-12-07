@@ -650,6 +650,15 @@ def gesicht_entfernen(db: Datenbank, gesicht_id: int) -> None:
     nicht_diese_person(db, [gesicht_id])
 
 
+def _gesichter_zaehlen(con, bild_ids: list[int]) -> None:
+    """Gesichtszahl der Bilder neu zählen (ohne "kein Gesicht"). Sie zeigt sich an den Bildern und zählt für
+    Regeln "mit Gesichtern"; vorher blieb ein als "kein Gesicht" markiertes Plakat dort weiter mitgezählt."""
+    for start in range(0, len(bild_ids), 500):
+        teil = bild_ids[start:start + 500]
+        con.execute("UPDATE bilder SET anzahl_gesichter=(SELECT COUNT(*) FROM gesichter g WHERE g.bild_id=bilder.id "
+                    f"AND g.ignoriert=0) WHERE id IN ({','.join('?' * len(teil))})", teil)
+
+
 def kein_gesicht(db: Datenbank, gesicht_ids: list[int]) -> None:
     """Fehlerkennung (Muster, Statue, Plakat ...): wird ignoriert, auch beim Neuanalysieren."""
     bilder = _bilder_der_gesichter(db, gesicht_ids)
@@ -659,6 +668,7 @@ def kein_gesicht(db: Datenbank, gesicht_ids: list[int]) -> None:
             if r and r[0]:
                 _festhalten(con, r[0])
             con.execute("UPDATE gesichter SET ignoriert=1, person_id=NULL, person_fest=0 WHERE id=?", (gid,))
+        _gesichter_zaehlen(con, bilder)
     db.suchtext_aktualisieren_viele(bilder)
 
 
@@ -678,6 +688,7 @@ def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None
         _festhalten(con, person_id)
         con.execute("DELETE FROM personen WHERE name IS NULL AND fest=0 AND id NOT IN "
                     "(SELECT DISTINCT person_id FROM gesichter WHERE person_id IS NOT NULL)")
+        _gesichter_zaehlen(con, bilder)  # ein vorher als "kein Gesicht" markiertes zählt wieder
     db.suchtext_aktualisieren_viele(bilder)
     return person_id
 

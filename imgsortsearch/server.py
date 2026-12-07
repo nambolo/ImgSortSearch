@@ -91,10 +91,11 @@ class Zustand:
         if a["aktiv"] and a["modell"] == modell and self.e["quellen"] and self.indexer.offen_lang():
             self.indexer.starten()
 
-    def ausfuehrlich_info(self) -> dict:
+    def ausfuehrlich_info(self, zahlen: dict | None = None) -> dict:
         a = self.e["beschreibung"]["ausfuehrlich"]
         sek = self.db.meta("lang_sek_pro_bild")
-        zahlen = self.db.zahlen(zusatz_kategorien(self.e.werte), drosseln=self.indexer.status["laeuft"])
+        if zahlen is None:
+            zahlen = self.db.zahlen(zusatz_kategorien(self.e.werte), drosseln=self.indexer.status["laeuft"])
         return {"aktiv": a["aktiv"], "modell": a["modell"], "vorhanden": modelle.ausfuehrlich_vorhanden(a["modell"]),
                 "offen": zahlen["offen_lang"], "fertig": zahlen["lang_fertig"],
                 "sek_pro_bild": float(sek) if sek else None, "download": self.m.download.status}
@@ -151,10 +152,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status():
-        zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=z.indexer.status["laeuft"])
-        return {"index": z.indexer.status, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
+        # Stand des Laufs einmal festhalten: endete er mitten in dieser Anfrage, meldete die Antwort schon
+        # "fertig", aber noch die (während des Laufs nur alle paar Sekunden gezählten) alten Zahlen
+        index = dict(z.indexer.status)
+        zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
+        return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
-                "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(),
+                "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
 
     @app.get("/api/version")
@@ -849,9 +853,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         personen.nicht_diese_person(z.db, _gesicht_ids(daten))
         return {"ok": True}
 
+    def _regeln_mit_gesichtern_anwenden():
+        """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
+        if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
+            threading.Thread(target=_einordnen, daemon=True).start()
+
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
         personen.kein_gesicht(z.db, _gesicht_ids(daten))
+        _regeln_mit_gesichtern_anwenden()
         return {"ok": True}
 
     @app.post("/api/gesichter/zuweisen")
@@ -860,6 +870,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             personen_pruefen(daten["person"])
         pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
                                 daten.get("name", ""))
+        _regeln_mit_gesichtern_anwenden()
         return {"person": pid}
 
     @app.post("/api/gesicht/{gesicht_id}/entfernen")
