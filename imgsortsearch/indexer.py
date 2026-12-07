@@ -362,6 +362,7 @@ class Indexer:
         self._zuletzt_aktiv: set[str] = set()
         self._gesicht_fehler, self._besch_fehler = FehlerFolge(5), FehlerFolge(3)
         self._fehlt: set[int] = set()
+        self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
 
@@ -393,6 +394,7 @@ class Indexer:
         self._setze(laeuft=True, fehler=[], start=time.time(), meldung="", zeiten="")
         self.m.fehler_vergessen()  # Modelle, die beim letzten Mal fehlten, erneut versuchen
         self._fehlt = set()  # Bilder, deren Datei in diesem Lauf nicht da war (Laufwerk getrennt)
+        self._ausgesetzt = set()
         try:
             self._bildmodell_pruefen()
             self.dateien_einlesen()
@@ -618,7 +620,9 @@ class Indexer:
         return [z for z in self._offen(aktiv) if z["id"] not in fehlt] if fehlt else self._offen(aktiv)
 
     def analysieren(self, schritte=None):
-        aktiv = self._aktive_schritte()
+        # ein ausgesetzter Schritt bleibt es für den ganzen Lauf, auch im Nachlauf für vorgemerkte Bilder
+        # (sonst begann dort die Gesichtserkennung mit derselben kaputten Grafikkarte wieder von vorn)
+        aktiv = self._aktive_schritte() - self._ausgesetzt
         self._zuletzt_aktiv = aktiv  # Schritte, die dieser Durchgang wirklich bearbeitet (ohne fehlende Modelle)
         offen = self._offen_ohne_fehlende(aktiv)
         self._setze(phase="analyse", gesamt=len(offen), fertig=0,
@@ -844,6 +848,7 @@ class Indexer:
         self._fehler(f"{name} für den Rest dieses Laufs ausgesetzt (scheitert bei mehreren Bildern nacheinander). "
                      f"Die Bilder bleiben offen und kommen beim nächsten Lauf dran.")
         self._zuletzt_aktiv.discard(schritt)  # nicht im selben Lauf gleich noch einmal versuchen
+        self._ausgesetzt.add(schritt)
 
     def _als_erledigt(self, spalte: str, ids: list[int]) -> None:
         if ids:
@@ -862,6 +867,10 @@ class Indexer:
             textlastig = vek_map.get(z["id"])
             if textlastig is None:
                 r = self.db.eins("SELECT textlastig FROM bilder WHERE id=?", (z["id"],))
+                if r is None:
+                    # inzwischen aus dem Index entfernt (z. B. Dubletten aussortiert, während der Index läuft):
+                    # überspringen statt den ganzen Lauf mit einem Fehler abzubrechen
+                    continue
                 textlastig = r["textlastig"] or 0
             pfad = Path(z["pfad"])
             lohnt = (e["ocr"]["modus"] == "alle" or textlastig >= 0.5
@@ -992,6 +1001,8 @@ class Indexer:
     def _gesichter_speichern(self, bild_id: int, gef: list[dict], bw: int, bh: int, kennung: str) -> None:
         """Ersetzt die Gesichter eines Bildes. Was der Nutzer an derselben Stelle festgelegt hat
         (Person, "Nicht diese Person", "kein Gesicht"), wird auf das neue Gesicht übertragen."""
+        if not self.db.eins("SELECT 1 FROM bilder WHERE id=?", (bild_id,)):
+            return  # Bild wurde während der Analyse aus dem Index entfernt
         alte = [dict(r) for r in self.db.abfrage(
             "SELECT g.id, g.x, g.y, g.w, g.h, g.person_id, g.person_fest, g.ignoriert, "
             "       (p.name IS NOT NULL OR p.fest=1) AS person_bleibt "

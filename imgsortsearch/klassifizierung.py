@@ -91,6 +91,12 @@ def _im_zeitfenster(t: time, von: time, bis: time) -> bool:
     return von <= t <= bis if von <= bis else (t >= von or t <= bis)
 
 
+def _uhrzeit(text: str) -> time:
+    """"08:00", auch "8:00", "8" oder "8.30" (so schreibt man es in der Konfigurationsdatei gern)."""
+    teile = text.strip().replace(".", ":").split(":")
+    return time(*(int(t) for t in teile))
+
+
 def in_arbeitszeit(dt: datetime, az: dict) -> bool:
     von, bis = time.fromisoformat(az.get("von", "07:30")), time.fromisoformat(az.get("bis", "17:30"))
     tag = dt.isoweekday()
@@ -102,7 +108,16 @@ def in_arbeitszeit(dt: datetime, az: dict) -> bool:
 
 
 def regel_trifft(regel: dict, z: dict) -> bool:
-    """Alle Bedingungen einer Regel müssen erfüllt sein. ``z`` ist eine Bildzeile (dict)."""
+    """Alle Bedingungen einer Regel müssen erfüllt sein. ``z`` ist eine Bildzeile (dict).
+    Eine fehlerhaft eingetragene Regel (Uhrzeit "8-17", Ort ohne "lat") trifft nie, statt das Einordnen
+    aller Bilder und damit den ganzen Indexlauf abzubrechen."""
+    try:
+        return _regel_trifft(regel, z)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _regel_trifft(regel: dict, z: dict) -> bool:
     n = 0
     if "kamera_enthaelt" in regel:
         n += 1
@@ -135,7 +150,7 @@ def regel_trifft(regel: dict, z: dict) -> bool:
                 return False
         if "uhrzeit" in regel:
             n += 1
-            von, bis = (time.fromisoformat(s.strip()) for s in regel["uhrzeit"].split("-"))
+            von, bis = (_uhrzeit(s) for s in regel["uhrzeit"].split("-"))
             if not _im_zeitfenster(dt.time(), von, bis):
                 return False
     if "mit_gesichtern" in regel:
