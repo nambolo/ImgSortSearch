@@ -126,7 +126,10 @@ async function ladeKarte() {
   if (K.ziel) { const z = K.ziel; K.ziel = null; springeZu(z); }
 }
 window.ladeKarte = ladeKarte;
-["#k-kategorie", "#k-jahr"].forEach((s) => $(s).addEventListener("change", () => ladePunkte(true).catch((e) => toast(e.message, true))));
+["#k-kategorie", "#k-jahr"].forEach((s) => $(s).addEventListener("change", () => {
+  fotosSchliessen();  // die gezeigten Fotos passen sonst nicht mehr zum Filter
+  ladePunkte(true).catch((e) => toast(e.message, true));
+}));
 
 function springeZu({ lat, lon, id }) {
   const m = K.marker.get(id);
@@ -182,10 +185,12 @@ $("#k-fotos-gitter").addEventListener("click", (e) => {
   $("#vollbild-img").src = `/api/ansicht/${img.dataset.id}?kante=3000`;
   $("#vollbild").hidden = false;
 });
-$("#k-fotos-zu").onclick = () => {
+function fotosSchliessen() {
   $("#k-fotos").hidden = true;
+  K.gezeigt = null;
   if (K.rechteck) { K.rechteck.remove(); K.rechteck = null; }
-};
+}
+$("#k-fotos-zu").onclick = fotosSchliessen;
 
 function grenzenText(b) {
   // etwas Rand, damit Fotos genau auf der Kante (Rundung) dabei sind
@@ -234,7 +239,7 @@ function bereichAuswahl() {
     ende();
     const b = K.rechteck.getBounds();
     const drin = [...K.marker.values()].filter((m) => b.contains(m.getLatLng()));
-    if (!drin.length) toast("In diesem Bereich sind keine Fotos.");
+    if (!drin.length) { toast("In diesem Bereich sind keine Fotos."); fotosSchliessen(); return; }
     zeigeFotos(drin, b);
   });
 }
