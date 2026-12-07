@@ -1178,13 +1178,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # erledigte Gruppen aus der Liste nehmen (nicht verschobene Dateien bleiben in ihrer Gruppe sichtbar)
         erledigt = set(erg["erledigt"])
         if z.dubletten_ergebnis:
-            fertig = {int(g["nr"]) for g in daten.get("gruppen", []) if g.get("nr") is not None}
+            # nur nach Ordnern bereinigt ("teil"): übrige Kopien in anderen Ordnern sind weiter Dubletten
+            fertig = {int(g["nr"]) for g in daten.get("gruppen", []) if g.get("nr") is not None and not g.get("teil")}
             rest = []
             for g in z.dubletten_ergebnis["gruppen"]:
                 bilder = [b for b in g["bilder"] if b["id"] not in erledigt]
                 offen_weg = [b for b in g["bilder"] if b["id"] in set(weg) and b["id"] not in erledigt]
                 if len(bilder) >= 2 and (g["nr"] not in fertig or offen_weg):
-                    rest.append(dict(g, bilder=bilder))
+                    if len(bilder) < len(g["bilder"]):
+                        # Vorschlag neu bestimmen: das vorgeschlagene Bild kann gerade aussortiert worden sein
+                        rest.append(dict(g, **dubletten.gruppe_bauen(z.db, [b["id"] for b in bilder], g["art"])))
+                    else:
+                        rest.append(g)
             z.dubletten_ergebnis["gruppen"] = rest
             dubletten_merken()
         return erg

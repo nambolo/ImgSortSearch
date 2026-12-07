@@ -1152,6 +1152,7 @@ $("#s-ausfuehren").onclick = async () => {
   try {
     const v = await api("/api/sortieren/vorschau", { json: { einstellungen: s, nur: sortierNur() } });
     zeigeSortierErgebnis(v, false);
+    if (!v.zaehler.ok) { toast("Nichts zu tun: alle gewählten Bilder sind schon dort oder fehlen."); return; }
     const wort = { kopieren: "kopiert", verschieben: "verschoben", nur_taggen: s.umbenennen ? "umbenannt/getaggt" : "getaggt" }[s.modus];
     const ok = await frage("Wirklich ausführen?", `<b>${v.zaehler.ok.toLocaleString("de")}</b> Dateien werden ${wort}.<br>Der Lauf kann anschließend unter „Bisherige Läufe“ rückgängig gemacht werden.`, "Ausführen");
     if (!ok) return;
@@ -1240,14 +1241,14 @@ function zeigeDublettenStatus(d) {
     return;
   }
   if (st.phase === "fehler") $("#d-meldung").textContent = st.meldung;
-  $("#d-anzeigen").hidden = !d.ergebnis || d.mit_gruppen;
+  $("#d-anzeigen").hidden = !d.ergebnis || d.mit_gruppen || d.ergebnis.anzahl === 0;
   if (d.ergebnis && !d.mit_gruppen) {
     // nur die Zahlen: Gruppen und Vorschaubilder erst auf Knopfdruck
     const e = d.ergebnis;
     if (st.phase !== "fehler") $("#d-meldung").textContent = `Letztes Ergebnis vom ${datumText(e.zeit)}`
-      + (e.anzahl != null ? `: ${e.anzahl.toLocaleString("de")} Gruppen.` : ".")
+      + (e.anzahl === 0 ? ": keine Dubletten." : e.anzahl != null ? `: ${e.anzahl.toLocaleString("de")} ${e.anzahl === 1 ? "Gruppe" : "Gruppen"}.` : ".")
       + (st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : "")
-      + " Zum Durchsehen „Ergebnis anzeigen“ klicken.";
+      + (e.anzahl === 0 ? " Neue Dubletten findet „Erneut suchen“." : " Zum Durchsehen „Ergebnis anzeigen“ klicken.");
     $("#d-zaehler").innerHTML = e.anzahl != null ? `
       <div><b>${e.anzahl.toLocaleString("de")}</b>Gruppen</div>
       <div><b>${e.exakt.toLocaleString("de")}</b>exakt gleich</div>
@@ -1270,7 +1271,9 @@ function zeigeDublettenStatus(d) {
       const alt = D.wahl.get(g.nr);
       const ids = new Set(g.bilder.map((b) => b.id));
       const k = alt ? new Set([...alt].filter((i) => ids.has(i))) : null;
-      neu.set(g.nr, k && k.size ? k : new Set(g.bilder.filter((b) => b.behalten).map((b) => b.id)));
+      const vorschlag = g.bilder.filter((b) => b.behalten).map((b) => b.id);
+      // nie eine Gruppe ganz zum Aussortieren vorschlagen, auch wenn der Vorschlag fehlt
+      neu.set(g.nr, k && k.size ? k : new Set(vorschlag.length ? vorschlag : [g.bilder[0].id]));
     });
     D.wahl = neu;
     // gewählte Ordner, in denen keine Dubletten mehr liegen, vergessen
@@ -1440,7 +1443,7 @@ $("#d-ordner-leeren").onclick = () => {
   dubOrdnerAnwenden(betroffen);
   zeichneDubletten();
 };
-$("#d-ordner-bereinigen").onclick = () => dubBereinigen(dubOrdnerGruppen());
+$("#d-ordner-bereinigen").onclick = () => dubBereinigen(dubOrdnerGruppen(), true);
 
 $("#d-gruppen").addEventListener("click", (ev) => {
   const ex = ev.target.closest("[data-explorer]");
@@ -1464,8 +1467,10 @@ $("#d-gruppen").addEventListener("dblclick", (ev) => {
   $("#vollbild").hidden = false;
 });
 
-async function dubBereinigen(gruppen) {
-  const auftrag = gruppen.map((g) => ({ nr: g.nr, behalten: [...D.wahl.get(g.nr)], weg: dubWeg(g).map((b) => b.id) }))
+// teil: nur die Kopien in gewählten Ordnern aussortieren. Bleiben in einer Gruppe danach noch mehrere
+// Kopien übrig (in anderen Ordnern), soll die Gruppe sichtbar bleiben, statt als erledigt zu verschwinden.
+async function dubBereinigen(gruppen, teil = false) {
+  const auftrag = gruppen.map((g) => ({ nr: g.nr, behalten: [...D.wahl.get(g.nr)], weg: dubWeg(g).map((b) => b.id), ...(teil ? { teil: true } : {}) }))
     .filter((g) => g.weg.length && g.behalten.length);
   const n = auftrag.reduce((s, g) => s + g.weg.length, 0);
   if (!n) return;
@@ -1481,6 +1486,8 @@ async function dubBereinigen(gruppen) {
   if (!ok) return;
   try {
     const r = await api("/api/dubletten/bereinigen", { json: { ziel, quarantaene, gruppen: auftrag } });
+    // übrig gebliebene Gruppen bekommen den neuen Vorschlag des Servers statt der alten Auswahl
+    if (teil) auftrag.forEach((g) => D.wahl.delete(g.nr));
     const m = r.erledigt.length;
     toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
     if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
@@ -1627,7 +1634,11 @@ function zeichneKaputt() {
   const n = [...KD.wahl].filter((i) => sichtbar.has(i)).length;
   $("#k-alle-wahl").checked = liste.length > 0 && n === liste.length;
   $("#k-wahl-info").textContent = n ? `${n.toLocaleString("de")} gewählt` : "Nichts gewählt";
-  ["#k-ok", "#k-retten", "#k-aussortieren"].forEach((s) => $(s).disabled = !n);
+  ["#k-ok", "#k-aussortieren"].forEach((s) => $(s).disabled = !n);
+  // Retten geht nur bei Dateien, von denen noch etwas lesbar ist
+  const rettbar = kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))).length;
+  $("#k-retten").disabled = !rettbar;
+  $("#k-retten").title = n && !rettbar ? "Von den gewählten Dateien ist nichts mehr lesbar" : "";
 }
 
 function kaputtGewaehlt() { const ids = new Set(kaputtAngezeigt().map((x) => x.id)); return [...KD.wahl].filter((i) => ids.has(i)); }
