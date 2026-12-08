@@ -19,13 +19,20 @@ function Schritt($text) { Write-Host ""; Write-Host "==> $text" -ForegroundColor
 # Ausgabe eines Befehls immer als Text ("" statt $null, wenn er nichts ausgibt).
 # Achtung PowerShell 5.1: [string](& befehl) ohne Ausgabe ergibt $null, nicht "".
 function Text($ausgabe) { return (@($ausgabe) -join "`n").Trim() }
+# Fenster offen halten, bis die Ausgabe gelesen ist. Vorher alle Tasten verwerfen, die waehrend des
+# Updates gedrueckt wurden (z. B. Enter zum "Aufwecken"), sonst schliesst sich das Fenster sofort.
+# Exitcode 0 = ok, 2 = Fehler. update.bat haelt bei jedem anderen Code selbst an (Skript gar nicht gelaufen).
 function Ende($code) {
     Write-Host ""
-    Read-Host "Fertig. Enter zum Schliessen" | Out-Null
+    try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
+    Start-Sleep -Milliseconds 500
+    try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
+    if ($code) { Write-Host "Update NICHT abgeschlossen, siehe Meldung oben." -ForegroundColor Red }
+    Read-Host "Fertig. Zum Schliessen Enter druecken" | Out-Null
     exit $code
 }
 
-Write-Host "ImgSortSearch-Update (Skriptstand 2026-11-27c)" -ForegroundColor DarkGray
+Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-08)" -ForegroundColor DarkGray
 try {
     # Laeuft das Programm noch? Dann koennen Dateien nicht sauber ersetzt werden.
     $py = Join-Path $Umg "venv\Scripts"
@@ -118,5 +125,5 @@ try {
     Write-Host "FEHLER: $_" -ForegroundColor Red
     Write-Host ("  in update.ps1, Zeile {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, "$($_.InvocationInfo.Line)".Trim()) -ForegroundColor DarkGray
     Write-Host "  PowerShell $($PSVersionTable.PSVersion), git: $git" -ForegroundColor DarkGray
-    Ende 1
+    Ende 2
 }
