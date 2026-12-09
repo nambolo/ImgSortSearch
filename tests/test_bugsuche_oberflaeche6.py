@@ -176,3 +176,54 @@ def test_rueckgaengig_ohne_protokolldatei_404(client, zustand, heim):
     Path(p["datei"]).unlink()
     r = client.post(f"/api/protokolle/{p['id']}/rueckgaengig")
     assert r.status_code == 404 and "Protokolldatei" in r.json()["detail"]
+
+
+# ------------------------------------------------------------------ Dubletten / Kaputte Dateien
+
+from test_dubletten import dub, suchen  # noqa: E402,F401  (Fixture)
+from test_dateipruefung import kaputt, pruefen  # noqa: E402,F401  (Fixture)
+
+
+def test_ordner_bereinigen_nur_in_gewaehlten_ordnern(dub, heim):
+    """Veraltete Auswahl der Oberfläche (z. B. nach „Erneut suchen“) schickt auch Dateien aus anderen Ordnern:
+    der Server nimmt bei „teil“ nur die aus den gewählten Ordnern."""
+    c, q = dub
+    erg = suchen(c)["ergebnis"]
+    g = next(g for g in erg["gruppen"] if len(g["bilder"]) >= 3)
+    behalten = g["bilder"][0]
+    weg = g["bilder"][1:]
+    ordner = [weg[0]["ordner"]]
+    r = c.post("/api/dubletten/bereinigen", json={"quarantaene": str(heim / "qu"), "gruppen": [
+        {"nr": g["nr"], "behalten": [behalten["id"]], "weg": [b["id"] for b in weg], "teil": True, "ordner": ordner}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["erledigt"] == [b["id"] for b in weg if b["ordner"] in ordner]
+
+
+def test_retten_zweimal_legt_keine_zweite_kopie_an(kaputt):
+    c, q = kaputt
+    d = pruefen(c)
+    a = next(f for f in d["dateien"] if f["name"] == "IMG_0001.jpg")
+    r1 = c.post("/api/dateipruefung/retten", json={"ids": [a["id"]]}).json()
+    r2 = c.post("/api/dateipruefung/retten", json={"ids": [a["id"]]}).json()
+    assert len(r1["gerettet"]) == 1 and not r2["gerettet"] and "schon gerettet" in r2["fehler"][0]
+
+
+def test_kaputte_datei_geloescht_wird_ausgetragen(kaputt, heim):
+    c, q = kaputt
+    d = pruefen(c)
+    a = next(f for f in d["dateien"] if f["name"] == "IMG_0001.jpg")
+    Path(a["pfad"]).unlink()
+    r = c.post("/api/dateipruefung/aussortieren", json={"ids": [a["id"]], "quarantaene": str(heim / "qu")})
+    assert r.status_code == 200 and r.json()["fehlen"] == 1, r.text
+    assert "Datei nicht mehr vorhanden" in r.json()["fehler"][0]
+    assert all(f["id"] != a["id"] for f in c.get("/api/dateipruefung").json()["dateien"])
+
+
+# ------------------------------------------------------------------ Karte
+
+def test_karte_auswahl_genau_diese_fotos(client, zustand):
+    client.post("/api/index/start"); warte(client)
+    ids = [b["id"] for b in client.get("/api/bilder").json()["bilder"]][:2]
+    bereich = client.post("/api/karte/auswahl", json={"ids": ids}).json()["bereich"]
+    treffer = client.get("/api/bilder", params={"bereich": bereich}).json()["bilder"]
+    assert sorted(b["id"] for b in treffer) == sorted(ids)

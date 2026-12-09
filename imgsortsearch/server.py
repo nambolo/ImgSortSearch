@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import logging
 import os
@@ -47,6 +48,9 @@ class Zustand:
         # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
         self.sortier_lock = threading.Lock()
         self.sortier_stop = threading.Event()
+        self.retten_lock = threading.Lock()
+        self.karte_auswahl: dict[str, list[int]] = {}
+        self.karte_auswahl_nr = itertools.count(1)
         self.aussortieren_lock = threading.Lock()  # Aussortieren und Rückgängig (verschieben Dateien)
         # Während Dateien verschoben werden, keinen Indexlauf starten (auch nicht automatisch nach einem
         # Download oder über "Neu beschreiben"): er läse die Ordner halb verschoben ein und trüge Bilder aus
@@ -222,6 +226,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if werte.get("beschleunigung") != alt_beschl and not z.indexer.status["laeuft"]:
             z.m.entladen()  # beim nächsten Gebrauch auf dem neuen Gerät laden
         a = werte["beschreibung"]["ausfuehrlich"]
+        if alt_lang["aktiv"] and not a["aktiv"] and z.m.download.status.get("laeuft"):
+            z.m.download.abbrechen()  # ausgeschaltet: nicht 1,6 GB weiterladen, die keiner mehr braucht
         if a["aktiv"] and (not alt_lang["aktiv"] or alt_lang["modell"] != a["modell"]):
             # erst jetzt (gewählt und noch nicht da) herunterladen; ist es schon da, gleich beschreiben
             if not z.m.download.starten(a["modell"]) and modelle.ausfuehrlich_vorhanden(a["modell"]):
@@ -382,12 +388,28 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             par.append(person)
         if nur_manuell:
             bed.append("kategorie_manuell IS NOT NULL")
+        if bereich.startswith("auswahl:"):
+            # genau die Fotos einer Gruppe auf der Karte (siehe /api/karte/auswahl)
+            bed.append("id IN (SELECT value FROM json_each(?))")
+            par.append(json.dumps(z.karte_auswahl.get(bereich, [])))
+            bereich = ""
         for wert, fn in ((ort, orte.ort_bedingung), (bereich, orte.bereich_bedingung)):
             if wert:
                 b, p = fn(wert)
                 bed.append(b)
                 par += p
         return " AND ".join(bed), par
+
+    @app.post("/api/karte/auswahl")
+    def karte_auswahl(daten: dict = Body(...)):
+        """Fotos einer Gruppe auf der Karte merken; die Suche filtert dann mit bereich=auswahl:<n> genau auf
+        diese (ein Rechteck um die Gruppe enthielte auch Fotos der Nachbargruppen)."""
+        ids = [int(i) for i in daten.get("ids", [])]
+        schluessel = f"auswahl:{next(z.karte_auswahl_nr)}"
+        z.karte_auswahl[schluessel] = ids
+        while len(z.karte_auswahl) > 20:  # nur die letzten behalten
+            z.karte_auswahl.pop(next(iter(z.karte_auswahl)))
+        return {"bereich": schluessel}
 
     @app.get("/api/bilder")
     def bilder(q: str = "", kategorie: str = "", jahr: str = "", kamera: str = "", person: int = 0, thema: str = "",
@@ -1304,6 +1326,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(teil))})", teil)]
             if weg:
                 bilder_entfernen(z.db, weg)
+                _dubletten_ohne(set(weg))
+            if (r["beschreibung"] or "").startswith("Dubletten aussortiert") and z.dubletten_ergebnis \
+                    and erg["pfad_aenderungen"]:
+                # zurückgelegte Kopien fehlen im gespeicherten Ergebnis: darauf hinweisen
+                z.dubletten_ergebnis["zurueckgelegt"] = True
+                dubletten_merken()
             # nur als erledigt markieren, wenn nichts gescheitert ist (z. B. Datei in einem Bildbetrachter
             # offen, Laufwerk abgezogen): sonst bleibt der Knopf, ein zweiter Versuch holt den Rest zurück
             if not erg.get("fehlgeschlagen"):
@@ -1394,7 +1422,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         d = z.e["dubletten"]
         weg, behalten = [], set()
         bekannt = {g["nr"]: {b["id"] for b in g["bilder"]} for g in (z.dubletten_ergebnis or {}).get("gruppen", [])}
+        ordner_von = {b["id"]: b.get("ordner") for g in (z.dubletten_ergebnis or {}).get("gruppen", [])
+                      for b in g["bilder"]}
         for g in daten.get("gruppen", []):
+            if g.get("teil") and isinstance(g.get("ordner"), list):
+                # „Gewählte Ordner bereinigen“: nur Dateien in diesen Ordnern, auch wenn die Auswahl in der
+                # Oberfläche veraltet ist (z. B. nach „Erneut suchen“)
+                gewaehlt = set(g["ordner"])
+                g = dict(g, weg=[i for i in g.get("weg", []) if ordner_von.get(int(i)) in gewaehlt])
             b = {int(i) for i in g.get("behalten", [])}
             mitglieder = bekannt.get(g.get("nr"))
             if mitglieder is not None:
@@ -1420,6 +1455,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             weg += [int(i) for i in g.get("weg", [])]
         # Seit der Suche verändert (bearbeitet) oder die Bildnummer gehört inzwischen einer anderen Datei
         # (SQLite vergibt die Nummer gelöschter Bilder neu): solche Dateien bleiben liegen
+        erwartet_alle = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
+                         for bb in gg["bilder"]}
         weg, veraltet = _wie_bei_der_suche([i for i in weg if i not in behalten])
         quarantaene = quarantaene_ordner(z.e)
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
@@ -1435,23 +1472,34 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         eintrag.abschliessen(erg)
         bilder_entfernen(z.db, erg["erledigt"])  # Rückgängig legt sie zurück, der nächste Indexlauf nimmt sie auf
         # erledigte Gruppen aus der Liste nehmen (nicht verschobene Dateien bleiben in ihrer Gruppe sichtbar)
-        erledigt = set(erg["erledigt"])
-        if z.dubletten_ergebnis:
-            # nur nach Ordnern bereinigt ("teil"): übrige Kopien in anderen Ordnern sind weiter Dubletten
-            fertig = {int(g["nr"]) for g in daten.get("gruppen", []) if g.get("nr") is not None and not g.get("teil")}
-            rest = []
-            for g in z.dubletten_ergebnis["gruppen"]:
-                bilder = [b for b in g["bilder"] if b["id"] not in erledigt]
-                offen_weg = [b for b in g["bilder"] if b["id"] in set(weg) and b["id"] not in erledigt]
-                if len(bilder) >= 2 and (g["nr"] not in fertig or offen_weg):
-                    if len(bilder) < len(g["bilder"]):
-                        # Vorschlag neu bestimmen: das vorgeschlagene Bild kann gerade aussortiert worden sein
-                        rest.append(dict(g, **dubletten.gruppe_bauen(z.db, [b["id"] for b in bilder], g["art"])))
-                    else:
-                        rest.append(g)
-            z.dubletten_ergebnis["gruppen"] = rest
-            dubletten_merken()
+        # nur nach Ordnern bereinigt ("teil"): übrige Kopien in anderen Ordnern sind weiter Dubletten
+        fertig = {int(g["nr"]) for g in daten.get("gruppen", []) if g.get("nr") is not None and not g.get("teil")}
+        _dubletten_ohne(set(erg["erledigt"]), fertig, set(weg))
+        # „Nicht gefunden: 85“: statt der nackten Nummer den Pfad nennen
+        pfad_von = {b["id"]: b["pfad"] for g in (z.dubletten_ergebnis or {}).get("gruppen", []) for b in g["bilder"]}
+        pfad_von.update(erwartet_alle)
+        erg["fehler"] = [f"Nicht mehr im Index (inzwischen aussortiert oder verschoben): {pfad_von[int(f[16:])]}"
+                         if f.startswith("Nicht gefunden: ") and f[16:].isdigit() and int(f[16:]) in pfad_von else f
+                         for f in erg["fehler"]]
         return erg
+
+    def _dubletten_ohne(erledigt: set, fertig: set = frozenset(), weg: set = frozenset()):
+        """Bilder, die nicht mehr da sind (aussortiert, gelöschte Rettungskopien), aus dem Dublettenergebnis
+        nehmen; Gruppen mit nur noch einem Bild fallen weg. ``fertig``: ganz bereinigte Gruppen."""
+        if not z.dubletten_ergebnis or not erledigt:
+            return
+        rest = []
+        for g in z.dubletten_ergebnis["gruppen"]:
+            bilder = [b for b in g["bilder"] if b["id"] not in erledigt]
+            offen_weg = [b for b in g["bilder"] if b["id"] in weg and b["id"] not in erledigt]
+            if len(bilder) >= 2 and (g["nr"] not in fertig or offen_weg):
+                if len(bilder) < len(g["bilder"]):
+                    # Vorschlag neu bestimmen: das vorgeschlagene Bild kann gerade aussortiert worden sein
+                    rest.append(dict(g, **dubletten.gruppe_bauen(z.db, [b["id"] for b in bilder], g["art"])))
+                else:
+                    rest.append(g)
+        z.dubletten_ergebnis["gruppen"] = rest
+        dubletten_merken()
 
     class _aussortier_eintrag:
         """Lauf gleich zu Beginn unter den bisherigen Läufen eintragen ("…, abgebrochen"): wird das Fenster
@@ -1624,7 +1672,29 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         except ValueError as ex:
             raise HTTPException(400, str(ex))
         eintrag.abschliessen(erg)
-        bilder_entfernen(z.db, erg["erledigt"])
+        # Dateien, die es gar nicht mehr gibt (z. B. im Explorer gelöscht), aus dem Index nehmen: sonst
+        # stünden sie bis zum nächsten Indexlauf weiter in der Liste
+        fehlen = [r["id"] for r in z.db.abfrage(
+            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(weg))})", list(weg))
+            if r["id"] not in set(erg["erledigt"]) and not Path(r["pfad"]).exists()] if weg else []
+        erg["fehlen"] = len(fehlen)
+        bilder_entfernen(z.db, erg["erledigt"] + fehlen)
+        _dubletten_ohne(set(erg["erledigt"]) | set(fehlen))
+        erg["fehler"] = [("Datei nicht mehr vorhanden: " + f[16:]) if f.startswith("Nicht gefunden: ") else f
+                         for f in erg["fehler"]]
+        return erg
+
+    def _schon_gerettet() -> dict[str, str]:
+        """Original -> Rettungskopie aus früheren „Retten“-Läufen, solange die Kopie noch da ist."""
+        erg = {}
+        for datei in sorted((daten_ordner() / "protokolle").glob("gerettet-*.jsonl")):
+            try:
+                for zeile in datei.read_text("utf-8").splitlines():
+                    e = json.loads(zeile)
+                    if e.get("op") == "kopie" and Path(e["ziel"]).exists():
+                        erg[e["quelle"]] = e["ziel"]
+            except (OSError, ValueError, KeyError):
+                continue
         return erg
 
     @app.post("/api/dateipruefung/retten")
@@ -1639,18 +1709,33 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         protokolle_ordner.mkdir(parents=True, exist_ok=True)
         prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
         gerettet, fehler = [], []
-        with open(prot, "a", encoding="utf-8") as f:
-            for i in ids:
-                try:
-                    r = dateipruefung.retten(Path(pfade[i]))
-                except Exception as ex:
-                    fehler.append(f"{Path(pfade[i]).name}: {ex}")
-                    continue
-                gerettet.append(dict(r, id=i))
-                # "kopie": Rückgängig löscht die neue Datei wieder (solange das Original noch da ist)
-                f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
-                                    "stand": sortieren._stand(Path(r["ziel"])),
-                                    "zeit": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False) + "\n")
+        if not z.retten_lock.acquire(blocking=False):  # Doppelklick: sonst zwei Kopien
+            raise HTTPException(409, "Es wird gerade schon gerettet.")
+        try:
+            schon = _schon_gerettet()
+            with open(prot, "a", encoding="utf-8") as f:
+                for i in ids:
+                    if i not in pfade:
+                        continue
+                    if pfade[i] in schon:
+                        fehler.append(f"{Path(pfade[i]).name}: schon gerettet als {Path(schon[pfade[i]]).name}")
+                        continue
+                    try:
+                        r = dateipruefung.retten(Path(pfade[i]))
+                    except FileNotFoundError:
+                        fehler.append(f"{Path(pfade[i]).name}: Datei nicht mehr vorhanden")
+                        continue
+                    except Exception as ex:
+                        fehler.append(f"{Path(pfade[i]).name}: {ex}")
+                        continue
+                    gerettet.append(dict(r, id=i))
+                    # "kopie": Rückgängig löscht die neue Datei wieder (solange das Original noch da ist)
+                    f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
+                                        "stand": sortieren._stand(Path(r["ziel"])),
+                                        "zeit": datetime.now().isoformat(timespec="seconds")},
+                                       ensure_ascii=False) + "\n")
+        finally:
+            z.retten_lock.release()
         if gerettet:
             with z.db.verbindung() as v:
                 v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
