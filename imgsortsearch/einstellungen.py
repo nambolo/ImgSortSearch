@@ -70,6 +70,9 @@ STANDARD = {
         "name": "{datum:%Y-%m-%d_%H%M%S}_{kategorie}_{kamera}",
         "ordner": "{kategorie}/{datum:%Y}/{datum:%Y-%m}",
         "tags": "sidecar",               # sidecar | einbetten | keine
+        "schlagwoerter": True,           # Kategorie, Themen, Personen als Schlagwörter schreiben
+        "beschreibung": "beste",         # beste (ausführlich, sonst kurz) | kurz | keine
+        "beschreibung_ueberschreiben": False,  # fremde Beschreibungen im Bild (z. B. von Hand) ersetzen
     },
     "dubletten": {
         "ziel": "quarantaene",           # quarantaene | papierkorb

@@ -33,6 +33,9 @@ class Auftrag:
     beschreibung: str = ""
     bild_id: int | None = None
     zusatz: list[str] = field(default_factory=list)  # Zusatzkategorien (z. B. Natur, Familie)
+    # Beschreibungen, die von diesem Programm stammen (kurz und ausführlich): Steht eine davon schon im Bild,
+    # darf sie ersetzt werden, auch wenn vorhandene Beschreibungen sonst stehen bleiben
+    beschreibung_bekannt: list[str] = field(default_factory=list)
 
 
 class _Datum:
@@ -101,11 +104,11 @@ def alle_tags(a: Auftrag) -> list[str]:
     return list(dict.fromkeys([a.kategorie] + a.zusatz + a.tags + a.personen))
 
 
-def xmp_sidecar(a: Auftrag) -> str:
-    bag = "".join(f"<rdf:li>{escape(t)}</rdf:li>" for t in alle_tags(a))
-    hier = [f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz] \
-        + [f"ImgSortSearch|Thema|{t}" for t in a.tags] \
-        + [f"Personen|{p}" for p in a.personen]
+def xmp_sidecar(a: Auftrag, schlagwoerter: bool = True) -> str:
+    bag = "".join(f"<rdf:li>{escape(t)}</rdf:li>" for t in alle_tags(a)) if schlagwoerter else ""
+    hier = ([f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz]
+            + [f"ImgSortSearch|Thema|{t}" for t in a.tags]
+            + [f"Personen|{p}" for p in a.personen]) if schlagwoerter else []
     hier_xml = "".join(f"<rdf:li>{escape(x)}</rdf:li>" for x in hier)
     beschr = (f'<dc:description><rdf:Alt><rdf:li xml:lang="x-default">{escape(a.beschreibung)}'
               f"</rdf:li></rdf:Alt></dc:description>") if a.beschreibung else ""
@@ -115,29 +118,79 @@ def xmp_sidecar(a: Auftrag) -> str:
             '  <rdf:Description rdf:about=""\n'
             '    xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
             '    xmlns:lr="http://ns.adobe.com/lightroom/1.0/">\n'
-            f"   <dc:subject><rdf:Bag>{bag}</rdf:Bag></dc:subject>\n"
-            f"   <lr:hierarchicalSubject><rdf:Bag>{hier_xml}</rdf:Bag></lr:hierarchicalSubject>\n"
-            f"   {beschr}\n"
+            + (f"   <dc:subject><rdf:Bag>{bag}</rdf:Bag></dc:subject>\n" if bag else "")
+            + (f"   <lr:hierarchicalSubject><rdf:Bag>{hier_xml}</rdf:Bag></lr:hierarchicalSubject>\n" if hier_xml else "")
+            + f"   {beschr}\n"
             "  </rdf:Description>\n"
             " </rdf:RDF>\n"
             "</x:xmpmeta>\n"
             '<?xpacket end="w"?>\n')
 
 
-def _einbetten_argumente(datei: Path, a: Auftrag, sicherung: bool) -> list[str]:
+# Felder für die Bildbeschreibung. Gelesen werden sie von Lightroom, digiKam, Google Fotos (XMP/IPTC) und
+# dem Windows-Explorer (EXIF: „Titel“/„Betreff“ bzw. „Kommentare“).
+BESCHREIBUNG_FELDER = ("XMP-dc:Description", "IPTC:Caption-Abstract", "IFD0:ImageDescription", "IFD0:XPComment")
+
+# Was Kameras von sich aus als Beschreibung eintragen: zählt als leer und wird ersetzt
+_PLATZHALTER = re.compile(r"^\s*(|[A-Z0-9 _<>.-]*(CAMERA|DSC|DIGITAL|IMAGE)[A-Z0-9 _<>.-]*|default|untitled|"
+                          r"image|bild|picture)\s*$", re.IGNORECASE)
+
+
+def beschreibung_felder(datei: Path) -> list[str]:
+    """In welche Felder die Beschreibung bei diesem Dateityp gehört."""
+    endung = datei.suffix.lower()
+    if endung == ".xmp":
+        return ["XMP-dc:Description"]
+    if endung in (".jpg", ".jpeg", ".tif", ".tiff"):
+        return list(BESCHREIBUNG_FELDER)
+    if endung == ".gif":
+        return ["XMP-dc:Description"]
+    # PNG/HEIC/WebP: kein (standardgemäßes) IPTC, XPComment liest dort niemand
+    return ["XMP-dc:Description", "IFD0:ImageDescription"]
+
+
+def _normal(text) -> str:
+    return " ".join(str(text or "").split())
+
+
+def ersetzbar(vorhanden, a: Auftrag, ueberschreiben: bool) -> bool:
+    """Darf eine vorhandene Beschreibung durch a.beschreibung ersetzt werden?"""
+    if isinstance(vorhanden, list):  # z. B. mehrere Sprachen: nur, wenn alle ersetzbar sind
+        return all(ersetzbar(v, a, ueberschreiben) for v in vorhanden)
+    alt = _normal(vorhanden)
+    if ueberschreiben or not alt or _PLATZHALTER.match(alt):
+        return True
+    for eigen in [a.beschreibung] + a.beschreibung_bekannt:
+        eigen = _normal(eigen)
+        # IPTC kürzt lange Texte auf 2000 Byte: ein Anfang unseres Textes zählt auch
+        if eigen and (alt == eigen or (len(alt) >= 40 and eigen.startswith(alt))):
+            return True
+    return False
+
+
+def _einbetten_argumente(datei: Path, a: Auftrag, sicherung: bool, schlagwoerter: bool = True,
+                         beschreibung_in: list[str] | None = None) -> list[str]:
+    """``beschreibung_in``: Felder, in die die Beschreibung geschrieben wird (None: alle passenden)."""
     args = ["-P", "-charset", "filename=utf8", "-charset", "iptc=utf8", "-codedcharacterset=utf8"]
     if not sicherung:
         args.append("-overwrite_original")
-    # erst entfernen, dann hinzufügen: so entstehen bei einem zweiten Lauf keine doppelten Einträge
-    for t in alle_tags(a):
-        args += [f"-XMP-dc:Subject-={t}", f"-XMP-dc:Subject+={t}", f"-IPTC:Keywords-={t}", f"-IPTC:Keywords+={t}"]
-    hier = [f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz] + [f"Personen|{p}" for p in a.personen]
-    for h in hier:
-        args += [f"-XMP-lr:HierarchicalSubject-={h}", f"-XMP-lr:HierarchicalSubject+={h}"]
+    if schlagwoerter:
+        # erst entfernen, dann hinzufügen: so entstehen bei einem zweiten Lauf keine doppelten Einträge
+        for t in alle_tags(a):
+            args += [f"-XMP-dc:Subject-={t}", f"-XMP-dc:Subject+={t}", f"-IPTC:Keywords-={t}", f"-IPTC:Keywords+={t}"]
+        hier = [f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz] \
+            + [f"Personen|{p}" for p in a.personen]
+        for h in hier:
+            args += [f"-XMP-lr:HierarchicalSubject-={h}", f"-XMP-lr:HierarchicalSubject+={h}"]
     if a.beschreibung:
-        args.append(f"-XMP-dc:Description={a.beschreibung}")
+        for f in beschreibung_felder(datei) if beschreibung_in is None else beschreibung_in:
+            args.append(f"-{f}={a.beschreibung}")
     args.append(str(datei))
     return [" ".join(x.splitlines()) for x in args]  # eine Zeile pro Argument
+
+
+def _hat_aenderung(args: list[str]) -> bool:
+    return any(x.startswith("-") and "=" in x and not x.startswith("-codedcharacterset") for x in args)
 
 
 # Formate, in die exiftool Metadaten schreiben kann (BMP z. B. nicht: dafür XMP-Datei daneben)
@@ -174,7 +227,8 @@ class _Exiftool:
 
         threading.Thread(target=lesen, daemon=True).start()
 
-    def schreiben(self, args: list[str]) -> None:
+    def befehl(self, args: list[str]) -> str:
+        """Führt einen exiftool-Befehl aus und liefert die Ausgabe (ohne zu prüfen)."""
         import queue
         if self.proc is None or self.proc.poll() is not None:
             self._starten()
@@ -195,9 +249,24 @@ class _Exiftool:
                 break
             if text:
                 ausgabe.append(text)
-        meldung = " ".join(ausgabe)
+        return "\n".join(ausgabe)
+
+    def schreiben(self, args: list[str]) -> None:
+        meldung = " ".join(self.befehl(args).splitlines())
         if "Error" in meldung or "weren't updated" in meldung or "updated" not in meldung and "unchanged" not in meldung:
             raise RuntimeError(meldung or "exiftool: keine Rückmeldung")
+
+    def lesen_json(self, args: list[str]) -> dict:
+        """exiftool -json für eine Datei: das Ergebnis als dict (leer, wenn nichts lesbar war)."""
+        text = self.befehl(["-json", "-charset", "filename=utf8"] + args)
+        anfang, ende = text.find("["), text.rfind("]")
+        if anfang < 0 or ende < anfang:
+            return {}
+        try:
+            daten = json.loads(text[anfang:ende + 1])
+        except ValueError:
+            return {}
+        return daten[0] if daten and isinstance(daten[0], dict) else {}
 
     def schliessen(self, hart: bool = False):
         proc, self.proc = self.proc, None
@@ -214,11 +283,24 @@ class _Exiftool:
             proc.kill()
 
 
-def _einbetten(datei: Path, a: Auftrag, sicherung: bool, exiftool: _Exiftool | None = None) -> None:
+def _einbetten(datei: Path, a: Auftrag, sicherung: bool, exiftool: _Exiftool | None = None,
+               schlagwoerter: bool = True, ueberschreiben: bool = False) -> bool:
+    """Schreibt Tags/Beschreibung in die Datei. Vorhandene fremde Beschreibungen bleiben stehen, außer mit
+    ``ueberschreiben``. Liefert False, wenn es nichts zu schreiben gab (Datei unverändert)."""
     eigenes = exiftool is None
     exiftool = exiftool or _Exiftool()
     try:
-        exiftool.schreiben(_einbetten_argumente(datei, a, sicherung))
+        felder = None
+        if a.beschreibung:
+            felder = beschreibung_felder(datei)
+            if not ueberschreiben:
+                alt = exiftool.lesen_json(["-G1"] + [f"-{f}" for f in felder] + [str(datei)])
+                felder = [f for f in felder if ersetzbar(alt.get(f), a, False)]
+        args = _einbetten_argumente(datei, a, sicherung, schlagwoerter, felder)
+        if not _hat_aenderung(args):
+            return False
+        exiftool.schreiben(args)
+        return True
     finally:
         if eigenes:
             exiftool.schliessen()
@@ -328,6 +410,15 @@ def _stand(p: Path) -> list | None:
     return [st.st_size, st.st_mtime_ns]
 
 
+def neue_protokolldatei(protokoll_ordner: Path) -> Path:
+    prot_datei = protokoll_ordner / f"protokoll-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    n = 1
+    while prot_datei.exists():  # zwei Läufe in derselben Sekunde: sonst nimmt Rückgängig beide zurück
+        n += 1
+        prot_datei = prot_datei.with_name(f"{prot_datei.stem.split('_')[0]}_{n}.jsonl")
+    return prot_datei
+
+
 def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: bool = False,
                fortschritt=None, protokoll_angelegt=None, pfade_melden=None) -> dict:
     """Führt die Aufträge aus (oder simuliert sie mit echt=False).
@@ -349,6 +440,11 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     if modus == "nur_taggen" and s.get("tags") == "keine" and not s.get("umbenennen"):
         raise ValueError("Nichts zu tun: weder umbenennen noch Tags schreiben.")
     tags_modus = s.get("tags", "sidecar")
+    schlagwoerter = s.get("schlagwoerter", True) is not False
+    ueberschreiben = bool(s.get("beschreibung_ueberschreiben"))
+    if modus == "nur_taggen" and not s.get("umbenennen") and not schlagwoerter \
+            and s.get("beschreibung", "beste") == "keine":
+        raise ValueError("Nichts zu tun: weder umbenennen noch Schlagwörter oder Beschreibung schreiben.")
     if tags_modus == "einbetten" and not shutil.which("exiftool"):
         raise ValueError("Für eingebettete Tags wird exiftool gebraucht. Alternative: XMP-Datei daneben.")
 
@@ -362,11 +458,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
         if auftraege:
             ziel_relativ(auftraege[0], s)  # ungültige Vorlage melden, bevor ein leeres Protokoll entsteht
         protokoll_ordner.mkdir(parents=True, exist_ok=True)
-        prot_datei = protokoll_ordner / f"protokoll-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
-        n = 1
-        while prot_datei.exists():  # zwei Läufe in derselben Sekunde: sonst nimmt Rückgängig beide zurück
-            n += 1
-            prot_datei = prot_datei.with_name(f"{prot_datei.stem.split('_')[0]}_{n}.jsonl")
+        prot_datei = neue_protokolldatei(protokoll_ordner)
         prot = open(prot_datei, "a", encoding="utf-8")
         # neue Protokolle führen angelegte Ordner auf: Rückgängig räumt nur diese weg
         prot.write(json.dumps({"op": "start", "ordner_protokolliert": True}) + "\n")
@@ -406,8 +498,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 vorschau.append({"von": str(a.pfad), "nach": str(neu), "art": "duplikat"})
                 continue
             belegt[neu] = a.pfad
-            if neu == a.pfad and tags_modus == "keine":
-                zaehler["unveraendert"] += 1
+            if neu == a.pfad and (tags_modus == "keine" or not schlagwoerter and not a.beschreibung):
+                zaehler["unveraendert"] += 1  # z. B. nur Beschreibungen schreiben, das Bild hat aber keine
                 continue
             if len(vorschau) < 500:
                 vorschau.append({"von": str(a.pfad), "nach": str(neu), "art": modus})
@@ -456,7 +548,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 if art == "sidecar":
                     xmp = neu.with_name(neu.name + ".xmp")
                     if not xmp.exists():
-                        xmp.write_text(xmp_sidecar(a), encoding="utf-8")
+                        xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
                         schreibe({"op": "sidecar", "ziel": str(xmp)})
                         neue_dateien.append(xmp)
                     elif xmp in kopierte_xmp and shutil.which("exiftool"):
@@ -464,7 +556,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         if exif is None:
                             exif = _Exiftool()
                         try:
-                            _einbetten(xmp, a, False, exif)
+                            _einbetten(xmp, a, False, exif, schlagwoerter, ueberschreiben)
                         except RuntimeError as ex:  # z. B. kaputte XMP: die Kopie selbst ist trotzdem gut
                             fehler.append(f"{a.pfad}: kopiert, Tags aber nicht in die vorhandene XMP-Datei "
                                           f"geschrieben ({ex})")
@@ -477,8 +569,12 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     # das unveränderte Original, und Rückgängig stellt diesen Zustand wieder her.
                     if exif is None:
                         exif = _Exiftool()
-                    _einbetten(neu, a, sicherung, exif)
-                    if sicherung:
+                    if not _einbetten(neu, a, sicherung, exif, schlagwoerter, ueberschreiben):
+                        # nichts zu schreiben (vorhandene Beschreibung bleibt): Datei unverändert
+                        if neu == a.pfad:
+                            zaehler["unveraendert"] += 1
+                            continue
+                    elif sicherung:
                         schreibe({"op": "eingebettet", "ziel": str(neu), "sicherung": str(neu) + "_original",
                                   "sicherung_stand": _stand(Path(str(neu) + "_original")), "bild_id": a.bild_id,
                                   "stand": _stand(neu)})

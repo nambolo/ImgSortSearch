@@ -92,6 +92,7 @@
         <div class="kat-knoepfe" id="auswahl-zusatz" hidden></div>
         <button class="knopf leicht" id="auswahl-auto" title="Wieder automatisch einordnen">Automatisch</button>
         <button class="knopf leicht" id="auswahl-neu" title="Markierte Bilder neu einordnen oder neu analysieren">Neu bewerten</button>
+        <button class="knopf leicht" id="auswahl-beschreibung" title="Bildbeschreibungen der markierten Bilder in die Dateien schreiben (lässt sich rückgängig machen)">Beschreibung → Datei</button>
         <button class="knopf" id="auswahl-kopieren" title="In die Zwischenablage (Strg+C), im Explorer mit Strg+V einfügen">Kopieren</button>
         <button class="knopf leicht" id="auswahl-weg">✕</button>
       </div>
@@ -204,12 +205,23 @@
           <label class="schalter"><input type="checkbox" id="s-umbenennen"><span></span>Dateien umbenennen</label>
           <div class="feld" id="s-name-feld" hidden><label>Namensschema</label><input id="s-name">
             <small>z. B. {datum:%Y-%m-%d_%H%M%S}_{kategorie}_{kamera} · {original} = alter Name</small></div>
-          <div class="feld"><label>Tags schreiben</label>
+          <div class="feld"><label>Tags und Beschreibung schreiben</label>
             <select id="s-tags">
               <option value="sidecar">Als XMP-Datei neben dem Bild (empfohlen)</option>
               <option value="einbetten">In die Bilddatei (braucht exiftool)</option>
-              <option value="keine">Keine Tags</option>
+              <option value="keine">Nichts schreiben</option>
             </select></div>
+          <div class="feld" id="s-inhalt-feld"><label>Was schreiben?</label>
+            <label class="schalter"><input type="checkbox" id="s-schlagwoerter"><span></span>Schlagwörter (Kategorie, Themen, Personen)</label>
+            <select id="s-beschreibung">
+              <option value="beste">Bildbeschreibung: ausführliche, sonst kurze</option>
+              <option value="kurz">Bildbeschreibung: nur die kurze</option>
+              <option value="keine">Keine Bildbeschreibung</option>
+            </select>
+            <label class="schalter" id="s-ueber-feld"><input type="checkbox" id="s-beschr-ueber"><span></span>Vorhandene Beschreibungen im Bild ersetzen</label>
+            <small>Die Beschreibung landet in XMP, IPTC und EXIF, sodass Windows-Explorer, Lightroom, digiKam und Google Fotos sie zeigen.
+              Ohne den Schalter bleiben Beschreibungen, die schon im Bild stehen (z. B. von dir), erhalten.
+              Nur Beschreibungen schreiben: „An Ort und Stelle“ wählen und die Schlagwörter ausschalten.</small></div>
           <div class="feld"><label>Nur diese Kategorien</label><div class="kat-auswahl" id="s-nur"></div></div>
           <div class="zeile">
             <button class="knopf" id="s-vorschau">Vorschau</button>
@@ -391,6 +403,24 @@
 </div>
 
 <div class="vollbild" id="vollbild" hidden><img id="vollbild-img" alt=""><button class="zu" id="vollbild-zu">✕</button></div>
+<div class="dialog-huelle" id="meta" hidden><div class="dialog meta-fenster" role="dialog" aria-labelledby="meta-titel">
+  <div class="zeile zwischen meta-kopf"><h3 id="meta-titel">Metadaten</h3><button class="knopf leicht" id="meta-zu" title="Schließen (Esc)">✕</button></div>
+  <div class="zeile meta-werkzeuge">
+    <input id="meta-filter" type="search" placeholder="Feld oder Wert suchen …">
+    <label class="schalter"><input type="checkbox" id="meta-nur-schreibbar"><span></span>Nur bearbeitbare</label>
+    <button class="knopf leicht" id="meta-beschreibung" title="Die Bildbeschreibung dieses Programms in die Beschreibungsfelder eintragen (wird erst mit Speichern geschrieben)">Bildbeschreibung eintragen</button>
+  </div>
+  <div class="hinweis" id="meta-hinweis"></div>
+  <div class="meta-liste" id="meta-liste"><div class="hinweis">Wird gelesen …</div></div>
+  <div class="zeile meta-neu" id="meta-neu">
+    <input id="meta-neu-name" placeholder="Neues Feld, z. B. XMP-dc:Title" list="meta-vorschlaege">
+    <datalist id="meta-vorschlaege"><option value="XMP-dc:Title"><option value="XMP-dc:Description"><option value="XMP-dc:Creator"><option value="XMP-dc:Rights"><option value="XMP-dc:Subject"><option value="IPTC:Caption-Abstract"><option value="IPTC:Keywords"><option value="IFD0:ImageDescription"><option value="IFD0:Artist"><option value="IFD0:Copyright"><option value="IFD0:XPComment"><option value="IFD0:XPTitle"><option value="ExifIFD:DateTimeOriginal"></datalist>
+    <input id="meta-neu-wert" placeholder="Wert">
+    <button class="knopf leicht" id="meta-neu-dazu">Hinzufügen</button>
+  </div>
+  <div class="zeile zwischen meta-fuss"><small class="hinweis">Beim Speichern entsteht eine Sicherung (Datei_original). Rückgängig unter „Sortieren → Bisherige Läufe“. Leeres Feld = Feld löschen.</small>
+    <div class="zeile"><button class="knopf leicht" id="meta-verwerfen">Änderungen verwerfen</button><button class="knopf primaer" id="meta-speichern" disabled>Speichern</button></div></div>
+</div></div>
 <div class="dialog-huelle" id="dialog" hidden><div class="dialog"><h3 id="dialog-titel"></h3><div id="dialog-text"></div>
   <div class="zeile rechts"><button class="knopf leicht" id="dialog-nein">Abbrechen</button><button class="knopf" id="dialog-viertes" hidden></button><button class="knopf" id="dialog-drittes" hidden></button><button class="knopf primaer" id="dialog-ja">OK</button></div></div></div>
 <div class="toast" id="toast"></div>
