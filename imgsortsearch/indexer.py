@@ -360,7 +360,7 @@ class Indexer:
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
         self._zuletzt_aktiv: set[str] = set()
-        self._gesicht_fehler, self._besch_fehler = FehlerFolge(5), FehlerFolge(3)
+        self._gesicht_fehler, self._besch_fehler, self._ocr_fehler = FehlerFolge(5), FehlerFolge(3), FehlerFolge(5)
         self._fehlt: set[int] = set()
         self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
@@ -462,6 +462,9 @@ class Indexer:
                     gefunden=lambda n: self._setze(meldung=f"Suche Dateien ... {schon + n:,} gefunden".replace(",", ".")))
         if self._stop.is_set():
             return
+        # Bilder-Ordner ineinander (D:\Fotos und D:\Fotos\2023): jede Datei nur einmal, sonst wurden ihre
+        # Metadaten doppelt gelesen und die Anzahl doppelt gemeldet
+        gefunden = list({os.path.normcase(str(t[0])): t for t in gefunden}.values())
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
 
@@ -655,6 +658,7 @@ class Indexer:
         stapel = int(e["clip"].get("stapel", 16))
         self._gesicht_fehler = FehlerFolge(grenze=5)  # je Bild
         self._besch_fehler = FehlerFolge(grenze=3)    # je Stapel bzw. Einzelversuch
+        self._ocr_fehler = FehlerFolge(grenze=5)      # je Bild
         t0 = time.time()
         zeiten = Zeitmessung()
         stapel_liste = [offen[i:i + stapel] for i in range(0, len(offen), stapel)]
@@ -754,6 +758,7 @@ class Indexer:
             # einzelne Bilder, an denen ein Modell scheiterte, das sonst lief: erledigt
             self._als_erledigt("schritt_gesichter", self._gesicht_fehler.abschluss())
             self._als_erledigt("schritt_beschreibung", self._besch_fehler.abschluss())
+            self._als_erledigt("schritt_ocr", self._ocr_fehler.abschluss())
             zeiten.protokollieren(endgueltig=True)
 
     def _bild_vorbereiten(self, z, zeiten: "Zeitmessung", clip=None, tensoren: dict | None = None):
@@ -860,8 +865,9 @@ class Indexer:
         if not ocr:
             return
         e = self.e
+        folge = self._ocr_fehler
         for z, img in geladen:
-            if z["schritt_ocr"]:
+            if z["schritt_ocr"] or folge.aus:
                 continue
             text = ""
             textlastig = vek_map.get(z["id"])
@@ -880,7 +886,13 @@ class Indexer:
                     with self.drossel.arbeit(self._stop), zeiten.messen("ocr"):
                         text = ocr.lesen(img)
                 except Exception as ex:
+                    # Wie bei Gesichtern: früher galt das Bild trotzdem als gelesen (ohne Text). Lief die
+                    # Texterkennung gar nicht (Sprachpaket, Treiber), blieb so der ganze Index ohne Text.
                     self._fehler(f"Texterkennung {pfad.name}: {ex}")
+                    if folge.fehler([z["id"]]):
+                        self._schritt_aussetzen("ocr", "Texterkennung")
+                    continue
+                self._als_erledigt("schritt_ocr", folge.erfolg())
             with self.db.verbindung() as v:
                 v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
 
