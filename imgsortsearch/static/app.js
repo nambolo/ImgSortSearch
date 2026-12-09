@@ -113,7 +113,12 @@ async function status() {
       : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.` : i.meldung);
     const fehlen = (s.quellen_fehlen || []).length ? ` ${s.quellen_fehlen.length} Bilder-Ordner nicht gefunden.` : "";
     $("#index-meldung").textContent = (meldung || (s.offen ? `${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.` : (s.gesamt ? "Index ist aktuell." : "Noch kein Index erstellt."))) + fehlen;
-    S.quellenFehlen = s.quellen_fehlen || [];
+    const fehlenNeu = s.quellen_fehlen || [];
+    if (fehlenNeu.join("\n") !== (S.quellenFehlen || []).join("\n")) {
+      S.quellenFehlen = fehlenNeu;
+      // Ordner abgezogen oder wieder da: Markierung in den Einstellungen gleich nachführen
+      if ($("#ansicht-einstellungen").classList.contains("aktiv")) zeichneQuellen();
+    }
     const bild = $("#index-bild");
     bild.classList.toggle("laeuft", i.laeuft && (i.phase === "analyse" || i.phase === "beschreibung_lang"));
     if (i.laeuft && i.aktuell && i.aktuell !== letzteAktuell) {
@@ -511,8 +516,12 @@ function dauerText(sek) {
 function zeigeAusfuehrlich(a) {
   if (!a) return;
   const box = $("#e-lang-box");
-  box.hidden = !$("#e-lang").checked;
   const d = a.download || {};
+  // ein laufender Download bleibt sichtbar (und abbrechbar), auch wenn der Schalter aus ist
+  box.hidden = !$("#e-lang").checked && !d.laeuft;
+  // Download fertig oder abgebrochen: Modellliste (gebraucht/ungenutzt, Größen) neu zeigen
+  if (S.langDlLief && !d.laeuft && $("#ansicht-einstellungen").classList.contains("aktiv")) modelleZeigen();
+  S.langDlLief = !!d.laeuft;
   // eingeschaltet, aber das gewählte Modell fehlt: Fortschritt, Fehler oder ein Knopf zum Laden
   const fehlt = a.aktiv && !a.vorhanden;
   const zeigeDl = d.laeuft || fehlt;
@@ -551,6 +560,7 @@ async function langSpeichern() {
       aktiv: $("#e-lang").checked, modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } } } });
     $("#e-lang-box").hidden = !$("#e-lang").checked;
     status();
+    modelleZeigen();
   } catch (e) { toast(e.message, true); }
 }
 // Rechner schonen: gleich speichern, damit es auch im laufenden Indexlauf sofort greift
@@ -800,7 +810,7 @@ async function zeigeDetail(id) {
         ${b.beschreibung_lang ? `<div class="lang-beschreibung" title="${esc(b.beschreibung_lang_en || "")}"><span class="hinweis">Ausführliche Beschreibung</span>${esc(b.beschreibung_lang)}</div>` : ""}
         ${b.tags ? `<div class="tags">${b.tags.split(",").map((t) => `<span class="tag">${esc(t.trim())}</span>`).join("")}</div>` : ""}
         <dl class="meta">
-          <dt>Aufgenommen</dt><dd>${esc(datumText(b.datum))} <span class="hinweis">(${esc(b.datum_quelle || "")})</span></dd>
+          <dt>Aufgenommen</dt><dd>${esc(datumText(b.datum))} <span class="hinweis">${datumQuelle(b.datum_quelle)}</span></dd>
           <dt>Kamera</dt><dd>${esc([b.hersteller, b.modell].filter(Boolean).join(" ") || "unbekannt")}</dd>
           ${b.gps_lat != null ? `<dt>Ort</dt><dd>${b.ort_stadt ? `<span class="ort-link" id="d-ort" title="Alle Fotos aus ${esc(b.ort_stadt)}">${esc(b.ort || b.ort_stadt)}</span><br>` : (b.ort ? esc(b.ort) + "<br>" : "")}<span class="hinweis">${b.gps_lat.toFixed(5)}, ${b.gps_lon.toFixed(5)}</span> · <span class="ort-link" id="d-karte">auf der Karte</span></dd>` : ""}
           <dt>Größe</dt><dd>${b.breite || "?"} × ${b.hoehe || "?"} · ${groesseText(b.groesse)}</dd>
@@ -1345,9 +1355,13 @@ function sortierNurZeichnen() {
     + S.zusatz.map((k) => `<label title="Zusatzkategorie: Bilder damit zusätzlich mitnehmen"><input type="checkbox" value="${esc(k)}" ${an(k, false)}>+ ${esc(k)}</label>`).join("");
 }
 
+// liefert den gewählten Pfad (null bei Abbrechen)
 async function ordnerWaehlen(feld) {
-  try { const r = await api("/api/ordner-waehlen", { method: "POST" }); if (r.pfad) { $(feld).value = r.pfad; $(feld).dispatchEvent(new Event("input")); } }
-  catch (e) { toast(e.message, true); }
+  try {
+    const r = await api("/api/ordner-waehlen", { method: "POST" });
+    if (r.pfad) { $(feld).value = r.pfad; $(feld).dispatchEvent(new Event("input")); return r.pfad; }
+  } catch (e) { toast(e.message, true); }
+  return null;
 }
 $("#s-ziel-waehlen").onclick = () => ordnerWaehlen("#s-ziel");
 
@@ -1460,6 +1474,12 @@ function quarantaeneAbgleichen(von, nach) {
 }
 $("#d-quarantaene").addEventListener("input", () => quarantaeneAbgleichen("#d-quarantaene", "#k-quarantaene"));
 
+// Woher das Aufnahmedatum stammt, in Worten
+function datumQuelle(q) {
+  if (!q) return "";
+  return `(${esc({ exif: "Kamera", dateiname: "aus dem Dateinamen", dateidatum: "Dateidatum", metadaten: "Metadaten", manuell: "von Hand" }[q] || q)})`;
+}
+
 function zeigeDublettenStatus(d) {
   const st = d.status;
   clearTimeout(D.timer);
@@ -1476,10 +1496,15 @@ function zeigeDublettenStatus(d) {
   if (d.ergebnis && !d.mit_gruppen) {
     // nur die Zahlen: Gruppen und Vorschaubilder erst auf Knopfdruck
     const e = d.ergebnis;
-    if (st.phase !== "fehler") $("#d-meldung").textContent = `Letztes Ergebnis vom ${datumText(e.zeit)}`
-      + (e.anzahl === 0 ? ": keine Dubletten." : e.anzahl != null ? `: ${e.anzahl.toLocaleString("de")} ${e.anzahl === 1 ? "Gruppe" : "Gruppen"}.` : ".")
-      + (st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : "")
-      + (e.anzahl === 0 ? " Neue Dubletten findet „Erneut suchen“." : " Zum Durchsehen „Ergebnis anzeigen“ klicken.");
+    if (st.phase !== "fehler") $("#d-meldung").textContent = (e.abgebrochen
+      ? `Die Suche vom ${datumText(e.zeit)} wurde vor dem Ende angehalten, das Ergebnis ist unvollständig`
+        + (e.anzahl ? ` (${e.anzahl.toLocaleString("de")} ${e.anzahl === 1 ? "Gruppe" : "Gruppen"} bis dahin).` : ".")
+        + " Für alle Dubletten „Erneut suchen“."
+      : `Letztes Ergebnis vom ${datumText(e.zeit)}`
+        + (e.anzahl === 0 ? ": keine Dubletten." : e.anzahl != null ? `: ${e.anzahl.toLocaleString("de")} ${e.anzahl === 1 ? "Gruppe" : "Gruppen"}.` : ".")
+        + (st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : "")
+        + (e.anzahl === 0 ? " Neue Dubletten findet „Erneut suchen“." : " Zum Durchsehen „Ergebnis anzeigen“ klicken."))
+      + (e.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     $("#d-zaehler").innerHTML = e.anzahl != null ? `
       <div><b>${e.anzahl.toLocaleString("de")}</b>Gruppen</div>
       <div><b>${e.exakt.toLocaleString("de")}</b>exakt gleich</div>
@@ -1493,13 +1518,16 @@ function zeigeDublettenStatus(d) {
     return;
   }
   if (d.ergebnis) {
-    if (st.phase !== "fehler") $("#d-meldung").textContent = `Stand ${datumText(d.ergebnis.zeit)}.${st.phase === "angehalten" ? " Die letzte Suche wurde angehalten." : ""}`
-      + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "");
+    if (st.phase !== "fehler") $("#d-meldung").textContent = `Stand ${datumText(d.ergebnis.zeit)}.${st.phase === "angehalten" || d.ergebnis.abgebrochen ? " Die Suche wurde vor dem Ende angehalten, das Ergebnis ist unvollständig." : ""}`
+      + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "")
+      + (d.ergebnis.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     D.gruppen = d.ergebnis.gruppen;
     // Auswahl merken, solange die Gruppe noch da ist
     const neu = new Map();
+    const ohneWahl = [];
     D.gruppen.forEach((g) => {
       const alt = D.wahl.get(g.nr);
+      if (!alt) ohneWahl.push(g);
       const ids = new Set(g.bilder.map((b) => b.id));
       const k = alt ? new Set([...alt].filter((i) => ids.has(i))) : null;
       const vorschlag = g.bilder.filter((b) => b.behalten).map((b) => b.id);
@@ -1510,6 +1538,9 @@ function zeigeDublettenStatus(d) {
     // gewählte Ordner, in denen keine Dubletten mehr liegen, vergessen
     const ordnerDa = new Set(D.gruppen.flatMap((g) => g.bilder.map((b) => b.ordner)));
     D.ordnerWeg = new Set([...D.ordnerWeg].filter((o) => ordnerDa.has(o)));
+    // neue Gruppen (z. B. nach „Erneut suchen“): Ordnerwahl anwenden, sonst gälte für sie der Vorschlag
+    // und „Gewählte Ordner bereinigen“ träfe auch Dateien in nicht gewählten Ordnern
+    if (D.ordnerWeg.size) dubOrdnerAnwenden(ohneWahl.filter(dubImOrdner));
     zeichneDubletten();
   }
 }
@@ -1644,7 +1675,8 @@ function zeichneDubletten() {
           <img src="/api/vorschau/${b.id}" loading="lazy" alt="">
           <div class="d-info"><b>${esc(b.name)}</b><span class="hinweis">${esc(b.ordner)}</span>
             <span class="${px === maxPx && px ? "d-besser" : ""}">${b.breite && b.hoehe ? `${b.breite} × ${b.hoehe}` : "Größe unbekannt"} · ${groesseText(b.groesse)}</span>
-            <span>${esc(datumText(b.datum))} <span class="hinweis">(${b.datum_quelle === "exif" ? "Kamera" : esc(b.datum_quelle || "")})</span></span>
+            <span>${esc(datumText(b.datum))} <span class="hinweis">${datumQuelle(b.datum_quelle)}</span></span>
+            ${b.beschaedigt ? `<span class="d-beschaedigt" title="Diese Datei ist beschädigt (siehe Kaputte Dateien). Besser eine andere Fassung behalten.">⚠ beschädigt</span>` : ""}
             ${b.kamera ? `<span class="hinweis">${esc(b.kamera)}</span>` : ""}</div>
           <div class="d-status"><span>${beh ? "✓ Behalten" : "✕ Aussortieren"}</span><button data-explorer="${b.id}" title="Im Explorer zeigen">Ordner öffnen</button></div>
         </div>`;
@@ -1686,7 +1718,7 @@ $("#d-gruppen").addEventListener("click", (ev) => {
   const g = D.gruppen.find((x) => x.nr === +kachel.closest(".d-gruppe").dataset.nr);
   const k = D.wahl.get(g.nr), id = +kachel.dataset.id;
   if (k.has(id)) {
-    if (k.size === 1) { toast("Mindestens ein Bild der Gruppe bleibt erhalten."); return; }
+    if (k.size === 1) { if (ev.detail < 2) toast("Mindestens ein Bild der Gruppe bleibt erhalten."); return; }
     k.delete(id);
   } else k.add(id);
   zeichneDubletten();
@@ -1701,7 +1733,8 @@ $("#d-gruppen").addEventListener("dblclick", (ev) => {
 // teil: nur die Kopien in gewählten Ordnern aussortieren. Bleiben in einer Gruppe danach noch mehrere
 // Kopien übrig (in anderen Ordnern), soll die Gruppe sichtbar bleiben, statt als erledigt zu verschwinden.
 async function dubBereinigen(gruppen, teil = false) {
-  const auftrag = gruppen.map((g) => ({ nr: g.nr, behalten: [...D.wahl.get(g.nr)], weg: dubWeg(g).map((b) => b.id), ...(teil ? { teil: true } : {}) }))
+  const ordner = [...D.ordnerWeg];
+  const auftrag = gruppen.map((g) => ({ nr: g.nr, behalten: [...D.wahl.get(g.nr)], weg: dubWeg(g).map((b) => b.id), ...(teil ? { teil: true, ordner } : {}) }))
     .filter((g) => g.weg.length && g.behalten.length);
   const n = auftrag.reduce((s, g) => s + g.weg.length, 0);
   if (!n) return;
@@ -1739,7 +1772,7 @@ async function dubBereinigen(gruppen, teil = false) {
     status();
   } catch (e) { toast(e.message, true); }
 }
-$("#d-alle").onclick = () => dubBereinigen(dubAngezeigt());
+$("#d-alle").onclick = () => dubBereinigen(dubAngezeigt(), $("#d-filter").value === "ordner");
 
 $("#d-anzeigen").onclick = async () => {
   D.anzeigen = true;
@@ -1901,7 +1934,11 @@ $("#k-liste").addEventListener("click", (ev) => {
   if (cb) { if (cb.checked) KD.wahl.add(+cb.dataset.wahl); else KD.wahl.delete(+cb.dataset.wahl); zeichneKaputt(); }
 });
 
+let kaputtRettenLaeuft = false;
 async function kaputtRetten(ids) {
+  if (kaputtRettenLaeuft || !ids.length) return;  // Doppelklick: sonst zwei Kopien
+  kaputtRettenLaeuft = true;
+  $("#k-retten").disabled = true;
   try {
     const r = await api("/api/dateipruefung/retten", { json: { ids } });
     const n = r.gerettet.length;
@@ -1912,6 +1949,7 @@ async function kaputtRetten(ids) {
       + r.gerettet.slice(0, 10).map((g) => `<span class="hinweis">${esc(g.ziel)}</span>`).join("<br>")
       + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`);
   } catch (e) { toast(e.message, true); }
+  finally { kaputtRettenLaeuft = false; zeichneKaputt(); }
 }
 
 $("#k-retten").onclick = () => kaputtRetten(kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))))
@@ -1939,7 +1977,8 @@ $("#k-aussortieren").onclick = async () => {
   try {
     const r = await api("/api/dateipruefung/aussortieren", { json: { ids, ziel, quarantaene } });
     const m = r.erledigt.length;
-    toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
+    if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
+    else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
     if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
@@ -1967,6 +2006,7 @@ const TAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 let quellen = [];
 let einstGeaendert = false;  // ungespeicherte Eingaben beim Wechsel der Ansicht nicht verwerfen
 function einstStand() {
+  $("#e-verwerfen").hidden = !einstGeaendert;
   $("#e-speichern").textContent = einstGeaendert ? "● Speichern" : "Speichern";
   $("#e-speichern").title = einstGeaendert ? "Es gibt ungespeicherte Änderungen" : "";
 }
@@ -2005,7 +2045,7 @@ function ladeEinstellungen() {
   $("#e-drossel-stufe").value = dr.stufe || "leicht";
   $("#e-drossel-box").hidden = dr.aktiv === false;
   $("#e-schwelle").value = e.schwelle;
-  $("#e-schwelle-wert").textContent = e.schwelle;
+  $("#e-schwelle-wert").textContent = (+e.schwelle).toLocaleString("de");
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
   $("#e-karte-online").checked = !!(e.karte && e.karte.online);
   kartenSpeicher();
@@ -2027,13 +2067,16 @@ $("#e-index-zuruecksetzen").onclick = async () => {
     "von Hand gesetzte Kategorien und Vorschaubilder. Das lässt sich nicht rückgängig machen.<br><br>" +
     "Deine Bilddateien, die Einstellungen, heruntergeladene Modelle und die Protokolle für „Rückgängig“ bleiben. " +
     "Danach baust du den Index links unten mit „Index erstellen“ neu auf, das dauert je nach Anzahl der Bilder einige Zeit.<br><br>" +
+    (einstGeaendert ? "<b>Achtung:</b> Deine ungespeicherten Änderungen in den Einstellungen gehen dabei verloren. Vorher „Speichern“, wenn du sie behalten willst.<br><br>" : "") +
     "Zum Bestätigen bitte <b>LÖSCHEN</b> eintippen:<br><input id=\"zurueck-wort\" autocomplete=\"off\">",
     "Index löschen");
   if (!ok) return;
   if (($("#zurueck-wort")?.value || "").trim().toUpperCase() !== "LÖSCHEN") { toast("Nicht bestätigt, nichts gelöscht.", true); return; }
   try {
     const r = await api("/api/index/zuruecksetzen", { json: { bestaetigt: true } });
-    toast(`Index zurückgesetzt (${r.entfernt.toLocaleString("de")} Bilder entfernt).`);
+    // nach dem Neuladen zeigen, sonst ist die Meldung sofort weg
+    try { sessionStorage.setItem("nachLaden", `Index zurückgesetzt (${r.entfernt.toLocaleString("de")} Bilder entfernt).`); } catch { /* egal */ }
+    einstGeaendert = false;
     location.reload();
   } catch (e) { toast(e.message, true); }
 };
@@ -2085,7 +2128,10 @@ $("#e-modelle-entfernen").onclick = async () => {
   } catch (e) { toast(e.message, true); }
   modelleZeigen();
 };
-$("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = ev.target.value; };
+$("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = (+ev.target.value).toLocaleString("de"); };
+$("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); ladeEinstellungen(); toast("Änderungen verworfen"); };
+// Neuladen oder Schließen mit ungespeicherten Einstellungen: der Browser fragt nach
+window.addEventListener("beforeunload", (ev) => { if (einstGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
 function zeichneQuellen() {
   $("#e-quellen").innerHTML = quellen.length ? quellen.map((q, i) => `<div class="quelle ${(S.quellenFehlen || []).includes(q) ? "fehlt" : ""}"><span>${esc(q)}</span>${(S.quellenFehlen || []).includes(q) ? `<small>nicht gefunden</small>` : ""}<button data-i="${i}" title="Entfernen">✕</button></div>`).join("")
     : `<div class="hinweis">Noch kein Ordner. Füge den Ordner deines Bilder-Backups hinzu.</div>`;
@@ -2128,20 +2174,24 @@ async function quellenSpeichern() {
 function quelleHinzufuegen() {
   const p = $("#e-quelle-neu").value.trim();
   $("#e-quelle-neu").value = "";
-  if (!p || quellen.includes(p)) return;
+  // derselbe Ordner mit „\“ am Ende oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
+  const norm = (x) => x.replace(/[\\/]+$/, "").toLowerCase();
+  if (!p) return;
+  if (quellen.some((q) => norm(q) === norm(p))) { toast("Dieser Ordner ist schon in der Liste."); return; }
   quellen.push(p);
   zeichneQuellen();
   quellenSpeichern();
 }
-$("#e-quelle-waehlen").onclick = async () => { await ordnerWaehlen("#e-quelle-neu"); quelleHinzufuegen(); };
+$("#e-quelle-waehlen").onclick = async () => { if (await ordnerWaehlen("#e-quelle-neu")) quelleHinzufuegen(); };
 $("#e-quelle-add").onclick = quelleHinzufuegen;
 $("#e-quelle-neu").addEventListener("keydown", (e) => { if (e.key === "Enter") quelleHinzufuegen(); });
 $("#e-speichern").onclick = async () => {
+  if (!$("#e-von").value || !$("#e-bis").value) { toast("Bitte bei der Arbeitszeit eine Uhrzeit für „von“ und „bis“ eintragen.", true); return; }
   const neu = {
     quellen,
     arbeitszeit: {
       aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
-      von: $("#e-von").value || "07:30", bis: $("#e-bis").value || "17:30",
+      von: $("#e-von").value, bis: $("#e-bis").value,
       kategorie: $("#e-az-kat").value, kategorie_freizeit: $("#e-fz-kat").value,
     },
     beschreibung: { aktiv: $("#e-beschreibung").checked, ausfuehrlich: { aktiv: $("#e-lang").checked,
@@ -2188,4 +2238,8 @@ async function ladeGrundlagen() {
   suchen();
   status();
   if (!S.einst.quellen.length) { zeige("einstellungen"); toast("Willkommen! Füge zuerst den Ordner deines Bilder-Backups hinzu."); }
+  try {  // Meldung von vor dem Neuladen (z. B. „Index zurückgesetzt“)
+    const m = sessionStorage.getItem("nachLaden");
+    if (m) { sessionStorage.removeItem("nachLaden"); toast(m); }
+  } catch { /* egal */ }
 })();

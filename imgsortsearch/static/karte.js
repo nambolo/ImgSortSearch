@@ -55,8 +55,9 @@ function karteAnlegen() {
     chunkedLoading: true, showCoverageOnHover: false, zoomToBoundsOnClick: false, spiderfyOnMaxZoom: false,
     maxClusterRadius: 64, iconCreateFunction: gruppenIcon,
   });
-  K.gruppe.on("clusterclick", (e) => zeigeFotos(e.layer.getAllChildMarkers(), e.layer.getBounds()));
+  K.gruppe.on("clusterclick", (e) => { if (!K.auswahlModus) zeigeFotos(e.layer.getAllChildMarkers()); });
   K.gruppe.on("click", (e) => {
+    if (K.auswahlModus) return;  // beim Aufziehen eines Rechtecks zählt der Klick nicht als Fotowahl
     // ein einzelnes Foto: alle Fotos an derselben Stelle (etwa 30 m) mitnehmen
     const p = e.layer.getLatLng();
     const nah = [...K.marker.values()].filter((m) => K.gruppe.hasLayer(m) && m.getLatLng().distanceTo(p) < 30);
@@ -78,7 +79,11 @@ async function kartenHinweis() {
     h.hidden = false;
   } else h.hidden = true;
   const a = $("[data-einst]", h);
-  if (a) a.onclick = () => zeige("einstellungen");
+  if (a) a.onclick = () => {
+    zeige("einstellungen");
+    // auf kleinen Bildschirmen liegt der Schalter unten: hinscrollen
+    setTimeout(() => $("#e-karte-online")?.closest(".feld, label, div")?.scrollIntoView({ block: "center" }), 50);
+  };
 }
 
 function kartenParameter() {
@@ -86,7 +91,10 @@ function kartenParameter() {
 }
 
 async function ladePunkte(anpassen) {
+  // schnell hintereinander gewechselte Filter: nur die letzte Antwort zählt
+  const nr = K.ladeNr = (K.ladeNr || 0) + 1;
   const r = await api("/api/karte/punkte?" + kartenParameter());
+  if (nr !== K.ladeNr) return;
   K.punkte = r.punkte;
   K.orte = r.orte;
   K.gruppe.clearLayers();
@@ -120,6 +128,12 @@ async function ladeKarte() {
   setTimeout(() => K.karte.invalidateSize(), 0);  // war die Ansicht versteckt, kennt Leaflet die Größe nicht
   const online = !!(S.einst.karte && S.einst.karte.online);
   if (online !== K.online) { K.online = online; K.kacheln.redraw(); }  // Einstellung geändert
+  if (K.ziel) {
+    // Sprung zu einem bestimmten Foto: Kartenfilter (z. B. anderes Jahr) würden es ausblenden
+    $("#k-kategorie").value = "";
+    $("#k-jahr").value = "";
+    fotosSchliessen();
+  }
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
   await ladePunkte(!K.geladen && !K.ziel);
   K.geladen = true;
@@ -132,12 +146,13 @@ window.ladeKarte = ladeKarte;
 }));
 
 function springeZu({ lat, lon, id }) {
+  // Offline gibt es nur Ländergrenzen: nicht so weit hineinzoomen, dass nur noch eine graue Fläche bleibt
+  const zoom = K.online ? 15 : 7;
+  K.karte.setView([lat, lon], zoom);
   const m = K.marker.get(id);
-  if (m) K.gruppe.zoomToShowLayer(m, () => {
-    const p = m.getLatLng();
-    zeigeFotos([...K.marker.values()].filter((x) => x.getLatLng().distanceTo(p) < 30));
-  });
-  else K.karte.setView([lat, lon], 16);
+  const p = m ? m.getLatLng() : L.latLng(lat, lon);
+  // alle Fotos an derselben Stelle zeigen, auch wenn sie bei diesem Zoom noch eine Gruppe bilden
+  zeigeFotos([...K.marker.values()].filter((x) => x.getLatLng().distanceTo(p) < 30));
 }
 
 // aus der Detailansicht: Karte öffnen und zum Foto springen
@@ -151,25 +166,33 @@ window.karteZeigen = (lat, lon, id) => {
 // „Palma (46) · Es Molinar bei Palma (3)“ und darunter „Balearen, Spanien“
 function ortsText(marker) {
   const n = new Map();
-  let rest = "";
+  const regionen = new Map();
   marker.forEach((m) => {
     const o = K.orte[m.ort];
     if (!o) return;
     const [kurz, ...weiter] = o.split(", ");
     n.set(kurz, (n.get(kurz) || 0) + 1);
-    if (!rest) rest = weiter.join(", ");
+    const r = weiter.join(", ");
+    if (r) regionen.set(r, (regionen.get(r) || 0) + 1);
   });
+  // die häufigste Region; liegen die Fotos in mehreren Ländern, die Länder nennen
+  const reg = [...regionen.entries()].sort((a, b) => b[1] - a[1]);
+  const laender = [...new Set(reg.map(([r]) => r.split(", ").pop()))];
+  const rest = !reg.length ? "" : laender.length > 1 ? laender.slice(0, 4).join(", ") + (laender.length > 4 ? " u. a." : "")
+    : reg.length > 1 && reg[1][1] * 4 > reg[0][1] ? laender[0] : reg[0][0];
   const liste = [...n.entries()].sort((a, b) => b[1] - a[1]);
   if (!liste.length) return { kurz: "", text: "" };
   const teile = liste.slice(0, 4).map(([o, z]) => liste.length > 1 ? `${o} (${z.toLocaleString("de")})` : o);
-  return { kurz: liste[0][0], mehrere: liste.length > 1,
+  // für den Suchchip: bei Fotos aus mehreren Ländern nicht nur den häufigsten Ort nennen
+  return { kurz: laender.length > 1 ? laender.slice(0, 3).join(", ") : liste[0][0], mehrere: liste.length > 1,
     text: teile.join(" · ") + (liste.length > 4 ? ` · und ${liste.length - 4} weitere` : "") + (rest ? `\n${rest}` : "") };
 }
 
+// grenzen: nur beim aufgezogenen Rechteck. Sonst gelten genau diese Fotos (das umschließende Rechteck einer
+// Gruppe enthielte auch Fotos der Nachbargruppen).
 function zeigeFotos(marker, grenzen) {
   if (!marker.length) { $("#k-fotos").hidden = true; return; }
-  const b = grenzen || L.latLngBounds(marker.map((m) => m.getLatLng()));
-  K.gezeigt = { ids: marker.map((m) => m.bildId), grenzen: b, ort: ortsText(marker) };
+  K.gezeigt = { ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
   $("#k-fotos-titel").textContent = `${marker.length.toLocaleString("de")} ${marker.length === 1 ? "Foto" : "Fotos"}`;
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";
   const max = 300;
@@ -201,10 +224,15 @@ function grenzenText(b) {
 function inSucheZeigen(grenzen, text) {
   window.bereichFilter(grenzenText(grenzen), text, { kategorie: $("#k-kategorie").value, jahr: $("#k-jahr").value });
 }
-$("#k-fotos-suche").onclick = () => {
+$("#k-fotos-suche").onclick = async () => {
   if (!K.gezeigt) return;
   const o = K.gezeigt.ort;
-  inSucheZeigen(K.gezeigt.grenzen, o.kurz ? `Karte: ${o.kurz}${o.mehrere ? " und Umgebung" : ""}` : "Kartenbereich");
+  const text = o.kurz ? `Karte: ${o.kurz}${o.mehrere ? " und Umgebung" : ""}` : "Kartenbereich";
+  if (K.gezeigt.grenzen) { inSucheZeigen(K.gezeigt.grenzen, text); return; }
+  try {
+    const r = await api("/api/karte/auswahl", { json: { ids: K.gezeigt.ids } });
+    window.bereichFilter(r.bereich, text, { kategorie: $("#k-kategorie").value, jahr: $("#k-jahr").value });
+  } catch (e) { toast(e.message, true); }
 };
 $("#k-ausschnitt").onclick = () => inSucheZeigen(K.karte.getBounds(), "Kartenausschnitt");
 
@@ -226,21 +254,31 @@ function bereichAuswahl() {
     K.karte.dragging.disable();
     toast("Mit gedrückter Maustaste ein Rechteck aufziehen");
   };
-  K.karte.on("mousedown", (e) => {
-    if (!K.auswahlModus) return;
-    start = e.latlng;
-    if (K.rechteck) K.rechteck.remove();
-    K.rechteck = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
-  });
-  K.karte.on("mousemove", (e) => { if (start && K.rechteck) K.rechteck.setBounds(L.latLngBounds(start, e.latlng)); });
-  K.karte.on("mouseup", () => {
+  const abschliessen = () => {
     if (!start || !K.rechteck) return;
     start = null;
     ende();
     const b = K.rechteck.getBounds();
+    const a = K.karte.latLngToContainerPoint(b.getNorthWest()), z = K.karte.latLngToContainerPoint(b.getSouthEast());
+    if (Math.abs(a.x - z.x) < 6 && Math.abs(a.y - z.y) < 6) {  // nur geklickt, kein Rechteck
+      K.rechteck.remove(); K.rechteck = null;
+      return;
+    }
     const drin = [...K.marker.values()].filter((m) => b.contains(m.getLatLng()));
     if (!drin.length) { toast("In diesem Bereich sind keine Fotos."); fotosSchliessen(); return; }
     zeigeFotos(drin, b);
+  };
+  K.karte.on("mousedown", (e) => {
+    if (!K.auswahlModus) return;
+    // Maus außerhalb der Karte losgelassen (z. B. über der Leiste): trotzdem abschließen
+    document.addEventListener("mouseup", abschliessen, { once: true });
+    start = e.latlng;
+    if (K.rechteck) K.rechteck.remove();
+    K.rechteck = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
+  });
+  K.karte.on("mousemove", (e) => {
+    if (start && e.originalEvent.buttons === 0) { abschliessen(); return; }
+    if (start && K.rechteck) K.rechteck.setBounds(L.latLngBounds(start, e.latlng));
   });
 }
 

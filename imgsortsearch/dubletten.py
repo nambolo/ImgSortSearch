@@ -533,6 +533,7 @@ def zusammenfassung(erg: dict | None) -> dict | None:
         return None
     gruppen = erg.get("gruppen") or []
     return {"zeit": erg.get("zeit"), "abgebrochen": erg.get("abgebrochen", False),
+            "zurueckgelegt": erg.get("zurueckgelegt", False),
             "gespeichert": erg.get("gespeichert", False), "anzahl": len(gruppen),
             "exakt": sum(1 for g in gruppen if g.get("art") == "exakt"),
             "sparen": sum(g.get("sparen", 0) for g in gruppen)}

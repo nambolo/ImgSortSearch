@@ -393,3 +393,5 @@ main { min-width: 0; min-height: 0; position: relative; }
 .meta-fuss { gap: 12px; flex-wrap: wrap; }
 .meta-fuss small { flex: 1; min-width: 240px; }
 @media (max-height: 820px) { .meta-fenster { height: 94vh; padding: 10px 14px; gap: 6px; } }
+
+.d-beschaedigt { color: var(--schlecht); font-weight: 600; font-size: 12px; }
