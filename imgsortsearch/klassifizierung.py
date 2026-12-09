@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .datenbank import normalisiere
 from .modelle import softmax
 
 UNKLAR = "Unklar"
@@ -73,8 +74,13 @@ def abstand_m(lat1, lon1, lat2, lon2) -> float:
 
 
 def _enthaelt(text, liste) -> bool:
-    text = (text or "").lower()
-    return any(str(s).lower() in text for s in liste)
+    """Groß-/Kleinschreibung und Umlaute egal: der Suchtext ist schon vereinfacht ("Müller" steht dort als
+    "muller"), ein Begriff mit Umlaut traf deshalb nie. Ein einzelner Begriff statt einer Liste
+    ("iPhone") wurde Buchstabe für Buchstabe geprüft und traf so fast jedes Bild."""
+    if isinstance(liste, str):
+        liste = [liste]
+    text = normalisiere(text or "")
+    return any(normalisiere(str(s)) in text for s in liste if str(s).strip())
 
 
 def _datum(zeile) -> datetime | None:
@@ -98,7 +104,8 @@ def _uhrzeit(text: str) -> time:
 
 
 def in_arbeitszeit(dt: datetime, az: dict) -> bool:
-    von, bis = time.fromisoformat(az.get("von", "07:30")), time.fromisoformat(az.get("bis", "17:30"))
+    # "8:00" (Konfigurationsdatei) lehnte time.fromisoformat ab und brach damit das Einordnen aller Bilder ab
+    von, bis = _uhrzeit(az.get("von") or "07:30"), _uhrzeit(az.get("bis") or "17:30")
     tag = dt.isoweekday()
     if von > bis and dt.time() <= bis:  # Nachtschicht nach Mitternacht zählt zum Vortag
         tag = tag - 1 or 7
@@ -187,8 +194,12 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
 
     az = e["arbeitszeit"]
     dt = _datum(z)
-    if az.get("aktiv", True) and dt is not None:
-        if in_arbeitszeit(dt, az):
+    try:
+        arbeit = in_arbeitszeit(dt, az) if az.get("aktiv", True) and dt is not None else None
+    except (ValueError, TypeError, AttributeError):  # unlesbare Arbeitszeit: zählt nicht, bricht aber nichts ab
+        arbeit = None
+    if arbeit is not None:
+        if arbeit:
             k, g, wort = az.get("kategorie", "Arbeit"), float(az.get("gewicht", 1.5)), "Arbeitszeit"
         else:
             k, g, wort = az.get("kategorie_freizeit", "Privat"), float(az.get("gewicht_freizeit", 1.0)), "Freizeit"

@@ -190,6 +190,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt_ocr = z.e["ocr"]["modus"]
         if isinstance(neu.get("dubletten"), dict):
             _quarantaene_pruefen(neu["dubletten"].get("quarantaene"))
+        _namen_pruefen(neu)
+        alt_namen = {k["name"] for k in z.e["kategorien"]}
         werte = z.e.aktualisieren(neu)
         if alt_ocr == "text_bilder" and werte["ocr"]["modus"] == "alle":
             # Bisher wurde nur bei Bildern mit Text gelesen. Die übrigen sind schon "erledigt" und kämen
@@ -205,6 +207,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE bilder SET kategorie_manuell=NULL WHERE kategorie_manuell=?", (k,))
                     z.db.zusatz_setzen(ids, k, True, zusatz)
+            # Entfernte Kategorie: von Hand dorthin gelegte Bilder blieben sonst in einer Kategorie, die es nicht
+            # mehr gibt (links gezählt, im Filter nicht wählbar, beim Sortieren ein eigener Ordner)
+            weg = alt_namen - {k["name"] for k in werte["kategorien"]} - {UNKLAR}
+            if weg:
+                with z.db.verbindung() as v:
+                    v.executemany("UPDATE bilder SET kategorie_manuell=NULL WHERE kategorie_manuell=?", [(k,) for k in weg])
         if "drosselung" in neu:
             z.indexer.drossel.anwenden()  # Priorität und Threads sofort, Pausen gelten ohnehin sofort
         if werte.get("beschleunigung") != alt_beschl and not z.indexer.status["laeuft"]:
@@ -217,6 +225,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if any(k in neu for k in ("kategorien", "arbeitszeit", "inhalt", "schwelle", "regeln", "themen")):
             threading.Thread(target=_einordnen, daemon=True).start()
         return werte
+
+    def _namen_pruefen(neu: dict):
+        """Themen und Kategorien stehen kommagetrennt beim Bild (Schlagwörter, Zusatzkategorien):
+        ein Komma im Namen zerlegte „Auto, Motorrad“ in zwei Themen, die es nicht gibt."""
+        for feld, art in (("themen", "Thema"), ("kategorien", "Kategorie")):
+            for x in neu.get(feld) or []:
+                name = x.get("name", "") if isinstance(x, dict) else ""
+                if "," in str(name):
+                    raise HTTPException(400, f"{art} „{name}“: Namen dürfen kein Komma enthalten.")
 
     @app.get("/api/quellen/anzahl")
     def quelle_anzahl(pfad: str):
