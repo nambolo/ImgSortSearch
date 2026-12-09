@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -495,7 +496,8 @@ class ClipModell(_GeraetMitRueckfall):
         except Exception as e:
             self._auf_cpu(e)
         self.tokenizer = open_clip.get_tokenizer(modell, cache_dir=str(modell_ordner() / "clip"))
-        self._text_cache: dict[str, np.ndarray] = {}
+        self._text_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._text_cache_lock = threading.Lock()
         self.kennung = f"{modell}/{pretrained}"
         if str(self.geraet) != "cpu":
             self._cpu_ausweich_ops_melden()
@@ -537,12 +539,28 @@ class ClipModell(_GeraetMitRueckfall):
             f = f / f.norm(dim=-1, keepdim=True)
         return f.cpu().numpy()
 
+    TEXT_CACHE_MAX = 5000  # Suchbegriffe und Themen; ältere fallen heraus
+
     def texte(self, texte: list[str]) -> np.ndarray:
-        fehlend = [t for t in texte if t not in self._text_cache]
+        """Textvektoren. Zuletzt benutzte bleiben im Speicher, aber höchstens ``TEXT_CACHE_MAX``: früher wuchs der
+        Zwischenspeicher ohne Grenze, auch um jeden Satz jeder ausführlichen Beschreibung (bei 100.000 Bildern
+        mit je 8 Sätzen weit über 1 GB Arbeitsspeicher)."""
+        erg: dict[str, np.ndarray] = {}
+        with self._text_cache_lock:
+            for t in texte:
+                if t in self._text_cache:
+                    self._text_cache.move_to_end(t)
+                    erg[t] = self._text_cache[t]
+        fehlend = list(dict.fromkeys(t for t in texte if t not in erg))
         if fehlend:
-            for t, v in zip(fehlend, self._mit_rueckfall(lambda: self._texte(fehlend))):
-                self._text_cache[t] = v
-        return np.stack([self._text_cache[t] for t in texte])
+            neu = self._mit_rueckfall(lambda: self._texte(fehlend))
+            erg.update(zip(fehlend, neu))
+            with self._text_cache_lock:
+                for t, v in zip(fehlend, neu):
+                    self._text_cache[t] = v
+                while len(self._text_cache) > self.TEXT_CACHE_MAX:
+                    self._text_cache.popitem(last=False)
+        return np.stack([erg[t] for t in texte])
 
     def _texte(self, texte):
         torch = self.torch

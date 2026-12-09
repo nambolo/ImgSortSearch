@@ -271,9 +271,11 @@ class Datenbank:
                     f"WHERE g.bild_id IN ({platz}) AND p.name IS NOT NULL ORDER BY p.name", teil):
                 personen.setdefault(p["bild_id"], []).append(p["name"])
             updates = []
-            for r in self.abfrage("SELECT id, pfad, kamera, tags, ocr_text, schlagwoerter, beschreibung, "
+            for r in self.abfrage("SELECT id, pfad, kamera, hersteller, modell, tags, ocr_text, schlagwoerter, beschreibung, "
                                   f"beschreibung_en, beschreibung_lang, beschreibung_lang_en, zusatz, ort_such FROM bilder WHERE id IN ({platz})", teil):
-                teile = [r["pfad"], r["kamera"], r["tags"], _ocr_varianten(r["ocr_text"]), r["schlagwoerter"], r["beschreibung"],
+                # Hersteller und Modell wie in den Metadaten ("Samsung", "SM-A546B"): der Kurzname der Kamera
+                # ("SMA546B") enthält den Hersteller oft nicht
+                teile = [r["pfad"], r["kamera"], r["hersteller"], r["modell"], r["tags"], _ocr_varianten(r["ocr_text"]), r["schlagwoerter"], r["beschreibung"],
                          r["beschreibung_en"], " ".join(personen.get(r["id"], [])), (r["zusatz"] or "").replace(",", " "),
                          r["ort_such"], r["beschreibung_lang"], r["beschreibung_lang_en"]]
                 updates.append((normalisiere(" ".join(t or "" for t in teile)), r["id"]))
@@ -295,7 +297,9 @@ class Datenbank:
         self.clip_vergessen()
         return n
 
-    SUCHTEXT_STAND = "2"  # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung)
+    # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung,
+    # 3: Hersteller und Modell der Kamera)
+    SUCHTEXT_STAND = "3"
 
     def suchtext_auffrischen(self) -> int:
         """Suchtext aller Bilder einmal neu bilden, wenn er mit einer älteren Version erstellt wurde."""
