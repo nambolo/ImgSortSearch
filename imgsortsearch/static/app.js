@@ -127,6 +127,7 @@ async function status() {
       const t = i.laeuft ? "Wird vorbereitet …" : "Kein Lauf aktiv";
       if (bild.textContent !== t) bild.innerHTML = `<span>${t}</span>`;
     }
+    S.katZahlen = s.kategorien;
     const kz = $("#kat-zahlen");
     kz.innerHTML = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
       `<div data-kat="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
@@ -392,7 +393,9 @@ function datumText(d) {
 
 function waehle(id, ev) {
   const ids = S.bilder.map((b) => b.id);
-  if (ev.shiftKey && S.letzter != null) {
+  // Umschalt: Bereich ab dem zuletzt angeklickten Bild. Liegt das nicht mehr in der Liste (neue Suche),
+  // wählte der Klick bisher gar nichts aus: dann wie ein normaler Klick behandeln
+  if (ev.shiftKey && S.letzter != null && ids.includes(S.letzter)) {
     const [a, b] = [ids.indexOf(S.letzter), ids.indexOf(id)].sort((x, y) => x - y);
     ids.slice(a, b + 1).forEach((i) => S.gewaehlt.add(i));
   } else if (ev.ctrlKey || ev.metaKey) {
@@ -577,6 +580,7 @@ async function kategorieSetzen(ids, kat) {
     zeichneErgebnis();
     if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
     toast(kat ? `${ids.length} Bild(er) → ${kat}` : `${ids.length} Bild(er) wieder automatisch`);
+    status();  // Zahlen links gleich anpassen, nicht erst beim nächsten Abfragen
     if (!kat) {
       if (S.bildSuche) await bilderNachladen(ids);  // Fotosuche nicht verwerfen, nur die betroffenen Bilder neu laden
       else suchen(false, true);
@@ -602,8 +606,8 @@ $("#auswahl-auto").onclick = () => kategorieSetzen([...S.gewaehlt], null);
 $("#auswahl-weg").onclick = () => { S.gewaehlt.clear(); aktualisiereAuswahl(); };
 $("#auswahl-kopieren").onclick = () => kopieren();
 
-async function kopieren() {
-  const ids = S.gewaehlt.size ? [...S.gewaehlt] : (S.fokus ? [S.fokus] : []);
+async function kopieren(nur) {
+  const ids = nur || (S.gewaehlt.size ? [...S.gewaehlt] : (S.fokus ? [S.fokus] : []));
   if (!ids.length) return;
   try {
     const r = await api("/api/bilder/kopieren", { json: { ids } });
@@ -654,7 +658,7 @@ async function zeigeDetail(id) {
     $("#detail-img").onclick = () => { $("#vollbild-img").src = `/api/ansicht/${id}?kante=3000`; $("#vollbild").hidden = false; };
     $("#d-aehnlich").onclick = () => aehnlicheZeigen(id, b.name);
     $("#d-explorer").onclick = () => api(`/api/bilder/${id}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true));
-    $("#d-kopieren").onclick = () => { S.gewaehlt = new Set([id]); aktualisiereAuswahl(); kopieren(); };
+    $("#d-kopieren").onclick = () => kopieren([id]);  // nur dieses Bild, die Auswahl in der Liste bleibt
     $$(".detail-info .kat-knopf[data-kat]").forEach((k) => k.onclick = () => kategorieSetzen([id], k.dataset.kat || null));
     $$(".detail-info .kat-knopf[data-zusatz]").forEach((k) => k.onclick = () => zusatzSetzen([id], k.dataset.zusatz, k.dataset.an === "1"));
   } catch (e) { d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
@@ -749,6 +753,7 @@ document.addEventListener("keydown", (e) => {
   if (!$("#vollbild").hidden || !$("#dialog").hidden) return;  // nichts darunter verändern
   const imFeld = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
   if (imFeld) return;
+  if (e.key === "Escape" && S.gewaehlt.size) { S.gewaehlt.clear(); aktualisiereAuswahl(); return; }  // wie ✕ in der Auswahlleiste
   // markierten Text (Pfad, erkannter Text ...) normal kopieren statt der Bilddateien
   const textMarkiert = String(window.getSelection() || "").trim() !== "";
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !textMarkiert) { e.preventDefault(); kopieren(); }
@@ -798,7 +803,14 @@ function zeichneThemen() {
       <button data-weg="${i}" title="Kategorie entfernen">✕</button></div>`).join("");
   $$("#kat-liste input[type=color]").forEach((c) => c.oninput = () => { kats[c.dataset.i].farbe = c.value; themenAenderung(); });
   $$("#kat-liste [data-zusatz]").forEach((c) => c.onchange = () => { kats[c.dataset.zusatz].zusatz = c.checked; themenAenderung(); zeichneThemen(); });
-  $$("#kat-liste [data-weg]").forEach((b) => b.onclick = () => {
+  $$("#kat-liste [data-weg]").forEach((b) => b.onclick = async () => {
+    const k = kats[+b.dataset.weg], n = (S.katZahlen || {})[k.name] || 0;
+    if (n && !k.zusatz) {
+      const ok = await frage("Kategorie entfernen?",
+        `${n.toLocaleString("de")} Bilder sind gerade in <b>${esc(k.name)}</b>. Nach dem Speichern werden sie neu eingeordnet, `
+        + `auch die, die du von Hand hierher gelegt hast.`, "Entfernen");
+      if (ok !== true || kats[+b.dataset.weg] !== k) return;
+    }
     const [weg] = kats.splice(+b.dataset.weg, 1);
     // Themen, die auf die entfernte Kategorie zeigten, werden wieder reine Schlagwörter (sonst bliebe sie gespeichert)
     themenDaten.themen.forEach((t) => { if (t.kategorie === weg.name) t.kategorie = ""; });
@@ -823,7 +835,9 @@ function zeichneThemen() {
   $$("[data-zeige]").forEach((el) => el.onclick = async () => {
     const t = themenDaten.themen[el.dataset.zeige];
     await ladeFilter().catch(() => {});
-    $("#q").value = ""; $("#f-kategorie").value = "";
+    // die Zahl gilt für alle Bilder: Person, Jahr, Ort, Kartenbereich usw. weg, sonst passt die Trefferzahl nicht
+    alleFilterLeeren();
+    $("#q").value = "";
     $("#f-thema").value = t.name;
     if ($("#f-thema").value !== t.name) { $("#q").value = t.name; $("#art").value = "bedeutung"; }  // noch keinem Bild zugeordnet
     zeige("suche"); suchen();
@@ -834,6 +848,7 @@ function farbeAus(kats, name) { const i = kats.findIndex((k) => k.name === name)
 $("#kat-neu").onclick = () => {
   const n = $("#neue-kat").value.trim();
   if (!n) return;
+  if (n.includes(",")) { toast("Der Name darf kein Komma enthalten.", true); return; }
   if (n.toLowerCase() === "unklar" || themenDaten.kategorien.some((k) => k.name.toLowerCase() === n.toLowerCase())) { toast(`Die Kategorie „${n}“ gibt es schon.`, true); return; }
   const neu = { name: n, farbe: FARBEN[themenDaten.kategorien.length % FARBEN.length] };
   if ($("#neue-kat-zusatz").checked) neu.zusatz = true;
@@ -847,6 +862,8 @@ $("#neue-kat").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#k
 $("#thema-neu").onclick = () => {
   const n = $("#neues-thema").value.trim();
   if (!n) return;
+  // Themen stehen kommagetrennt in den Schlagwörtern eines Bildes: „Auto, Motorrad“ zerfiele in zwei Themen
+  if (n.includes(",")) { toast("Der Name darf kein Komma enthalten. Für mehrere Begriffe die Beschreibung nutzen.", true); return; }
   if (themenDaten.themen.some((t) => t.name.toLowerCase() === n.toLowerCase())) { toast(`Das Thema „${n}“ gibt es schon.`, true); return; }
   themenDaten.themen.unshift({ name: n, prompt: $("#neues-thema-prompt").value.trim() || n, kategorie: "", anzahl: 0, beispiele: [] });
   $("#neues-thema").value = $("#neues-thema-prompt").value = "";
