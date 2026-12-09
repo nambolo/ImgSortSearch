@@ -46,6 +46,7 @@ class Zustand:
         self.sortier_status = {"laeuft": False, "fertig": 0, "gesamt": 0, "ergebnis": None}
         # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
         self.sortier_lock = threading.Lock()
+        self.sortier_stop = threading.Event()
         self.aussortieren_lock = threading.Lock()  # Aussortieren und Rückgängig (verschieben Dateien)
         # Während Dateien verschoben werden, keinen Indexlauf starten (auch nicht automatisch nach einem
         # Download oder über "Neu beschreiben"): er läse die Ordner halb verschoben ein und trüge Bilder aus
@@ -188,8 +189,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt_beschl = z.e.get("beschleunigung")
         alt_lang = dict(z.e["beschreibung"]["ausfuehrlich"])
         alt_ocr = z.e["ocr"]["modus"]
+        quellen_neu = neu.get("quellen") if isinstance(neu.get("quellen"), list) else None
         if isinstance(neu.get("dubletten"), dict):
-            _quarantaene_pruefen(neu["dubletten"].get("quarantaene"))
+            _quarantaene_pruefen(neu["dubletten"].get("quarantaene"), quellen_neu)
+        if quellen_neu is not None:
+            _quellen_pruefen(quellen_neu)
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
         werte = z.e.aktualisieren(neu)
@@ -1082,9 +1086,19 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 bild_id=r["id"], zusatz=zusatz))
         return erg
 
+    def _sortier_ziel_pruefen(s: dict):
+        """Zielordner: vollständiger Pfad (ein relativer landete im Ordner, aus dem das Programm startet)."""
+        if s.get("modus") == "nur_taggen" or not str(s.get("ziel") or "").strip():
+            return
+        ziel = str(s["ziel"]).strip()
+        if not Path(ziel).is_absolute():
+            raise HTTPException(400, f"Bitte für den Zielordner einen vollständigen Pfad angeben, z. B. "
+                                     f"D:\\Fotos sortiert (nicht nur „{ziel}“).")
+
     @app.post("/api/sortieren/vorschau")
     def sortieren_vorschau(daten: dict = Body(...)):
         s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
+        _sortier_ziel_pruefen(s)
         try:
             erg = sortieren.ausfuehren(_auftraege(daten.get("nur"), s, daten.get("ids")), s,
                                        daten_ordner() / "protokolle", echt=False)
@@ -1106,8 +1120,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 # (mit ihren von Hand gesetzten Kategorien und Namen)
                 raise HTTPException(409, "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten, "
                                          "dann sortieren.")
+            _sortier_ziel_pruefen(dict(z.e["sortieren"], **daten.get("einstellungen", {})))
             # schon hier setzen: sonst sieht die Oberfläche kurz "läuft nicht" und zeigt ein altes Ergebnis
-            z.sortier_status.update(laeuft=True, fertig=0, gesamt=0, ergebnis=None)
+            z.sortier_status.update(laeuft=True, fertig=0, gesamt=0, ergebnis=None, protokoll_id=None)
+            z.sortier_stop.clear()
         try:
             s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
             if daten.get("merken", True):  # "Beschreibung in die Datei" für markierte Bilder: nicht merken
@@ -1127,18 +1143,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                               (datei, datetime.now().isoformat(timespec="seconds"),
                                beschreibung + ", abgebrochen"))
                 prot_id.append(c.lastrowid)
+            z.sortier_status["protokoll_id"] = prot_id[0]
 
         def lauf():
             st = z.sortier_status
             try:
                 erg = sortieren.ausfuehren(auftraege, s, daten_ordner() / "protokolle", echt=True,
                                            fortschritt=lambda n, g: st.update(fertig=n, gesamt=g),
-                                           protokoll_angelegt=angelegt, pfade_melden=_pfade_aktualisieren)
+                                           protokoll_angelegt=angelegt, pfade_melden=_pfade_aktualisieren,
+                                           abbrechen=z.sortier_stop.is_set)
                 _pfade_aktualisieren(erg.pop("pfad_aenderungen"))
                 if prot_id:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
-                                  (_lauf_text(s, erg['zaehler']['ok']), prot_id[0]))
+                                  (_lauf_text(s, erg['zaehler']['ok'])
+                                   + (", angehalten" if erg.get("angehalten") else ""), prot_id[0]))
                 st["ergebnis"] = erg
             except Exception as ex:
                 log.exception("Sortieren fehlgeschlagen")
@@ -1154,13 +1173,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         threading.Thread(target=lauf, daemon=True).start()
         return {"gestartet": True}
 
+    @app.post("/api/sortieren/stop")
+    def sortieren_stop():
+        """Hält den Lauf nach dem aktuellen Bild an; das bisher Erledigte bleibt und ist rückgängig machbar."""
+        if z.sortier_status["laeuft"]:
+            z.sortier_stop.set()
+        return {"ok": True}
+
     def _lauf_text(s: dict, n: int | None = None) -> str:
         """Text für „Bisherige Läufe“."""
         if s.get("modus") == "nur_taggen" and not s.get("umbenennen") and s.get("tags") != "keine" \
                 and s.get("schlagwoerter", True) is False:
             text = "Beschreibungen geschrieben" + (" (XMP-Datei)" if s.get("tags") == "sidecar" else "")
         else:
-            text = f"{s['modus']}"
+            text = {"kopieren": "kopiert", "verschieben": "verschoben",
+                    "nur_taggen": "an Ort und Stelle"}.get(s.get("modus"), str(s.get("modus")))
         return (text + (f", {_dateien(n)}" if n is not None else "")
                 + (", umbenannt" if s.get("umbenennen") else ""))
 
@@ -1224,7 +1251,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/protokolle")
     def protokolle():
-        return {"protokolle": [dict(r) for r in z.db.abfrage("SELECT * FROM protokolle ORDER BY id DESC")]}
+        liste = [dict(r) for r in z.db.abfrage("SELECT * FROM protokolle ORDER BY id DESC")]
+        if z.sortier_status["laeuft"]:  # der laufende Lauf heißt in der DB bis zum Ende "…, abgebrochen"
+            for p in liste:
+                if p["id"] == z.sortier_status.get("protokoll_id"):
+                    p["beschreibung"] = p["beschreibung"].replace(", abgebrochen", ", läuft …")
+                    p["laeuft"] = True
+        return {"protokolle": liste}
 
     @app.post("/api/protokolle/{pid}/rueckgaengig")
     def protokoll_rueckgaengig(pid: int, echt: bool = False):
@@ -1247,9 +1280,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = z.db.eins("SELECT * FROM protokolle WHERE id=?", (pid,))
         if not r:
             raise HTTPException(404)
-        erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
+        try:
+            erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
+        except FileNotFoundError as ex:
+            raise HTTPException(404, str(ex))
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
+            # zurückgeholte Bilder, die nicht (mehr) im Index stehen (z. B. Index inzwischen zurückgesetzt):
+            # die Oberfläche startet dann einen Indexlauf
+            erg["nicht_im_index"] = sum(1 for _i, alt, pfad in erg["pfad_aenderungen"] if alt != pfad
+                                        and not z.db.eins("SELECT 1 FROM bilder WHERE pfad=?", (pfad,)))
             if (r["beschreibung"] or "").startswith("Metadaten bearbeitet"):
                 # zurückgeholte Fassung: Datum, Kamera, GPS im Index wieder passend machen
                 for _i, _alt, pfad in erg["pfad_aenderungen"]:
@@ -1463,15 +1503,34 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ok.append(i)
         return ok, veraltet
 
-    def _quarantaene_pruefen(q):
+    def _quellen_pruefen(quellen: list):
+        """Ein neuer Bilder-Ordner darf nicht in der Quarantäne liegen: der Indexlauf lässt alles darunter
+        aus, die Bilder kämen still nie in den Index."""
+        def norm(p):
+            return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+        qn = norm(quarantaene_ordner(z.e))
+        alt = {norm(x) for x in z.e["quellen"]}
+        for quelle in quellen:
+            qu = norm(quelle)
+            if qu not in alt and (qu == qn or qu.startswith(qn + os.sep)):
+                raise HTTPException(400, f"Dieser Ordner liegt im Quarantäne-Ordner ({quarantaene_ordner(z.e)}). "
+                                         "Dort aussortierte Dateien liest der Index nie ein. Bitte einen anderen "
+                                         "Ordner wählen oder in den Einstellungen unter Dubletten einen anderen "
+                                         "Quarantäne-Ordner festlegen.")
+
+    def _quarantaene_pruefen(q, quellen: list | None = None):
         """Die Quarantäne darf kein Bilder-Ordner sein und keinen enthalten: der Indexlauf lässt alles
         darunter aus, neue Fotos kämen sonst still nie mehr in den Index. Ein Unterordner geht."""
         if not q:
             return
+        if not Path(str(q)).is_absolute():
+            # ein relativer Pfad landete im Ordner, aus dem das Programm gestartet wurde
+            raise HTTPException(400, "Bitte für den Quarantäne-Ordner einen vollständigen Pfad angeben, "
+                                     "z. B. D:\\Aussortiert.")
         def norm(p):
             return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
         qn = norm(q)
-        for quelle in z.e["quellen"]:
+        for quelle in (z.e["quellen"] if quellen is None else quellen):
             qu = norm(quelle)
             if qu == qn or qu.startswith(qn + os.sep):
                 raise HTTPException(400, f"Der Quarantäne-Ordner darf kein Bilder-Ordner sein und keinen "

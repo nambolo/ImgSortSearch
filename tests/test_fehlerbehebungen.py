@@ -201,10 +201,10 @@ def test_verschieben_nimmt_vorhandene_xmp_mit_und_zurueck(tmp_path):
     assert raw.with_suffix(".xmp").exists()
 
 
-def test_ungueltige_vorlage_gibt_verstaendlichen_fehler(client, zustand):
+def test_ungueltige_vorlage_gibt_verstaendlichen_fehler(client, zustand, heim):
     indizieren(client)
     r = client.post("/api/sortieren/vorschau", json={"einstellungen": {
-        "ziel": "x", "modus": "kopieren", "ordner": "{kategorie}/{monat}"}})
+        "ziel": str(heim / "x"), "modus": "kopieren", "ordner": "{kategorie}/{monat}"}})
     assert r.status_code == 400 and "{monat}" in r.json()["detail"]
 
 

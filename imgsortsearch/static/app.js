@@ -133,12 +133,19 @@ async function status() {
       `<div data-kat="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
     // die Zahl daneben gilt für alle Bilder: andere Filter und alten Suchtext weg, sonst passt die Trefferzahl nicht
     $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
-    if (s.sortieren && s.sortieren.laeuft) {
+    const sortLaeuft = !!(s.sortieren && s.sortieren.laeuft);
+    $("#s-ausfuehren").disabled = sortLaeuft;
+    $("#s-anhalten").hidden = !sortLaeuft;
+    if (sortLaeuft) {
+      // auch nach Neuladen der Seite: am Ende Ergebnis und Läufe zeigen
+      if (!S.sortiertLaeuft) { S.sortiertLaeuft = true; if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle(); }
       $("#s-balken-box").hidden = false;
       $("#s-balken").style.width = s.sortieren.gesamt ? `${(100 * s.sortieren.fertig) / s.sortieren.gesamt}%` : "3%";
     } else if (S.sortiertLaeuft) {
       S.sortiertLaeuft = false;
       $("#s-balken-box").hidden = true;
+      $("#s-anhalten").disabled = false;
+      $("#s-anhalten").textContent = "Anhalten";
       zeigeSortierErgebnis(s.sortieren.ergebnis, true);
       const e = s.sortieren.ergebnis || {};
       if (S.sortierAusAuswahl) {  // aus der Auswahlleiste gestartet: dort Bescheid geben
@@ -1373,7 +1380,18 @@ $("#s-ausfuehren").onclick = async () => {
     S.einst.sortieren = { ...S.einst.sortieren, ...s };  // der Server merkt sich die Einstellungen ebenfalls
     S.sortiertLaeuft = true;
     $("#s-balken-box").hidden = false;
+    $("#s-ausfuehren").disabled = true;
+    $("#s-anhalten").hidden = false;
     toast("Läuft …");
+    ladeProtokolle();
+  } catch (e) { toast(e.message, true); }
+};
+
+$("#s-anhalten").onclick = async () => {
+  try {
+    await api("/api/sortieren/stop", { method: "POST" });
+    $("#s-anhalten").disabled = true;
+    $("#s-anhalten").textContent = "Wird angehalten …";
   } catch (e) { toast(e.message, true); }
 };
 
@@ -1381,7 +1399,7 @@ async function ladeProtokolle() {
   const r = await api("/api/protokolle");
   $("#protokolle").innerHTML = r.protokolle.length ? r.protokolle.map((p) =>
     `<div class="protokoll ${p.rueckgaengig ? "zurueck" : ""}"><div><b>${esc(datumText(p.zeit))}</b><br><span class="hinweis">${esc(p.beschreibung.replace(/\b1 Dateien$/, "1 Datei"))}</span></div>
-      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
+      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
     : `<div class="hinweis">Noch keine Läufe.</div>`;
   $$("#protokolle [data-p]").forEach((b) => b.onclick = async () => {
     try {
@@ -1390,9 +1408,9 @@ async function ladeProtokolle() {
       const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length} Einträge werden übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
       if (!ok) return;
       b.disabled = true;  // kein doppelter Klick während des Laufs
-      await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" });
+      const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" });
       toast("Rückgängig gemacht");
-      if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "")) {
+      if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "") || erg.nicht_im_index) {
         // aussortierte Bilder wurden aus dem Index genommen: zurückgelegt nimmt der Index sie wieder auf
         await api("/api/index/start", { method: "POST" }).catch(() => {});
         toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
