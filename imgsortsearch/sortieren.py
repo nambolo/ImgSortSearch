@@ -56,7 +56,7 @@ def _sauber(text: str) -> str:
 def _fuellen(vorlage: str, werte: dict) -> str:
     try:
         return vorlage.format(**werte)
-    except (KeyError, IndexError, ValueError) as ex:
+    except (KeyError, IndexError, ValueError, AttributeError, TypeError) as ex:
         erlaubt = ", ".join("{" + k + "}" for k in werte)
         raise ValueError(f"Ungültige Vorlage '{vorlage}' ({ex}). Erlaubt: {erlaubt}") from None
 
@@ -85,12 +85,17 @@ def _gleich(a: Path, b: Path) -> bool:
     return a.stat().st_size == b.stat().st_size and _hash(a) == _hash(b)
 
 
-def _freier_pfad(ziel: Path, quelle: Path, belegt: dict) -> tuple[Path, bool]:
+def _freier_pfad(ziel: Path, quelle: Path, belegt: dict, frueher: dict | None = None) -> tuple[Path, bool]:
     """Freier Zielpfad und ob dort schon dasselbe Bild liegt. ``belegt``: in diesem Lauf vergebene Ziele
     -> ihre Quelle. So erkennt auch die Vorschau (die nichts kopiert) gleiche Bilder innerhalb des Laufs."""
     kandidat, n = ziel, 1
     while kandidat in belegt or kandidat.exists():
         vorhanden = kandidat if kandidat.exists() else belegt.get(kandidat)
+        if frueher and kandidat not in belegt:
+            # Kopie eines früheren Laufs (inzwischen mit Tags, also nicht mehr bytegleich)
+            k = frueher.get(str(kandidat))
+            if k and k[0] == str(quelle) and (k[1] is None or k[1] == _stand(quelle)):
+                return kandidat, True
         if kandidat != quelle and vorhanden != quelle and _gleich(vorhanden, quelle):
             return kandidat, True
         if kandidat == quelle:
@@ -104,11 +109,30 @@ def alle_tags(a: Auftrag) -> list[str]:
     return list(dict.fromkeys([a.kategorie] + a.zusatz + a.tags + a.personen))
 
 
+def _hierarchie(a: Auftrag) -> list[str]:
+    return ([f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz]
+            + [f"ImgSortSearch|Thema|{t}" for t in a.tags]
+            + [f"Personen|{p}" for p in a.personen])
+
+
+def _eigene_alte_tags(hierarchie) -> tuple[list[str], list[str]]:
+    """Aus vorhandenen HierarchicalSubject-Einträgen die, die ein früherer Lauf geschrieben hat
+    (ImgSortSearch|…|…, Personen|…), und die dazugehörigen einfachen Stichwörter. Ohne das sammeln sich nach
+    einer geänderten Kategorie die alten Kategorien in der Datei an."""
+    if isinstance(hierarchie, str):
+        hierarchie = [hierarchie]
+    hier, namen = [], []
+    for h in hierarchie or []:
+        teile = str(h).split("|")
+        if (teile[0] == "ImgSortSearch" and len(teile) == 3) or (teile[0] == "Personen" and len(teile) == 2):
+            hier.append(str(h))
+            namen.append(teile[-1])
+    return hier, namen
+
+
 def xmp_sidecar(a: Auftrag, schlagwoerter: bool = True) -> str:
     bag = "".join(f"<rdf:li>{escape(t)}</rdf:li>" for t in alle_tags(a)) if schlagwoerter else ""
-    hier = ([f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz]
-            + [f"ImgSortSearch|Thema|{t}" for t in a.tags]
-            + [f"Personen|{p}" for p in a.personen]) if schlagwoerter else []
+    hier = _hierarchie(a) if schlagwoerter else []
     hier_xml = "".join(f"<rdf:li>{escape(x)}</rdf:li>" for x in hier)
     beschr = (f'<dc:description><rdf:Alt><rdf:li xml:lang="x-default">{escape(a.beschreibung)}'
               f"</rdf:li></rdf:Alt></dc:description>") if a.beschreibung else ""
@@ -169,18 +193,26 @@ def ersetzbar(vorhanden, a: Auftrag, ueberschreiben: bool) -> bool:
 
 
 def _einbetten_argumente(datei: Path, a: Auftrag, sicherung: bool, schlagwoerter: bool = True,
-                         beschreibung_in: list[str] | None = None) -> list[str]:
-    """``beschreibung_in``: Felder, in die die Beschreibung geschrieben wird (None: alle passenden)."""
+                         beschreibung_in: list[str] | None = None, alte_hierarchie=()) -> list[str]:
+    """``beschreibung_in``: Felder, in die die Beschreibung geschrieben wird (None: alle passenden).
+    ``alte_hierarchie``: vorhandene XMP-lr:HierarchicalSubject-Einträge der Datei; was ein früherer Lauf
+    geschrieben hat und nicht mehr gilt (z. B. alte Kategorie), wird entfernt."""
     args = ["-P", "-charset", "filename=utf8", "-charset", "iptc=utf8", "-codedcharacterset=utf8"]
     if not sicherung:
         args.append("-overwrite_original")
     if schlagwoerter:
+        neu_tags, neu_hier = alle_tags(a), _hierarchie(a)
+        alt_hier, alt_namen = _eigene_alte_tags(alte_hierarchie)
+        for t in dict.fromkeys(alt_namen):
+            if t not in neu_tags:
+                args += [f"-XMP-dc:Subject-={t}", f"-IPTC:Keywords-={t}"]
+        for h in alt_hier:
+            if h not in neu_hier:
+                args.append(f"-XMP-lr:HierarchicalSubject-={h}")
         # erst entfernen, dann hinzufügen: so entstehen bei einem zweiten Lauf keine doppelten Einträge
-        for t in alle_tags(a):
+        for t in neu_tags:
             args += [f"-XMP-dc:Subject-={t}", f"-XMP-dc:Subject+={t}", f"-IPTC:Keywords-={t}", f"-IPTC:Keywords+={t}"]
-        hier = [f"ImgSortSearch|Kategorie|{k}" for k in [a.kategorie] + a.zusatz] \
-            + [f"Personen|{p}" for p in a.personen]
-        for h in hier:
+        for h in neu_hier:
             args += [f"-XMP-lr:HierarchicalSubject-={h}", f"-XMP-lr:HierarchicalSubject+={h}"]
     if a.beschreibung:
         for f in beschreibung_felder(datei) if beschreibung_in is None else beschreibung_in:
@@ -219,6 +251,8 @@ class _Exiftool:
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=_KEIN_FENSTER)
         self.zeilen = queue.Queue()
         proc = self.proc
+        import atexit
+        atexit.register(lambda: proc.poll() is None and proc.kill())  # Programmende: kein verwaistes exiftool
 
         def lesen():
             for zeile in iter(proc.stdout.readline, b""):
@@ -291,12 +325,16 @@ def _einbetten(datei: Path, a: Auftrag, sicherung: bool, exiftool: _Exiftool | N
     exiftool = exiftool or _Exiftool()
     try:
         felder = None
+        lesen = ["-XMP-lr:HierarchicalSubject"] if schlagwoerter else []
         if a.beschreibung:
             felder = beschreibung_felder(datei)
             if not ueberschreiben:
-                alt = exiftool.lesen_json(["-G1"] + [f"-{f}" for f in felder] + [str(datei)])
-                felder = [f for f in felder if ersetzbar(alt.get(f), a, False)]
-        args = _einbetten_argumente(datei, a, sicherung, schlagwoerter, felder)
+                lesen += [f"-{f}" for f in felder]
+        alt = exiftool.lesen_json(["-G1"] + lesen + [str(datei)]) if lesen else {}
+        if a.beschreibung and not ueberschreiben:
+            felder = [f for f in felder if ersetzbar(alt.get(f), a, False)]
+        args = _einbetten_argumente(datei, a, sicherung, schlagwoerter, felder,
+                                    alt.get("XMP-lr:HierarchicalSubject") or [])
         if not _hat_aenderung(args):
             return False
         exiftool.schreiben(args)
@@ -385,20 +423,45 @@ def _verschieben(quelle: Path, ziel: Path) -> None:
     shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
 
 
-def _eigene_sicherungen(protokoll_ordner: Path) -> set[str]:
-    """Sicherungen (*_original), die frühere Läufe angelegt haben und die noch da sind
-    (ein Rückgängig verbraucht sie). So schlägt ein zweites Taggen nicht für jede Datei fehl."""
-    erg: dict[str, list] = {}
+def _fruehere_laeufe(protokoll_ordner: Path) -> tuple[set[str], dict[str, tuple[str, list | None]]]:
+    """Aus den Protokollen früherer Läufe:
+    - Sicherungen (*_original), die sie angelegt haben und die noch da sind (ein Rückgängig verbraucht sie).
+      So schlägt ein zweites Taggen nicht für jede Datei fehl.
+    - Kopien: Ziel -> (Quelle, Stand der Quelle beim Kopieren). Eine Kopie mit eingebetteten Tags ist nicht
+      mehr bytegleich zum Original; ohne das kopiert ein zweiter Lauf alles noch einmal (Bild_2.jpg)."""
+    sicherungen: dict[str, list] = {}
+    kopien: dict[str, tuple[str, list | None]] = {}
     for datei in sorted(Path(protokoll_ordner).glob("protokoll-*.jsonl")) if Path(protokoll_ordner).is_dir() else []:
         try:
-            for zeile in datei.read_text("utf-8").splitlines():
-                if '"eingebettet"' in zeile:
-                    e = json.loads(zeile)
-                    if e.get("op") == "eingebettet" and e.get("sicherung") and e.get("sicherung_stand"):
-                        erg[e["sicherung"]] = e["sicherung_stand"]
-        except (OSError, ValueError):
+            text = datei.read_text("utf-8", errors="replace")
+        except OSError:
             continue
-    return {s for s, stand in erg.items() if _stand(Path(s)) == stand}
+        for zeile in text.splitlines():
+            if '"eingebettet"' not in zeile and '"kopie"' not in zeile:
+                continue
+            try:
+                e = json.loads(zeile)
+            except ValueError:
+                continue
+            if e.get("op") == "eingebettet" and e.get("sicherung") and e.get("sicherung_stand"):
+                sicherungen[e["sicherung"]] = e["sicherung_stand"]
+            elif e.get("op") == "kopie" and e.get("quelle") and e.get("ziel"):
+                kopien[e["ziel"]] = (e["quelle"], e.get("quelle_stand"))
+    return {s for s, stand in sicherungen.items() if _stand(Path(s)) == stand}, kopien
+
+
+def _eigene_sicherungen(protokoll_ordner: Path) -> set[str]:
+    return _fruehere_laeufe(protokoll_ordner)[0]
+
+
+def _ist_eigene_xmp(xmp: Path) -> bool:
+    """XMP-Datei, die ImgSortSearch selbst geschrieben hat (darf ohne exiftool neu geschrieben werden)."""
+    try:
+        text = xmp.read_text("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return (text.startswith('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n<x:xmpmeta')
+            and "ImgSortSearch|" in text and text.count("<rdf:Description") == 1 and len(text) < 200_000)
 
 
 def _stand(p: Path) -> list | None:
@@ -420,7 +483,7 @@ def neue_protokolldatei(protokoll_ordner: Path) -> Path:
 
 
 def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: bool = False,
-               fortschritt=None, protokoll_angelegt=None, pfade_melden=None) -> dict:
+               fortschritt=None, protokoll_angelegt=None, pfade_melden=None, abbrechen=None) -> dict:
     """Führt die Aufträge aus (oder simuliert sie mit echt=False).
 
     ``s``: Sortier-Einstellungen (ziel, modus, umbenennen, name, ordner, tags).
@@ -450,10 +513,14 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 
     belegt: dict[Path, Path] = {}
     kopierte_xmp: set[Path] = set()
-    eigene_sicherungen = _eigene_sicherungen(protokoll_ordner) if echt and tags_modus == "einbetten" else set()
+    eigene_sicherungen, frueher_kopiert = _fruehere_laeufe(protokoll_ordner)
+    if modus != "kopieren":
+        frueher_kopiert = {}
+    sicherungs_ordner = None  # Sicherungen vorhandener XMP-Dateien vor dem Ergänzen (für Rückgängig)
     zaehler = {"ok": 0, "duplikat": 0, "fehlt": 0, "fehler": 0, "unveraendert": 0}
     vorschau, fehler, pfad_aenderungen = [], [], []
     prot_datei = prot = exif = None
+    angehalten = False
     if echt:
         if auftraege:
             ziel_relativ(auftraege[0], s)  # ungültige Vorlage melden, bevor ein leeres Protokoll entsteht
@@ -463,6 +530,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
         # neue Protokolle führen angelegte Ordner auf: Rückgängig räumt nur diese weg
         prot.write(json.dumps({"op": "start", "ordner_protokolliert": True}) + "\n")
         prot.flush()
+        sicherungs_ordner = prot_datei.with_suffix(".sicherungen")
         if protokoll_angelegt:
             protokoll_angelegt(str(prot_datei))
 
@@ -480,6 +548,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 
     try:
         for n, a in enumerate(auftraege, 1):
+            if abbrechen and abbrechen():
+                angehalten = True
+                break
             if fortschritt:
                 fortschritt(n, len(auftraege))
             if not a.pfad.exists():
@@ -488,7 +559,10 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             rel = ziel_relativ(a, s)  # ungültige Vorlage: betrifft alle Bilder, der Lauf endet mit Meldung
             soll = (a.pfad.parent / rel) if modus == "nur_taggen" else (ziel / rel)
             try:
-                neu, duplikat = _freier_pfad(soll, a.pfad, belegt)
+                neu, duplikat = _freier_pfad(soll, a.pfad, belegt, frueher_kopiert)
+                if duplikat and modus == "nur_taggen":
+                    # Umbenennen trifft auf ein gleiches Bild im selben Ordner: Namen behalten, trotzdem taggen
+                    neu, duplikat = a.pfad, False
             except OSError as ex:  # z. B. Datei gerade nicht lesbar (Vergleich per Hash): nur dieses Bild auslassen
                 zaehler["fehler"] += 1
                 fehler.append(f"{a.pfad}: {ex}")
@@ -516,8 +590,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 if modus == "kopieren":
                     alte_xmp = _sidecars(a.pfad)
                     begleiter = _begleiter(a.pfad)
+                    quelle_stand = _stand(a.pfad)
                     _sicher_kopieren(a.pfad, neu)
-                    schreibe({"op": "kopie", "quelle": str(a.pfad), "ziel": str(neu)})
+                    schreibe({"op": "kopie", "quelle": str(a.pfad), "ziel": str(neu), "quelle_stand": quelle_stand})
                     neue_dateien.append(neu)
                     # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen), iPhone-Bearbeitungen (.AAE) und
                     # der Film eines Live-Fotos gehören zur Kopie dazu
@@ -560,15 +635,45 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         except RuntimeError as ex:  # z. B. kaputte XMP: die Kopie selbst ist trotzdem gut
                             fehler.append(f"{a.pfad}: kopiert, Tags aber nicht in die vorhandene XMP-Datei "
                                           f"geschrieben ({ex})")
+                    else:
+                        # schon vorhandene XMP (früherer Lauf oder z. B. Lightroom): auf den neuen Stand bringen,
+                        # vorher sichern, damit Rückgängig sie wiederherstellt
+                        sicherungs_ordner.mkdir(parents=True, exist_ok=True)
+                        sich = sicherungs_ordner / f"{n}.xmp"
+                        if shutil.which("exiftool"):
+                            shutil.copy2(xmp, sich)
+                            if exif is None:
+                                exif = _Exiftool()
+                            try:
+                                _einbetten(xmp, a, False, exif, schlagwoerter, ueberschreiben)
+                            except RuntimeError as ex:  # z. B. kaputte XMP: das Bild selbst ist trotzdem gut
+                                fehler.append(f"{a.pfad}: Tags nicht in die vorhandene XMP-Datei geschrieben ({ex})")
+                        elif _ist_eigene_xmp(xmp):
+                            shutil.copy2(xmp, sich)
+                            xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
+                        else:
+                            fehler.append(f"{a.pfad}: Neben dem Bild liegt schon eine XMP-Datei (z. B. von Lightroom). "
+                                          "Um Tags darin zu ergänzen, wird exiftool gebraucht.")
+                        if sich.exists() and xmp.read_bytes() != sich.read_bytes():
+                            schreibe({"op": "xmp_ergaenzt", "ziel": str(xmp), "sicherung": str(sich),
+                                      "stand": _stand(xmp)})
+                        else:
+                            sich.unlink(missing_ok=True)
                 elif art == "einbetten":
                     sicherung = modus != "kopieren"  # Kopien dürfen direkt geändert werden
-                    if sicherung and Path(str(neu) + "_original").exists() \
-                            and str(neu) + "_original" not in eigene_sicherungen:
-                        raise RuntimeError("Sicherung von einem früheren Lauf vorhanden, bitte erst prüfen")
+                    sich_vorher = Path(str(neu) + "_original").exists()
+                    if sicherung and sich_vorher and str(neu) + "_original" not in eigene_sicherungen:
+                        raise RuntimeError(f"Neben dem Bild liegt schon {neu.name}_original (Sicherung von exiftool, "
+                                           "z. B. nach einem abgebrochenen Lauf oder aus einem anderen Programm). "
+                                           "Bitte prüfen und die Datei löschen oder zurückbenennen, dann erneut "
+                                           "sortieren.")
                     # Eigene Sicherung eines früheren Laufs: exiftool lässt sie stehen, sie bleibt also
                     # das unveränderte Original, und Rückgängig stellt diesen Zustand wieder her.
                     if exif is None:
                         exif = _Exiftool()
+                    if sicherung:  # vorher eintragen: bricht der Lauf mitten im Schreiben ab, findet Rückgängig sie
+                        schreibe({"op": "einbetten_beginn", "ziel": str(neu), "sicherung": str(neu) + "_original",
+                                  "sicherung_vorher": sich_vorher, "bild_id": a.bild_id})
                     if not _einbetten(neu, a, sicherung, exif, schlagwoerter, ueberschreiben):
                         # nichts zu schreiben (vorhandene Beschreibung bleibt): Datei unverändert
                         if neu == a.pfad:
@@ -594,13 +699,22 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             prot.close()
         if exif is not None:
             exif.schliessen()
-    return {"zaehler": zaehler, "vorschau": vorschau, "fehler": fehler[:100],
+    return {"zaehler": zaehler, "vorschau": vorschau, "fehler": fehler[:100], "angehalten": angehalten,
             "protokoll": str(prot_datei) if prot_datei else None, "pfad_aenderungen": pfad_aenderungen}
 
 
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
-    eintraege = [json.loads(z) for z in protokoll.read_text("utf-8").splitlines() if z.strip()]
+    if not protokoll.exists():
+        raise FileNotFoundError(f"Die Protokolldatei gibt es nicht mehr: {protokoll}")
     ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
+    eintraege = []
+    for z in protokoll.read_text("utf-8", errors="replace").splitlines():
+        if z.strip():
+            try:
+                eintraege.append(json.loads(z))
+            except ValueError:  # z. B. letzte Zeile bei Stromausfall nur halb geschrieben
+                probleme.append(f"Unlesbare Zeile im Protokoll übersprungen: {z[:120]}")
+    eingebettet = {e.get("ziel") for e in eintraege if e.get("op") == "eingebettet"}
     # neuere Protokolle nennen die Ordner, die der Lauf angelegt hat: nur die werden (leer) entfernt
     angelegt = [Path(e["ziel"]) for e in eintraege if e.get("op") == "ordner"]
     nur_angelegte = any(e.get("op") == "start" and e.get("ordner_protokolliert") for e in eintraege)
@@ -608,7 +722,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
     staende = {}
     for e in eintraege:
-        if e.get("stand") and e["op"] in ("kopie", "sidecar", "stand"):
+        if e.get("stand") and e.get("op") in ("kopie", "sidecar", "stand"):
             staende[e["ziel"]] = e["stand"]
 
     def veraendert(ziel: Path) -> bool:
@@ -659,6 +773,28 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                     schritte.append(f"XMP löschen: {ziel}")
                     if echt:
                         ziel.unlink()
+            elif op == "xmp_ergaenzt":
+                sicherung = Path(e["sicherung"])
+                if not sicherung.exists():
+                    probleme.append(f"Übersprungen (Sicherung der XMP-Datei fehlt): {ziel}")
+                elif ziel.exists() and _stand(ziel) != e.get("stand"):
+                    probleme.append(f"Übersprungen (XMP-Datei seit dem Lauf verändert, bleibt erhalten): {ziel}")
+                else:
+                    schritte.append(f"XMP-Datei wiederherstellen: {ziel}")
+                    if echt:
+                        shutil.copy2(sicherung, ziel)
+                        sicherung.unlink()
+            elif op == "einbetten_beginn":
+                # Lauf brach mitten im Schreiben ab (kein "eingebettet" danach): Sicherung dieses Laufs zurück
+                sicherung = Path(e["sicherung"])
+                if e["ziel"] in eingebettet or not sicherung.exists():
+                    continue
+                if e.get("sicherung_vorher"):  # gehört zu einem früheren Lauf: dessen Rückgängig nutzt sie
+                    continue
+                schritte.append(f"Metadaten wiederherstellen (Lauf war abgebrochen): {ziel}")
+                if echt:
+                    sicherung.replace(ziel)
+                    pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
             elif op == "eingebettet":
                 sicherung = Path(e["sicherung"])
                 if sicherung.exists() and ziel.exists() and e.get("stand") and _stand(ziel) != e["stand"]:
@@ -694,5 +830,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                         o = o.parent
                 except OSError:
                     pass
+    if echt:
+        try:
+            protokoll.with_suffix(".sicherungen").rmdir()  # nur, wenn alle XMP-Sicherungen zurück sind
+        except OSError:
+            pass
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen}
