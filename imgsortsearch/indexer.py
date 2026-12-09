@@ -365,6 +365,8 @@ class Indexer:
         self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
+        # liefert einen Grund (Text), solange kein Lauf starten darf (z. B. Sortieren verschiebt gerade Dateien)
+        self.sperre = None
 
     # ---------------------------------------------------------- Steuerung
 
@@ -373,6 +375,8 @@ class Indexer:
         # starteten sonst zwei Läufe nebeneinander, die dieselben Bilder doppelt bearbeiten
         with self._start_lock:
             if self._thread and self._thread.is_alive():
+                return False
+            if self.sperre and self.sperre():
                 return False
             self._stop.clear()
             self.status["laeuft"] = True  # sofort, nicht erst wenn der Thread anläuft (Zurücksetzen prüft das)

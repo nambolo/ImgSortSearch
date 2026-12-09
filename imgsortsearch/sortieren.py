@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from .metadata import QUARANTAENE_KENNUNG
+
 RAW_ENDUNGEN = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"}
 _KEIN_FENSTER = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -275,6 +277,27 @@ def _sicher_kopieren(quelle, ziel, **_) -> str:
     return str(ziel)
 
 
+def ordner_anlegen(ordner: Path, schreibe) -> None:
+    """Ordner samt fehlender Elternordner anlegen und jeden neu angelegten protokollieren ("op": "ordner").
+    Rückgängig entfernt dann nur diese Ordner (wenn sie leer sind), nie einen, der vorher schon da war."""
+    neu = []
+    o = Path(ordner)
+    while not o.exists() and o.parent != o:
+        neu.append(o)
+        o = o.parent
+    Path(ordner).mkdir(parents=True, exist_ok=True)
+    for x in reversed(neu):
+        schreibe({"op": "ordner", "ziel": str(x)})
+
+
+MARKER = QUARANTAENE_KENNUNG  # liegt in jedem Quarantäne-Lauf: der Indexlauf lässt den Ordner aus
+
+
+def _leer(o: Path) -> bool:
+    """Leer bis auf die Quarantäne-Kennung."""
+    return all(x.name == MARKER for x in o.iterdir())
+
+
 def _verschieben(quelle: Path, ziel: Path) -> None:
     """shutil.move, über Laufwerke hinweg mit sicherem Kopieren (keine Teildatei unter dem Zielnamen)."""
     shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
@@ -345,6 +368,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             n += 1
             prot_datei = prot_datei.with_name(f"{prot_datei.stem.split('_')[0]}_{n}.jsonl")
         prot = open(prot_datei, "a", encoding="utf-8")
+        # neue Protokolle führen angelegte Ordner auf: Rückgängig räumt nur diese weg
+        prot.write(json.dumps({"op": "start", "ordner_protokolliert": True}) + "\n")
+        prot.flush()
         if protokoll_angelegt:
             protokoll_angelegt(str(prot_datei))
 
@@ -389,7 +415,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 zaehler["ok"] += 1
                 continue
             try:
-                neu.parent.mkdir(parents=True, exist_ok=True)
+                ordner_anlegen(neu.parent, schreibe)
                 def xmp_ziel(x: Path) -> Path:
                     return neu.with_name(neu.name + ".xmp") if x.name.lower().endswith(
                         a.pfad.name.lower() + ".xmp") else neu.with_suffix(x.suffix)
@@ -479,6 +505,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     eintraege = [json.loads(z) for z in protokoll.read_text("utf-8").splitlines() if z.strip()]
     ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
+    # neuere Protokolle nennen die Ordner, die der Lauf angelegt hat: nur die werden (leer) entfernt
+    angelegt = [Path(e["ziel"]) for e in eintraege if e.get("op") == "ordner"]
+    nur_angelegte = any(e.get("op") == "start" and e.get("ordner_protokolliert") for e in eintraege)
     fehlgeschlagen = 0
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
     staende = {}
@@ -491,7 +520,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
         return bool(soll) and _stand(ziel) != soll
 
     for e in reversed(eintraege):
-        op, ziel = e["op"], Path(e["ziel"])
+        op = e.get("op")
+        if op in ("start", "ordner") or "ziel" not in e:
+            continue
+        ziel = Path(e["ziel"])
         try:
             if op == "stand":
                 continue
@@ -513,7 +545,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                     schritte.append(f"Zurück: {ziel} -> {quelle}")
                     if echt:
                         quelle.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(ziel), str(quelle))
+                        _verschieben(ziel, quelle)  # über Laufwerke: nie eine halbe Datei am alten Platz
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(quelle)))
                     ordner.add(ziel.parent)
                 else:
@@ -546,9 +578,25 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
             fehlgeschlagen += 1
             probleme.append(f"Fehler {ziel}: {ex}")
     if echt:
-        for o in sorted(ordner, key=lambda p: len(p.parts), reverse=True):
-            while o.exists() and o.is_dir() and not any(o.iterdir()) and len(o.parts) > 2:
-                o.rmdir()
-                o = o.parent
+        # Leere Ordner wegräumen. Ein Fehler hier (Ordner im Explorer offen, keine Rechte) darf das Ergebnis
+        # nicht verschlucken: die Dateien sind schon zurück, der Index muss das erfahren.
+        if nur_angelegte:
+            kandidaten = sorted(set(angelegt), key=lambda p: len(p.parts), reverse=True)
+            for o in kandidaten:
+                try:
+                    if o.is_dir() and _leer(o):
+                        (o / MARKER).unlink(missing_ok=True)
+                        o.rmdir()
+                except OSError:
+                    pass
+        else:  # ältere Protokolle: wie früher nach oben, solange leer
+            for o in sorted(ordner, key=lambda p: len(p.parts), reverse=True):
+                try:
+                    while o.exists() and o.is_dir() and _leer(o) and len(o.parts) > 2:
+                        (o / MARKER).unlink(missing_ok=True)
+                        o.rmdir()
+                        o = o.parent
+                except OSError:
+                    pass
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen}
