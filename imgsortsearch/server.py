@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from . import dateipruefung, dubletten, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
+from . import dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
 from .version import programm_version
 from .datenbank import Datenbank
 from .drossel import Drossel
@@ -564,6 +564,79 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             "LEFT JOIN personen p ON p.id=g.person_id WHERE g.bild_id=? AND g.ignoriert=0", (bild_id,))]
         return d
 
+    # ------------------------------------------------------------ Alle Metadaten eines Bildes
+
+    meta_lock = threading.Lock()
+
+    def _meta_datei(bild_id: int) -> tuple[dict, Path]:
+        r = bild_oder_404(bild_id)
+        p = Path(r["pfad"])
+        if not p.is_file():
+            raise HTTPException(404, "Die Datei ist nicht mehr da.")
+        return r, p
+
+    def _exiftool() -> sortieren._Exiftool:
+        try:
+            return sortieren._Exiftool()
+        except RuntimeError:
+            raise HTTPException(400, "Dafür wird exiftool gebraucht (exiftool-nachladen.bat im Programmordner).")
+
+    @app.get("/api/bild/{bild_id}/metadaten")
+    def metadaten_lesen(bild_id: int):
+        _r, p = _meta_datei(bild_id)
+        exif = _exiftool()
+        try:
+            felder = metabearbeiten.felder(p, exif)
+        except RuntimeError as ex:
+            raise HTTPException(400, f"Metadaten nicht lesbar: {ex}")
+        finally:
+            exif.schliessen()
+        darf, grund = metabearbeiten.datei_schreibbar(p)
+        return {"felder": felder, "schreibbar": darf, "grund": grund, "name": p.name}
+
+    @app.post("/api/bild/{bild_id}/metadaten")
+    def metadaten_schreiben(bild_id: int, daten: dict = Body(...)):
+        r, p = _meta_datei(bild_id)
+        if not meta_lock.acquire(blocking=False):
+            raise HTTPException(409, "Es wird gerade schon gespeichert.")
+        try:
+            with z.sortier_lock:
+                _nicht_beim_sortieren()
+            exif = _exiftool()
+            try:
+                erg = metabearbeiten.schreiben(p, list(daten.get("aenderungen") or []), daten_ordner() / "protokolle",
+                                               bild_id, exif)
+                if erg["protokoll"]:
+                    with z.db.verbindung() as v:
+                        v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                                  (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
+                                   f"Metadaten bearbeitet: {p.name}"))
+                    _metadaten_nachtragen(r["id"], p)
+                felder = metabearbeiten.felder(p, exif)
+            except (ValueError, RuntimeError) as ex:
+                raise HTTPException(400, str(ex))
+            finally:
+                exif.schliessen()
+        finally:
+            meta_lock.release()
+        return {"felder": felder, "warnungen": erg["warnungen"], "gespeichert": bool(erg["protokoll"])}
+
+    def _metadaten_nachtragen(bild_id: int, p: Path) -> None:
+        """Datum, Kamera, GPS und Schlagwörter im Index neu lesen, ohne das Bild neu zu analysieren."""
+        try:
+            info = metadata.lies_metadaten([p])[0]
+            st = p.stat()
+        except Exception:
+            log.exception("Metadaten nach dem Bearbeiten nicht lesbar: %s", p)
+            return
+        with z.db.verbindung() as v:
+            v.execute("UPDATE bilder SET groesse=?, mtime=?, datum=?, datum_quelle=?, hersteller=?, modell=?, kamera=?, "
+                      "gps_lat=?, gps_lon=?, schlagwoerter=? WHERE id=?",
+                      (st.st_size, st.st_mtime, info.datum.isoformat(sep=" ") if info.datum else None,
+                       info.datum_quelle, info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
+                       ", ".join(info.schlagwoerter), bild_id))
+        z.db.suchtext_aktualisieren_viele([bild_id])
+
     def _bild_antwort(p: Path, request: Request):
         """Zwischengespeichertes Bild mit ETag; der Browser fragt jedes Mal kurz nach (no-cache)."""
         st = p.stat()
@@ -973,9 +1046,22 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ Sortieren
 
-    def _auftraege(nur: list[str] | None) -> list[sortieren.Auftrag]:
-        zeilen = z.db.abfrage(f"SELECT id, pfad, datum, kamera, tags, beschreibung, zusatz, {KAT} AS kategorie "
-                              "FROM bilder")
+    def _auftraege(nur: list[str] | None, s: dict | None = None,
+                   ids: list[int] | None = None) -> list[sortieren.Auftrag]:
+        """``s["beschreibung"]``: beste (ausführlich, sonst kurz) | kurz | keine. ``ids``: nur diese Bilder."""
+        wahl = (s or {}).get("beschreibung", "beste")
+        if ids is not None:
+            ids = [int(i) for i in ids][:100000]
+            zeilen = []
+            for start in range(0, len(ids), 500):
+                teil = ids[start:start + 500]
+                zeilen += z.db.abfrage(f"SELECT id, pfad, datum, kamera, tags, beschreibung, beschreibung_lang, "
+                                       f"zusatz, {KAT} AS kategorie FROM bilder "
+                                       f"WHERE id IN ({','.join('?' * len(teil))})", teil)
+            nur = None
+        else:
+            zeilen = z.db.abfrage(f"SELECT id, pfad, datum, kamera, tags, beschreibung, beschreibung_lang, zusatz, "
+                                  f"{KAT} AS kategorie FROM bilder")
         namen = {}
         for r in z.db.abfrage("SELECT g.bild_id, p.name FROM gesichter g JOIN personen p ON p.id=g.person_id "
                               "WHERE p.name IS NOT NULL"):
@@ -989,7 +1075,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 pfad=Path(r["pfad"]), kategorie=r["kategorie"],
                 datum=datetime.fromisoformat(r["datum"]) if r["datum"] else None, kamera=r["kamera"] or "",
                 tags=[t.strip() for t in (r["tags"] or "").split(",") if t.strip()],
-                personen=sorted(set(namen.get(r["id"], []))), beschreibung=r["beschreibung"] or "",
+                personen=sorted(set(namen.get(r["id"], []))),
+                beschreibung="" if wahl == "keine" else ((r["beschreibung_lang"] if wahl != "kurz" else "")
+                                                         or r["beschreibung"] or ""),
+                beschreibung_bekannt=[x for x in (r["beschreibung"], r["beschreibung_lang"]) if x],
                 bild_id=r["id"], zusatz=zusatz))
         return erg
 
@@ -997,7 +1086,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def sortieren_vorschau(daten: dict = Body(...)):
         s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
         try:
-            erg = sortieren.ausfuehren(_auftraege(daten.get("nur")), s, daten_ordner() / "protokolle", echt=False)
+            erg = sortieren.ausfuehren(_auftraege(daten.get("nur"), s, daten.get("ids")), s,
+                                       daten_ordner() / "protokolle", echt=False)
         except ValueError as ex:
             raise HTTPException(400, str(ex))
         return erg
@@ -1020,13 +1110,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.sortier_status.update(laeuft=True, fertig=0, gesamt=0, ergebnis=None)
         try:
             s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
-            z.e.aktualisieren({"sortieren": s})
-            auftraege = _auftraege(daten.get("nur"))
+            if daten.get("merken", True):  # "Beschreibung in die Datei" für markierte Bilder: nicht merken
+                z.e.aktualisieren({"sortieren": s})
+            auftraege = _auftraege(daten.get("nur"), s, daten.get("ids"))
         except BaseException:
             z.sortier_status["laeuft"] = False
             raise
         z.sortier_status.update(gesamt=len(auftraege))
-        beschreibung = f"{s['modus']}" + (", umbenannt" if s.get("umbenennen") else "")
+        beschreibung = _lauf_text(s)
         prot_id = []
 
         def angelegt(datei):
@@ -1047,8 +1138,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if prot_id:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
-                                  (f"{s['modus']}, {_dateien(erg['zaehler']['ok'])}"
-                                   + (", umbenannt" if s.get("umbenennen") else ""), prot_id[0]))
+                                  (_lauf_text(s, erg['zaehler']['ok']), prot_id[0]))
                 st["ergebnis"] = erg
             except Exception as ex:
                 log.exception("Sortieren fehlgeschlagen")
@@ -1063,6 +1153,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
         threading.Thread(target=lauf, daemon=True).start()
         return {"gestartet": True}
+
+    def _lauf_text(s: dict, n: int | None = None) -> str:
+        """Text für „Bisherige Läufe“."""
+        if s.get("modus") == "nur_taggen" and not s.get("umbenennen") and s.get("tags") != "keine" \
+                and s.get("schlagwoerter", True) is False:
+            text = "Beschreibungen geschrieben" + (" (XMP-Datei)" if s.get("tags") == "sidecar" else "")
+        else:
+            text = f"{s['modus']}"
+        return (text + (f", {_dateien(n)}" if n is not None else "")
+                + (", umbenannt" if s.get("umbenennen") else ""))
 
     def _pfade_aktualisieren(aenderungen):
         """(bild_id, alter Pfad, neuer Pfad). Das Bild wird über den alten Pfad gefunden, nicht über die
@@ -1150,6 +1250,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
+            if (r["beschreibung"] or "").startswith("Metadaten bearbeitet"):
+                # zurückgeholte Fassung: Datum, Kamera, GPS im Index wieder passend machen
+                for _i, _alt, pfad in erg["pfad_aenderungen"]:
+                    b = z.db.eins("SELECT id FROM bilder WHERE pfad=?", (pfad,))
+                    if b:
+                        _metadaten_nachtragen(b["id"], Path(pfad))
             # gelöschte Kopien, die im Index stehen (z. B. gerettete Kopien neben dem Original), austragen
             weg = []
             for start in range(0, len(erg["geloescht"]), 500):

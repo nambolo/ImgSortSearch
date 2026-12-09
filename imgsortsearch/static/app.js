@@ -140,6 +140,15 @@ async function status() {
       S.sortiertLaeuft = false;
       $("#s-balken-box").hidden = true;
       zeigeSortierErgebnis(s.sortieren.ergebnis, true);
+      const e = s.sortieren.ergebnis || {};
+      if (S.sortierAusAuswahl) {  // aus der Auswahlleiste gestartet: dort Bescheid geben
+        S.sortierAusAuswahl = false;
+        const z = e.zaehler || {};
+        toast((e.fehler || []).length && !z.ok ? `Fehler: ${e.fehler[0]}`
+          : `Beschreibung in ${(z.ok || 0).toLocaleString("de")} Datei(en) geschrieben`
+            + (z.unveraendert ? `, ${z.unveraendert} unverändert (keine Beschreibung oder schon eine vorhanden)` : "")
+            + ((e.fehler || []).length ? `, ${e.fehler.length} Fehler (siehe Sortieren)` : ""), !!(e.fehler || []).length);
+      }
       ladeProtokolle();
     }
     if (S.indexLief && !i.laeuft) { ladeFilter().catch(() => {}).then(() => { if (!S.bildSuche) suchen(false, true); }); }
@@ -605,6 +614,149 @@ async function bilderNachladen(ids) {
 $("#auswahl-auto").onclick = () => kategorieSetzen([...S.gewaehlt], null);
 $("#auswahl-weg").onclick = () => { S.gewaehlt.clear(); aktualisiereAuswahl(); };
 $("#auswahl-kopieren").onclick = () => kopieren();
+$("#auswahl-beschreibung").onclick = () => beschreibungInDatei([...S.gewaehlt]);
+
+/* Bildbeschreibungen der markierten Bilder in die Dateien schreiben (wie Sortieren „An Ort und Stelle“) */
+async function beschreibungInDatei(ids) {
+  if (!ids.length) return;
+  const w = await frage("Beschreibung in die Dateien schreiben",
+    `<p>Die Bildbeschreibung von ${ids.length.toLocaleString("de-DE")} Bild(ern) wird in die Metadaten geschrieben
+      (XMP, IPTC, EXIF). Windows-Explorer, Lightroom und Google Fotos zeigen sie dann an.</p>
+     <div class="optionen">
+       <label><input type="radio" name="bd-art" value="einbetten" checked><span><b>In die Bilddatei</b><small>Mit Sicherung (Datei_original), braucht exiftool</small></span></label>
+       <label><input type="radio" name="bd-art" value="sidecar"><span><b>Als XMP-Datei daneben</b><small>Das Bild bleibt unverändert</small></span></label>
+     </div>
+     <select id="bd-text"><option value="beste">Ausführliche Beschreibung, sonst die kurze</option><option value="kurz">Nur die kurze Beschreibung</option></select>
+     <label class="schalter"><input type="checkbox" id="bd-ueber"><span></span>Vorhandene Beschreibungen im Bild ersetzen</label>
+     <p class="hinweis">Lässt sich unter „Sortieren → Bisherige Läufe“ rückgängig machen.</p>`, "Schreiben");
+  if (w !== true) return;
+  const einst = { modus: "nur_taggen", umbenennen: false, schlagwoerter: false,
+    tags: $("input[name=bd-art]:checked").value, beschreibung: $("#bd-text").value,
+    beschreibung_ueberschreiben: $("#bd-ueber").checked };
+  try {
+    await api("/api/sortieren/ausfuehren", { json: { einstellungen: einst, ids, merken: false } });
+    S.sortiertLaeuft = true;
+    S.sortierAusAuswahl = true;
+    toast("Beschreibungen werden geschrieben …");
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ------------------------------------------------------------ Alle Metadaten eines Bildes */
+
+const M = { id: null, felder: [], geaendert: new Map(), neu: [], bild: null, schreibbar: false };
+
+async function metadatenZeigen(id, bild) {
+  Object.assign(M, { id, felder: [], geaendert: new Map(), neu: [], bild, schreibbar: false });
+  $("#meta-titel").textContent = `Metadaten: ${bild.name}`;
+  $("#meta-liste").innerHTML = `<div class="hinweis">Wird gelesen …</div>`;
+  $("#meta-hinweis").textContent = "";
+  $("#meta").hidden = false;
+  metaStand();
+  try {
+    const r = await api(`/api/bild/${id}/metadaten`);
+    if (M.id !== id) return;
+    M.felder = r.felder;
+    M.schreibbar = r.schreibbar;
+    $("#meta-hinweis").textContent = r.schreibbar ? "" : r.grund;
+    $("#meta-neu").hidden = $("#meta-beschreibung").hidden = !r.schreibbar;
+    metaZeichnen();
+  } catch (e) { $("#meta-liste").innerHTML = `<div class="hinweis">${esc(e.message)}</div>`; }
+}
+
+function metaWert(f) { return M.geaendert.has(f.schluessel) ? M.geaendert.get(f.schluessel) : f.wert; }
+
+function metaZeichnen() {
+  const q = $("#meta-filter").value.trim().toLowerCase();
+  const nur = $("#meta-nur-schreibbar").checked;
+  const alle = [...M.neu, ...M.felder];
+  const zeigen = alle.filter((f) => (!nur || f.schreibbar)
+    && (!q || `${f.schluessel} ${f.gruppe} ${metaWert(f)}`.toLowerCase().includes(q)));
+  const gruppen = new Map();
+  // Wichtiges zuerst: Beschreibungen/Schlagwörter (XMP, IPTC), Aufnahmedaten (EXIF), Dateiangaben zuletzt
+  const rang = (f) => (f.neu ? 0 : { XMP: 1, IPTC: 2, EXIF: 3, File: 8, Composite: 9 }[f.gruppe] ?? 5);
+  zeigen.sort((a, b) => rang(a) - rang(b));
+  zeigen.forEach((f) => { const g = f.neu ? "Neu" : `${f.gruppe}${f.bereich !== f.gruppe ? " · " + f.bereich : ""}`; if (!gruppen.has(g)) gruppen.set(g, []); gruppen.get(g).push(f); });
+  $("#meta-liste").innerHTML = zeigen.length ? [...gruppen].map(([g, fs]) => `<h4>${esc(g)}</h4>` + fs.map((f) => {
+    const i = alle.indexOf(f), wert = metaWert(f), lang = wert.length > 70;
+    const feld = f.schreibbar
+      ? (lang ? `<textarea data-i="${i}" rows="${Math.min(6, Math.ceil(wert.length / 70))}">${esc(wert)}</textarea>` : `<input data-i="${i}" value="${esc(wert)}">`)
+      : `<span class="meta-fest" title="${f.gruppe === "File" || f.gruppe === "Composite" ? "Dateiangabe bzw. berechnet" : "schreibgeschützt"}">${esc(wert)}</span>`;
+    return `<div class="meta-zeile ${M.geaendert.has(f.schluessel) ? "geaendert" : ""}"><label title="${esc(f.schluessel)}${f.liste ? " (Liste, Einträge mit Komma trennen)" : ""}">${esc(f.name)}${f.liste ? " ≡" : ""}</label>${feld}</div>`;
+  }).join("")).join("") : `<div class="hinweis">Keine passenden Felder.</div>`;
+  $$("#meta-liste [data-i]").forEach((el) => el.addEventListener("input", () => {
+    const f = alle[+el.dataset.i];
+    if (el.value === f.wert && !f.neu) M.geaendert.delete(f.schluessel); else M.geaendert.set(f.schluessel, el.value);
+    el.closest(".meta-zeile").classList.toggle("geaendert", M.geaendert.has(f.schluessel));
+    metaStand();
+  }));
+}
+
+function metaStand() {
+  const n = M.geaendert.size;
+  $("#meta-speichern").disabled = !n;
+  $("#meta-speichern").textContent = n ? `Speichern (${n})` : "Speichern";
+}
+
+function metaFeldSetzen(schluessel, wert) {
+  let f = [...M.neu, ...M.felder].find((x) => x.schluessel.toLowerCase() === schluessel.toLowerCase());
+  if (!f) {
+    const [bereich, name] = schluessel.split(":");
+    f = { schluessel, gruppe: "Neu", bereich, name: schluessel, wert: "", liste: /Subject|Keywords/i.test(name), schreibbar: true, neu: true };
+    M.neu.push(f);
+  }
+  M.geaendert.set(f.schluessel, wert);
+}
+
+$("#meta-beschreibung").onclick = () => {
+  const b = M.bild || {};
+  const text = b.beschreibung_lang || b.beschreibung;
+  if (!text) { toast("Für dieses Bild gibt es noch keine Beschreibung.", true); return; }
+  const endung = (b.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+  const felder = [".jpg", ".jpeg", ".tif", ".tiff"].includes(endung)
+    ? ["XMP-dc:Description", "IPTC:Caption-Abstract", "IFD0:ImageDescription", "IFD0:XPComment"]
+    : endung === ".gif" ? ["XMP-dc:Description"] : ["XMP-dc:Description", "IFD0:ImageDescription"];
+  felder.forEach((s) => metaFeldSetzen(s, text));
+  $("#meta-filter").value = "";
+  metaZeichnen();
+  metaStand();
+  toast("Eingetragen. Mit „Speichern“ in die Datei schreiben.");
+};
+
+$("#meta-neu-dazu").onclick = () => {
+  const name = $("#meta-neu-name").value.trim(), wert = $("#meta-neu-wert").value;
+  if (!/^[A-Za-z0-9-]+:[A-Za-z0-9_-]+$/.test(name)) { toast("Feldname bitte als Bereich:Name, z. B. XMP-dc:Title", true); return; }
+  metaFeldSetzen(name, wert);
+  $("#meta-neu-name").value = $("#meta-neu-wert").value = "";
+  metaZeichnen();
+  metaStand();
+};
+
+$("#meta-speichern").onclick = async () => {
+  const alle = [...M.neu, ...M.felder];
+  const aenderungen = [...M.geaendert].map(([schluessel, wert]) => ({ schluessel, wert, liste: !!(alle.find((f) => f.schluessel === schluessel) || {}).liste }));
+  const loeschen = aenderungen.filter((a) => !a.wert.trim()).length;
+  if (loeschen && !(await frage("Felder löschen?", `${loeschen} Feld(er) sind leer und werden aus der Datei gelöscht.`, "Speichern"))) return;
+  $("#meta-speichern").disabled = true;
+  try {
+    const r = await api(`/api/bild/${M.id}/metadaten`, { json: { aenderungen } });
+    M.felder = r.felder; M.geaendert.clear(); M.neu = [];
+    metaZeichnen();
+    metaStand();
+    toast(r.gespeichert ? "Gespeichert. Rückgängig unter „Sortieren → Bisherige Läufe“." + (r.warnungen.length ? ` Hinweis: ${r.warnungen.join("; ")}` : "")
+      : r.warnungen.join("; "), !!r.warnungen.length);
+    if (S.fokus === M.id) zeigeDetail(M.id);
+  } catch (e) { toast(e.message, true); metaStand(); }
+};
+
+async function metaSchliessen() {
+  if (M.geaendert.size && !(await frage("Änderungen verwerfen?", "Die geänderten Felder sind noch nicht gespeichert.", "Verwerfen"))) return;
+  M.id = null;
+  $("#meta").hidden = true;
+}
+$("#meta-zu").onclick = metaSchliessen;
+$("#meta-verwerfen").onclick = () => { M.geaendert.clear(); M.neu = []; metaZeichnen(); metaStand(); };
+$("#meta-filter").addEventListener("input", metaZeichnen);
+$("#meta-nur-schreibbar").addEventListener("change", metaZeichnen);
 
 async function kopieren(nur) {
   const ids = nur || (S.gewaehlt.size ? [...S.gewaehlt] : (S.fokus ? [S.fokus] : []));
@@ -628,7 +780,7 @@ async function zeigeDetail(id) {
         <img id="detail-img" src="/api/ansicht/${id}?kante=1600" alt="">${boxen}</div></div>
       <div class="detail-info">
         <div class="zeile zwischen"><h3>${esc(b.name)}</h3>
-          <div class="zeile"><button class="knopf leicht" id="d-aehnlich">Ähnliche</button><button class="knopf leicht" id="d-explorer">Im Explorer</button><button class="knopf" id="d-kopieren">Kopieren</button></div></div>
+          <div class="zeile"><button class="knopf leicht" id="d-aehnlich">Ähnliche</button><button class="knopf leicht" id="d-explorer">Im Explorer</button><button class="knopf leicht" id="d-meta" title="Alle Metadaten der Datei anzeigen und bearbeiten">Metadaten</button><button class="knopf" id="d-kopieren">Kopieren</button></div></div>
         <div class="kat-knoepfe">${S.kategorien.map((k) => `<button class="kat-knopf ${k === kat ? "aktiv" : ""}" data-kat="${esc(k)}" style="${k === kat ? `background:${farbe(k)}` : `border-color:${farbe(k)}`}">${esc(k)}</button>`).join("")}
           ${b.kategorie_manuell ? `<button class="kat-knopf" data-kat="">↺ automatisch</button>` : ""}</div>
         ${S.zusatz.length ? `<div class="kat-knoepfe">${S.zusatz.map((k) => {
@@ -657,6 +809,7 @@ async function zeigeDetail(id) {
     if ($("#d-ort")) $("#d-ort").onclick = () => ortFilter("ort:" + b.ort_stadt);
     $("#detail-img").onclick = () => { $("#vollbild-img").src = `/api/ansicht/${id}?kante=3000`; $("#vollbild").hidden = false; };
     $("#d-aehnlich").onclick = () => aehnlicheZeigen(id, b.name);
+    $("#d-meta").onclick = () => metadatenZeigen(id, b);
     $("#d-explorer").onclick = () => api(`/api/bilder/${id}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true));
     $("#d-kopieren").onclick = () => kopieren([id]);  // nur dieses Bild, die Auswahl in der Liste bleibt
     $$(".detail-info .kat-knopf[data-kat]").forEach((k) => k.onclick = () => kategorieSetzen([id], k.dataset.kat || null));
@@ -748,9 +901,10 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("#vollbild").hidden) { $("#vollbild").hidden = true; return; }
     if (!$("#dialog").hidden) { $("#dialog-nein").click(); return; }
+    if (!$("#meta").hidden) { metaSchliessen(); return; }
   }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
-  if (!$("#vollbild").hidden || !$("#dialog").hidden) return;  // nichts darunter verändern
+  if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
   const imFeld = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
   if (imFeld) return;
   if (e.key === "Escape" && S.gewaehlt.size) { S.gewaehlt.clear(); aktualisiereAuswahl(); return; }  // wie ✕ in der Auswahlleiste
@@ -1137,6 +1291,8 @@ function sortierEinstellungen() {
   return {
     modus: $("input[name=modus]:checked").value, ziel: $("#s-ziel").value.trim(), ordner: $("#s-ordner").value,
     umbenennen: $("#s-umbenennen").checked, name: $("#s-name").value, tags: $("#s-tags").value,
+    schlagwoerter: $("#s-schlagwoerter").checked, beschreibung: $("#s-beschreibung").value,
+    beschreibung_ueberschreiben: $("#s-beschr-ueber").checked,
   };
 }
 function sortierNur() {
@@ -1150,9 +1306,11 @@ function sortierFelder() {
   const modus = $("input[name=modus]:checked").value;
   $("#s-ziel-feld").hidden = $("#s-ordner-feld").hidden = modus === "nur_taggen";
   $("#s-name-feld").hidden = !$("#s-umbenennen").checked;
+  $("#s-inhalt-feld").hidden = $("#s-tags").value === "keine";
+  $("#s-ueber-feld").hidden = $("#s-beschreibung").value === "keine";
 }
 $$("input[name=modus]").forEach((r) => r.onchange = sortierFelder);
-$("#s-umbenennen").onchange = sortierFelder;
+["#s-umbenennen", "#s-tags", "#s-beschreibung"].forEach((s) => $(s).addEventListener("change", sortierFelder));
 
 let sortierFormular = false;  // schon ausgefüllt: Eingaben beim Wechsel der Ansicht behalten
 async function ladeSortieren() {
@@ -1165,6 +1323,9 @@ async function ladeSortieren() {
   $("#s-umbenennen").checked = !!s.umbenennen;
   $("#s-name").value = s.name;
   $("#s-tags").value = s.tags;
+  $("#s-schlagwoerter").checked = s.schlagwoerter !== false;
+  $("#s-beschreibung").value = s.beschreibung || "beste";
+  $("#s-beschr-ueber").checked = !!s.beschreibung_ueberschreiben;
   sortierNurZeichnen();
   sortierFelder();
   ladeProtokolle();
