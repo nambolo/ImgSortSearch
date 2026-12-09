@@ -490,8 +490,7 @@ def retten(pfad: Path) -> dict:
             vorschau = eingebettete_vorschau(d)
             if vorschau:
                 ziel = _freier_name(pfad.parent, f"{pfad.stem}_vorschau", ".jpg")
-                with open(ziel, "xb") as f:
-                    f.write(vorschau)
+                _neu_schreiben(ziel, vorschau)
                 _zeit_uebernehmen(pfad, ziel)
                 with Image.open(io.BytesIO(vorschau)) as t:
                     return {"ziel": str(ziel), "art": "vorschau", "breite": t.width, "hoehe": t.height}
@@ -525,10 +524,21 @@ def retten(pfad: Path) -> dict:
     ziel = _freier_name(pfad.parent, f"{pfad.stem}_repariert", endung)
     puffer = io.BytesIO()
     img.save(puffer, "JPEG" if endung == ".jpg" else "PNG", **kw)
-    with open(ziel, "xb") as f:  # nie eine vorhandene Datei überschreiben
-        f.write(puffer.getvalue())
+    _neu_schreiben(ziel, puffer.getvalue())
     _zeit_uebernehmen(pfad, ziel)
     return {"ziel": str(ziel), "art": art, "breite": img.width, "hoehe": img.height}
+
+
+def _neu_schreiben(ziel: Path, daten: bytes) -> None:
+    """Neue Datei anlegen (nie eine vorhandene überschreiben). Scheitert das Schreiben (Platte voll,
+    Laufwerk weg), bleibt keine halbe Datei liegen, die später wie eine gerettete aussähe."""
+    with open(ziel, "xb") as f:
+        try:
+            f.write(daten)
+        except BaseException:
+            f.close()
+            ziel.unlink(missing_ok=True)
+            raise
 
 
 def _zeit_uebernehmen(quelle: Path, ziel: Path) -> None:

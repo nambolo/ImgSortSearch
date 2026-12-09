@@ -58,6 +58,9 @@ def finde_bilder(quelle: Path, videos: bool = False) -> list[Path]:
     return [p for p, _, _ in finde_bilder_mit_stat(quelle, videos)]
 
 
+QUARANTAENE_KENNUNG = ".imgsortsearch-quarantaene"
+
+
 def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
                           unlesbar: list[str] | None = None) -> list[tuple[Path, int, float]]:
     """Wie ``finde_bilder``, liefert aber gleich Größe und Änderungszeit mit: (Pfad, Größe, mtime).
@@ -78,6 +81,8 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
             if unlesbar is not None:
                 unlesbar.append(ordner)
             continue
+        if any(d.name == QUARANTAENE_KENNUNG for d in eintraege):
+            continue  # von ImgSortSearch aussortiert (Quarantäne-Lauf), auch nach einem Ordnerwechsel
         for d in eintraege:
             name = d.name
             try:

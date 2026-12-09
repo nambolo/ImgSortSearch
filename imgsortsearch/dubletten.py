@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +26,7 @@ from PIL import Image
 from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
-from .sortieren import _hash, _sidecars
+from .sortieren import MARKER, _hash, _sidecars, _verschieben, ordner_anlegen
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -392,10 +391,12 @@ def _quarantaene_ziel(quarantaene: Path, lauf: str, pfad: Path) -> Path:
 
 
 def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: str, quarantaene: Path,
-               protokoll_ordner: Path, name: str = "dubletten") -> dict:
+               protokoll_ordner: Path, name: str = "dubletten", protokoll_angelegt=None) -> dict:
     """Dateien in Quarantäne oder Papierkorb legen. Ein Bild, das zum Behalten markiert ist,
     wird nie angefasst. Liefert Protokolldatei, verschobene Bild-ids und Fehler.
-    ``name``: Anfang des Protokollnamens; bei anderen als Dubletten auch Anfang des Quarantäne-Unterordners."""
+    ``name``: Anfang des Protokollnamens; bei anderen als Dubletten auch Anfang des Quarantäne-Unterordners.
+    ``protokoll_angelegt(datei)``: gleich zu Beginn, damit auch ein abgebrochener Lauf (Fenster zu) unter den
+    bisherigen Läufen steht und sich rückgängig machen lässt."""
     if art not in ("quarantaene", "papierkorb"):
         raise ValueError("Unbekanntes Ziel")
     if art == "papierkorb" and not papierkorb.verfuegbar():
@@ -429,11 +430,16 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
         lauf = f"{basis}_{n}"
     prot_datei = protokoll_ordner / prot_name(lauf)
     erledigt, fehler, bytes_ = [], [], 0
+    lauf_ordner = quarantaene / lauf
     with open(prot_datei, "a", encoding="utf-8") as prot:
         def schreibe(e):
             e["zeit"] = datetime.now().isoformat(timespec="seconds")
             prot.write(json.dumps(e, ensure_ascii=False) + "\n")
             prot.flush()
+
+        schreibe({"op": "start", "ordner_protokolliert": True})
+        if protokoll_angelegt:
+            protokoll_angelegt(str(prot_datei))
 
         for i in weg_ids:
             p = pfade.get(i)
@@ -463,8 +469,13 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                     while ziel.exists():  # nie eine Datei in der Quarantäne überschreiben
                         k += 1
                         ziel = _quarantaene_ziel(quarantaene, lauf, p.with_name(f"{p.stem}_{k}{p.suffix}"))
-                    ziel.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(p), str(ziel))
+                    if not lauf_ordner.exists():
+                        ordner_anlegen(lauf_ordner, schreibe)
+                        # Kennung: auch nach einem Wechsel des Quarantäne-Ordners liest der Indexlauf
+                        # die aussortierten Dateien nicht wieder ein (z. B. Quarantäne in einem Bilder-Ordner)
+                        (lauf_ordner / MARKER).write_text("Von ImgSortSearch aussortiert.\n", encoding="utf-8")
+                    ordner_anlegen(ziel.parent, schreibe)
+                    _verschieben(p, ziel)  # über Laufwerke: nie eine halbe Datei unter dem Zielnamen
                     schreibe({"op": "verschoben", "quelle": str(p), "ziel": str(ziel)})
                     erledigt.append(i)
                     bytes_ += groesse
@@ -475,7 +486,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                             fehler.append(f"XMP-Datei bleibt liegen (Name in der Quarantäne belegt): {x}")
                             continue
                         try:
-                            shutil.move(str(x), str(x_ziel))
+                            _verschieben(x, x_ziel)
                             schreibe({"op": "verschoben", "quelle": str(x), "ziel": str(x_ziel)})
                         except OSError as ex:
                             fehler.append(f"{x}: {ex}")
