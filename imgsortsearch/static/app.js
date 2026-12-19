@@ -1423,20 +1423,43 @@ async function ladeProtokolle() {
       if (!ok) return;
       b.disabled = true;  // kein doppelter Klick während des Laufs
       const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" });
-      toast("Rückgängig gemacht");
+      toast(erg.fehlgeschlagen ? "Nur teilweise rückgängig gemacht" : "Rückgängig gemacht", !!erg.fehlgeschlagen);
+      if (erg.fehlgeschlagen) {
+        // z. B. Datei in einem anderen Programm offen oder Laufwerk abgezogen: der Lauf bleibt offen
+        const fehler = (erg.probleme || []).filter((t) => t.startsWith("Fehler "));
+        mitteilung("Nicht alles ließ sich zurücklegen",
+          `${erg.fehlgeschlagen.toLocaleString("de")} ${erg.fehlgeschlagen === 1 ? "Schritt ist" : "Schritte sind"} gescheitert:<br>`
+          + fehler.slice(0, 10).map(esc).join("<br>")
+          + "<br><br>Der Lauf bleibt in der Liste. Ist das Problem behoben (Programm geschlossen, Laufwerk wieder da), "
+          + "holt ein zweiter Klick auf „Rückgängig“ den Rest zurück.");
+      }
       if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "") || erg.nicht_im_index) {
         // aussortierte Bilder wurden aus dem Index genommen: zurückgelegt nimmt der Index sie wieder auf
         await api("/api/index/start", { method: "POST" }).catch(() => {});
-        toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
+        if (!erg.fehlgeschlagen) toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
         status();
       }
       ladeProtokolle();
-      suchen();
+      // eine Suche per Foto nicht verwerfen, sondern mit den zurückgelegten Bildern neu stellen
+      if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
+      else suchen(false, true);
     } catch (e) { b.disabled = false; toast(e.message, true); }
   });
 }
 
 /* ------------------------------------------------------------ Dubletten */
+
+// aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
+// Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
+function ergebnisOhne(ids) {
+  if (S.bildSuche) {
+    const weg = new Set(ids);
+    S.bilder = S.bilder.filter((b) => !weg.has(b.id));
+    S.gesamt = S.bilder.length;
+    weg.forEach((i) => S.gewaehlt.delete(i));
+    zeichneErgebnis();
+  } else suchen(false, true);
+}
 
 // anzeigen: Gruppen erst nach Klick auf „Ergebnis anzeigen“ laden (bei zehntausenden Gruppen dauert das)
 const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false };
@@ -1761,14 +1784,7 @@ async function dubBereinigen(gruppen, teil = false) {
       $("#d-filter").value = "";
       zeichneDubletten();
     }
-    // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet
-    if (S.bildSuche) {
-      const weg = new Set(r.erledigt);
-      S.bilder = S.bilder.filter((b) => !weg.has(b.id));
-      S.gesamt = S.bilder.length;
-      weg.forEach((i) => S.gewaehlt.delete(i));
-      zeichneErgebnis();
-    } else suchen(false, true);
+    ergebnisOhne(r.erledigt);
     status();
   } catch (e) { toast(e.message, true); }
 }
@@ -1857,7 +1873,8 @@ function kaputtAngezeigt() {
     && (!such || x.pfad.toLowerCase().includes(such)));
 }
 
-function kaputtRettbar(x) { return x.rettung && ["teilweise", "vorschau", "versuch"].includes(x.rettung.art); }
+// schon gerettet (Kopie liegt noch daneben): nicht erneut anbieten
+function kaputtRettbar(x) { return !x.gerettet && x.rettung && ["teilweise", "vorschau", "versuch"].includes(x.rettung.art); }
 
 function rettungText(r) {
   if (!r) return "";
@@ -1883,6 +1900,7 @@ function zeichneKaputt() {
         <span class="hinweis">${groesseText(x.groesse)}${x.datum ? ` · ${esc(datumText(x.datum))}` : ""}${x.kamera ? ` · ${esc(x.kamera)}` : ""} · ${K_TEXT[x.modus] || ""} geprüft</span>
         ${x.detail ? `<span class="hinweis" title="${esc(x.detail)}">${esc(x.detail.slice(0, 140))}</span>` : ""}
         <span>${esc(x.schwere === "beschaedigt" ? "Lässt sich öffnen, zeigt aber vermutlich Fehler. Am besten selbst ansehen (Ordner öffnen) und entscheiden." : rettungText(x.rettung))}</span>
+        ${x.gerettet ? `<span class="gut" title="${esc(x.gerettet)}">✓ Schon gerettet als ${esc(x.gerettet.split(/[\\/]/).pop())}</span>` : ""}
         <div class="k-knoepfe">${kaputtRettbar(x) ? `<button class="knopf leicht" data-retten="${x.id}">Retten (Kopie)</button>` : ""}
           <button class="knopf leicht" data-explorer="${x.id}">Ordner öffnen</button></div></div>
       <div class="k-ersatz">${e ? `<div class="k-bild" data-gross="${e.id}"><img src="/api/vorschau/${e.id}" loading="lazy" alt=""></div>
@@ -1902,7 +1920,9 @@ function zeichneKaputt() {
   // Retten geht nur bei Dateien, von denen noch etwas lesbar ist
   const rettbar = kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))).length;
   $("#k-retten").disabled = !rettbar;
-  $("#k-retten").title = n && !rettbar ? "Von den gewählten Dateien ist nichts mehr lesbar" : "";
+  const gerettet = kaputtGewaehlt().some((i) => KD.dateien.find((x) => x.id === i)?.gerettet);
+  $("#k-retten").title = n && !rettbar ? (gerettet ? "Die gewählten Dateien sind schon gerettet oder nicht mehr lesbar"
+    : "Von den gewählten Dateien ist nichts mehr lesbar") : "";
 }
 
 function kaputtGewaehlt() { const ids = new Set(kaputtAngezeigt().map((x) => x.id)); return [...KD.wahl].filter((i) => ids.has(i)); }
@@ -1949,7 +1969,7 @@ async function kaputtRetten(ids) {
       + r.gerettet.slice(0, 10).map((g) => `<span class="hinweis">${esc(g.ziel)}</span>`).join("<br>")
       + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`);
   } catch (e) { toast(e.message, true); }
-  finally { kaputtRettenLaeuft = false; zeichneKaputt(); }
+  finally { kaputtRettenLaeuft = false; await ladeKaputt().catch(() => zeichneKaputt()); }
 }
 
 $("#k-retten").onclick = () => kaputtRetten(kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))))
@@ -1967,7 +1987,7 @@ $("#k-aussortieren").onclick = async () => {
   const quarantaene = $("#k-quarantaene").value.trim();
   const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
   const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
-  const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;
+  const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;  // gerettete zählen nicht
   const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const ok = await frage(`${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei" : "Dateien"} aussortieren?`,
     `<b>${ids.length.toLocaleString("de")}</b> ${ids.length === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${ids.length === 1 ? "wird" : "werden"} ${ort}`
@@ -1982,7 +2002,7 @@ $("#k-aussortieren").onclick = async () => {
     if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
-    suchen(false, true);
+    ergebnisOhne(r.erledigt);
     status();
   } catch (e) { toast(e.message, true); }
 };
@@ -2169,7 +2189,13 @@ async function quellenSpeichern() {
     const fehlt = quellen.filter((q) => S.quellenFehlen.includes(q));
     if (fehlt.length) toast(`Ordner nicht gefunden: ${fehlt.join(", ")}`, true); else toast("Bilder-Ordner gespeichert");
   }
-  catch (e) { toast(e.message, true); }
+  catch (e) {
+    // abgelehnt (z. B. liegt in der Quarantäne): nicht in der Liste stehen lassen, sonst scheiterte
+    // danach auch jedes „Speichern“ der übrigen Einstellungen an diesem Ordner
+    quellen = [...S.einst.quellen];
+    zeichneQuellen();
+    toast(e.message, true);
+  }
 }
 function quelleHinzufuegen() {
   const p = $("#e-quelle-neu").value.trim();
