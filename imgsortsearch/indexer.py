@@ -304,9 +304,14 @@ def lade_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle, laden: bool 
     return Themen(themen, vek) if vek is not None else None
 
 
-def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> int:
-    """Wendet Themen, Arbeitszeit und Regeln auf alle Bilder an (ohne neue Analyse)."""
+def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None = None) -> int:
+    """Wendet Themen, Arbeitszeit und Regeln auf alle Bilder an (ohne neue Analyse).
+    ``nur``: nur diese Bilder (z. B. nachdem ihr Datum im Metadaten-Editor geändert wurde)."""
     ids, mat = db.clip_matrix()
+    if nur is not None:
+        nur = sorted({int(i) for i in nur})
+        maske = np.isin(ids, np.array(nur, dtype=np.int64))
+        ids, mat = ids[maske], mat[maske]
     themen = lade_themen(db, e, modelle_, laden=False)
     if themen is None and len(ids) and e["themen"]:
         # Themen-Vektoren fehlen im Zwischenspeicher (neue Themen, anderes Modell):
@@ -315,8 +320,15 @@ def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> in
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None
-    zeilen = db.abfrage("SELECT id, pfad, datum, datum_quelle, hersteller, modell, gps_lat, gps_lon, "
-                        "anzahl_gesichter, suchtext, tags, zusatz_auto FROM bilder")
+    spalten = ("SELECT id, pfad, datum, datum_quelle, hersteller, modell, gps_lat, gps_lon, "
+               "anzahl_gesichter, suchtext, tags, zusatz_auto FROM bilder")
+    if nur is None:
+        zeilen = db.abfrage(spalten)
+    else:
+        zeilen = []
+        for start in range(0, len(nur), 500):
+            teil = nur[start:start + 500]
+            zeilen += db.abfrage(f"{spalten} WHERE id IN ({','.join('?' * len(teil))})", teil)
     zusatz = zusatz_kategorien(e.werte)
     # Themen, die auf eine Zusatzkategorie zeigen, vergeben sie automatisch (zusätzlich zur Hauptkategorie)
     thema_zusatz = {t["name"]: t["kategorie"] for t in e["themen"] if t.get("kategorie") in zusatz}
@@ -346,7 +358,7 @@ def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> in
         v.executemany("UPDATE bilder SET kategorie_auto=?, sicherheit=?, gruende=?, tags=?, zusatz_auto=? "
                       "WHERE id=?", updates)
     db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
-    db.zusatz_aktualisieren(zusatz)
+    db.zusatz_aktualisieren(zusatz, nur)
     return len(updates)
 
 

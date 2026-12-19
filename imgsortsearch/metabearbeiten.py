@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -114,22 +115,50 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
     if sicherung.exists() and str(sicherung) not in sortieren._eigene_sicherungen(protokoll_ordner):
         raise ValueError(f"Neben dem Bild liegt schon eine Sicherung ({sicherung.name}), die nicht von "
                          f"ImgSortSearch stammt. Bitte erst prüfen und ggf. entfernen.")
+    protokoll_ordner.mkdir(parents=True, exist_ok=True)
+    datei = sortieren.neue_protokolldatei(protokoll_ordner)
+    eigene = None
+    if sicherung.exists():
+        # Die Sicherung neben dem Bild gehört zu einer früheren Änderung (exiftool lässt sie stehen). Ohne
+        # eigene Sicherung nahm das Rückgängig dieser Änderung auch alle früheren zurück, und deren
+        # Rückgängig tat danach nichts mehr. Deshalb den jetzigen Stand im Protokollordner sichern.
+        eigene = datei.with_suffix(".sicherungen") / f"1{pfad.suffix}"
+        eigene.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pfad, eigene)
+        args = ["-overwrite_original"] + args
     sicherung_neu = not sicherung.exists()
-    meldung = exif.befehl(args)
+
+    def aufraeumen():
+        if eigene is not None:
+            eigene.unlink(missing_ok=True)
+            try:
+                eigene.parent.rmdir()
+            except OSError:
+                pass
+
+    try:
+        meldung = exif.befehl(args)
+    except BaseException:
+        aufraeumen()
+        raise
     warnungen = [z.split(":", 1)[-1].strip() for z in meldung.splitlines()
                  if z.startswith("Warning") and "[minor]" not in z.lower()]
     if "Error" in meldung or ("updated" not in meldung and "unchanged" not in meldung):
+        aufraeumen()
         raise ValueError(" ".join(meldung.split()) or "exiftool: keine Rückmeldung")
     m = re.search(r"(\d+) image files? updated", meldung)
-    if sicherung_neu and sicherung.exists() and m and int(m.group(1)) and sortieren._gleich(pfad, sicherung):
-        sicherung.unlink()  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
-        m = None
-    if not (m and int(m.group(1))) or not sicherung.exists():
+    geaendert = bool(m and int(m.group(1)))
+    vorher = eigene if eigene is not None else sicherung
+    if geaendert and vorher.exists() and (eigene is not None or sicherung_neu) and sortieren._gleich(pfad, vorher):
+        geaendert = False  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
+        if eigene is None:
+            sicherung.unlink()
+    if not geaendert or not vorher.exists():
+        aufraeumen()
         return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
-    protokoll_ordner.mkdir(parents=True, exist_ok=True)
-    datei = sortieren.neue_protokolldatei(protokoll_ordner)
-    eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(sicherung),
-               "sicherung_stand": sortieren._stand(sicherung), "bild_id": bild_id, "stand": sortieren._stand(pfad),
+    eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(vorher),
+               "sicherung_stand": sortieren._stand(vorher), "bild_id": bild_id, "stand": sortieren._stand(pfad),
+               "pruefsumme": sortieren._hash(pfad),
                "zeit": datetime.now().isoformat(timespec="seconds")}
     with open(datei, "a", encoding="utf-8") as f:
         f.write(json.dumps(eintrag, ensure_ascii=False) + "\n")
