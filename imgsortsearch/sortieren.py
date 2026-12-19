@@ -74,6 +74,16 @@ def ziel_relativ(a: Auftrag, s: dict) -> Path:
     return Path(*[_sauber(t) for t in ordner.replace("\\", "/").split("/") if t.strip()]) / name
 
 
+def _liegt_in(pfad: Path, ordner: Path | None) -> bool:
+    """Liegt ``pfad`` in ``ordner`` (oder einem Unterordner)? Unter Windows ohne Rücksicht auf Groß-/Kleinschreibung."""
+    if ordner is None:
+        return False
+    def norm(p):
+        return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+    o = norm(ordner)
+    return norm(pfad).startswith(o + os.sep)
+
+
 def _hash(p: Path) -> str:
     h = hashlib.sha1()
     with open(p, "rb") as f:
@@ -427,8 +437,37 @@ def _leer(o: Path) -> bool:
 
 
 def _verschieben(quelle: Path, ziel: Path) -> None:
-    """shutil.move, über Laufwerke hinweg mit sicherem Kopieren (keine Teildatei unter dem Zielnamen)."""
-    shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
+    """Datei verschieben, über Laufwerke hinweg mit sicherem Kopieren (keine Teildatei unter dem Zielnamen).
+    Lässt sich das Original nach dem Kopieren nicht löschen (z. B. in einem Bildbetrachter geöffnet), wird die
+    Kopie wieder entfernt: sonst läge das Bild doppelt da, und weil der Schritt nicht im Protokoll steht,
+    räumte auch Rückgängig die Kopie nie weg (shutil.move ließ sie liegen)."""
+    quelle, ziel = Path(quelle), Path(ziel)
+    if ziel.exists() and not _selbe_datei(quelle, ziel):
+        raise FileExistsError(f"Ziel ist schon belegt: {ziel}")  # nie überschreiben (rename tut es unter Linux)
+    try:
+        os.rename(quelle, ziel)
+        return
+    except OSError:
+        if not quelle.exists():
+            raise
+    # anderes Laufwerk (oder Umbenennen gescheitert): kopieren, dann Original löschen
+    _sicher_kopieren(quelle, ziel)
+    try:
+        os.unlink(quelle)
+    except OSError:
+        try:
+            os.unlink(ziel)
+        except OSError:
+            pass
+        raise
+
+
+def _selbe_datei(a: Path, b: Path) -> bool:
+    """Zwei Schreibweisen derselben Datei (unter Windows z. B. nur Groß-/Kleinschreibung anders)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _zurueckholen(sicherung: Path, ziel: Path) -> None:
@@ -583,6 +622,12 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 zaehler["fehlt"] += 1
                 continue
             rel = ziel_relativ(a, s)  # ungültige Vorlage: betrifft alle Bilder, der Lauf endet mit Meldung
+            if modus == "kopieren" and _liegt_in(a.pfad, ziel):
+                # Zielordner liegt in einem Bilder-Ordner: seine Kopien stehen selbst im Index. Sie nicht noch
+                # einmal kopieren (sonst "Ziel inzwischen belegt" für jede Kopie oder Kopien von Kopien)
+                zaehler["duplikat"] += 1
+                vorschau.append({"von": str(a.pfad), "nach": str(a.pfad), "art": "duplikat"})
+                continue
             soll = (a.pfad.parent / rel) if modus == "nur_taggen" else (ziel / rel)
             try:
                 neu, duplikat = _freier_pfad(soll, a.pfad, belegt, frueher_kopiert)

@@ -14,6 +14,12 @@ $Umg      = Join-Path $Root "umgebung"
 $RepoUrl  = "https://github.com/nambolo/ImgSortSearch.git"
 $Branch   = "main"
 $MinGitVersion = "2.54.0"
+# Ordner auf einer externen Platte (exFAT/FAT32) oder von einem anderen Windows-Benutzer angelegt: git verweigert
+# dann jeden Befehl ("detected dubious ownership"), und das Update meldete faelschlich "Internet?". Diesem
+# Programmordner vertrauen wir; die Einstellung gilt nur fuer die git-Aufrufe dieses Skripts.
+$env:GIT_CONFIG_COUNT   = "1"
+$env:GIT_CONFIG_KEY_0   = "safe.directory"
+$env:GIT_CONFIG_VALUE_0 = "*"
 
 function Schritt($text) { Write-Host ""; Write-Host "==> $text" -ForegroundColor Cyan }
 # Ausgabe eines Befehls immer als Text ("" statt $null, wenn er nichts ausgibt).
@@ -32,7 +38,7 @@ function Ende($code) {
     exit $code
 }
 
-Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-08)" -ForegroundColor DarkGray
+Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-19)" -ForegroundColor DarkGray
 try {
     # Laeuft das Programm noch? Dann koennen Dateien nicht sauber ersetzt werden.
     $py = Join-Path $Umg "venv\Scripts"

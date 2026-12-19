@@ -404,9 +404,11 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     weg_ids = [i for i in dict.fromkeys(int(x) for x in weg_ids) if i not in behalten_ids]
     if not weg_ids:
         raise ValueError("Keine Dateien zum Aussortieren gewählt.")
-    platz = ",".join("?" * len(weg_ids))
-    pfade = {r["id"]: Path(r["pfad"]) for r in db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({platz})",
-                                                          weg_ids)}
+    pfade = {}
+    for a in range(0, len(weg_ids), 900):  # in Blöcken: SQLite unter Windows nimmt höchstens 32766 Werte je Abfrage
+        teil = weg_ids[a:a + 900]
+        pfade.update({r["id"]: Path(r["pfad"]) for r in db.abfrage(
+            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)})
     # Dieselbe Datei über zwei Wege im Index (Verknüpfung, Junction, zweimal eingetragener Ordner):
     # die "Kopie" ist in Wahrheit das behaltene Bild selbst und darf nicht weg
     behalten_dateien = set()

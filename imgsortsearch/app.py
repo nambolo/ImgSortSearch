@@ -180,8 +180,18 @@ def _nur_alter_internet_explorer() -> bool:
         return False
 
 
-def _beenden(zustand, server, t) -> int:
+def _beenden(zustand, server, t, warten: float = 60.0) -> int:
+    """Fenster zu: laufende Arbeiten anhalten. Sortieren und Aussortieren machen die aktuelle Datei noch fertig,
+    sonst bräche das Programmende mitten im Kopieren oder Verschieben ab (halbe Zwischendatei im Ziel, oder ein
+    Bild läge doppelt da, ohne dass Rückgängig davon weiß)."""
     zustand.indexer.stoppen()
+    zustand.sortier_stop.set()
+    zustand.dubletten_stop.set()
+    zustand.pruef_stop.set()
+    ende = time.monotonic() + warten
+    while time.monotonic() < ende and (zustand.sortier_status.get("laeuft") or zustand.aussortieren_lock.locked()):
+        time.sleep(0.1)
+    zustand.indexer.stoppen()  # nach dem Sortieren startet womöglich ein Indexlauf (neues Modell): auch anhalten
     server.should_exit = True
     t.join(timeout=5)
     return 0
