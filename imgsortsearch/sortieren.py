@@ -5,6 +5,7 @@ ein Lauf vollständig zurücknehmen. Originale werden nie gelöscht.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -430,6 +431,24 @@ def _verschieben(quelle: Path, ziel: Path) -> None:
     shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
 
 
+def _zurueckholen(sicherung: Path, ziel: Path) -> None:
+    """Sicherung an die Stelle der Datei setzen. Liegt sie auf einem anderen Laufwerk (Zwischensicherung des
+    Metadaten-Editors beim Protokoll), erst daneben kopieren und dann in einem Schritt ersetzen."""
+    try:
+        sicherung.replace(ziel)
+        return
+    except OSError as ex:
+        if ex.errno != errno.EXDEV:
+            raise
+    tmp = ziel.with_name(ziel.name + ".imgsortsearch-zurueck")
+    try:
+        shutil.copy2(sicherung, tmp)
+        tmp.replace(ziel)
+    finally:
+        tmp.unlink(missing_ok=True)
+    sicherung.unlink()
+
+
 def _fruehere_laeufe(protokoll_ordner: Path) -> tuple[set[str], dict[str, tuple[str, list | None]]]:
     """Aus den Protokollen früherer Läufe:
     - Sicherungen (*_original), die sie angelegt haben und die noch da sind (ein Rückgängig verbraucht sie).
@@ -710,26 +729,6 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             "protokoll": str(prot_datei) if prot_datei else None, "pfad_aenderungen": pfad_aenderungen}
 
 
-def _sicherung_zurueck(sicherung: Path, ziel: Path) -> None:
-    """Sicherung an die Stelle der Datei setzen. Liegt die Sicherung auf einem anderen Laufwerk (Sicherung
-    einer Metadaten-Bearbeitung im Programmordner, Bild auf D:), geht das nicht per Umbenennen: dann über
-    eine Zwischendatei neben dem Bild, damit nie eine halbe Datei unter dem richtigen Namen liegt."""
-    try:
-        sicherung.replace(ziel)
-        return
-    except OSError:
-        if not sicherung.is_file() or sicherung.parent == ziel.parent:
-            raise
-    teil = ziel.with_name(ziel.name + TEIL_ENDUNG)
-    try:
-        shutil.copy2(sicherung, teil)
-        os.replace(teil, ziel)
-    except BaseException:
-        teil.unlink(missing_ok=True)
-        raise
-    sicherung.unlink()
-
-
 def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
     if not protokoll.exists():
         raise FileNotFoundError(f"Die Protokolldatei gibt es nicht mehr: {protokoll}")
@@ -820,7 +819,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                     continue
                 schritte.append(f"Metadaten wiederherstellen (Lauf war abgebrochen): {ziel}")
                 if echt:
-                    _sicherung_zurueck(sicherung, ziel)
+                    sicherung.replace(ziel)
                     pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
             elif op == "eingebettet":
                 sicherung = Path(e["sicherung"])
@@ -835,7 +834,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                 elif sicherung.exists():  # fehlt sie, hat ein späterer Lauf sie beim Rückgängig verbraucht
                     schritte.append(f"Metadaten wiederherstellen: {ziel}")
                     if echt:
-                        _sicherung_zurueck(sicherung, ziel)
+                        _zurueckholen(sicherung, ziel)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
         except OSError as ex:
             fehlgeschlagen += 1

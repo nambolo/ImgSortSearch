@@ -137,7 +137,7 @@ def test_sicherung_auf_anderem_laufwerk(tmp_path, monkeypatch):
             raise OSError(errno.EXDEV, "Invalid cross-device link")
         return echt(self, anderes)
     monkeypatch.setattr(Path, "replace", replace)
-    sortieren._sicherung_zurueck(sich, ziel)
+    sortieren._zurueckholen(sich, ziel)
     assert ziel.read_bytes() == b"alt" and not sich.exists()
     assert [x.name for x in ziel.parent.iterdir()] == ["a.jpg"]  # keine Zwischendatei übrig
 
