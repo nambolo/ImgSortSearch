@@ -756,7 +756,17 @@ $("#meta-speichern").onclick = async () => {
   $("#meta-speichern").disabled = true;
   try {
     const r = await api(`/api/bild/${M.id}/metadaten`, { json: { aenderungen } });
-    M.felder = r.felder; M.geaendert.clear(); M.neu = [];
+    M.felder = r.felder;
+    if (r.gespeichert && !r.warnungen.length) { M.geaendert.clear(); M.neu = []; }
+    else {
+      // exiftool hat (einige) Werte abgelehnt, z. B. ein ungültiges Datum: diese Eingaben stehen lassen,
+      // damit man sie korrigieren kann, statt dass sie still verschwinden
+      const norm = (w, liste) => { const t = String(w ?? "").split(/\r?\n/).join(" ").trim();
+        return liste ? t.split(",").map((x) => x.trim()).filter(Boolean).join(", ") : t; };
+      const ist = new Map(r.felder.map((f) => [f.schluessel.toLowerCase(), f.wert]));
+      aenderungen.forEach((a) => { if (norm(ist.get(a.schluessel.toLowerCase()), a.liste) === norm(a.wert, a.liste)) M.geaendert.delete(a.schluessel); });
+      M.neu = M.neu.filter((f) => M.geaendert.has(f.schluessel));
+    }
     metaZeichnen();
     metaStand();
     toast(r.gespeichert ? "Gespeichert. Rückgängig unter „Sortieren → Bisherige Läufe“." + (r.warnungen.length ? ` Hinweis: ${r.warnungen.join("; ")}` : "")
@@ -770,6 +780,7 @@ async function metaSchliessen() {
   M.id = null;
   $("#meta").hidden = true;
 }
+["#meta-neu-name", "#meta-neu-wert"].forEach((s) => $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#meta-neu-dazu").click(); }));
 $("#meta-zu").onclick = metaSchliessen;
 $("#meta-verwerfen").onclick = () => { M.geaendert.clear(); M.neu = []; metaZeichnen(); metaStand(); };
 $("#meta-filter").addEventListener("input", metaZeichnen);
@@ -847,10 +858,12 @@ function aehnlicheZeigen(id, name) {
 
 async function ortFilter(wert) {
   await ladeFilter().catch(() => {});
+  if (![...$("#f-ort").options].some((o) => o.value === wert)) return;
+  // „Alle Fotos aus …“: Person, „Ähnlich wie“, Kategorie, Jahr usw. gelten nicht, sonst fehlen Fotos des Orts
+  alleFilterLeeren();
   $("#f-ort").value = wert;
-  if ($("#f-ort").value !== wert) return;
-  bereichEntfernen();
   $("#q").value = "";
+  zeige("suche");
   suchen();
 }
 
@@ -874,9 +887,10 @@ window.bereichFilter = (bereich, text, filter = {}) => {
 };
 
 function personFilter(id, name) {
-  $("#q").value = "";  // „Alle Bilder dieser Person“: ein alter Suchtext ergäbe sonst oft 0 Treffer
-  S.aehnlich = null;
-  $("#f-aehnlich-chip").hidden = true;
+  // „Alle Bilder dieser Person“ (Zahl in der Personen-Ansicht): ein alter Suchtext, Jahr, Kategorie, Ort usw.
+  // ergäben sonst weniger Treffer als angezeigt, oft 0
+  $("#q").value = "";
+  alleFilterLeeren();
   S.person = id;
   S.personName = name || "";
   const c = $("#f-person-chip");
