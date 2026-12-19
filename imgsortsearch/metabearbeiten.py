@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -81,7 +82,11 @@ def felder(pfad: Path, exif: sortieren._Exiftool) -> list[dict]:
 
 
 def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str]:
-    args = ["-P", "-charset", "filename=utf8", "-charset", "iptc=utf8", "-codedcharacterset=utf8"]
+    args = ["-P", "-charset", "filename=utf8", "-charset", "iptc=utf8"]
+    if any(str(a.get("schluessel", "")).upper().startswith("IPTC") for a in aenderungen):
+        # nur wenn IPTC geschrieben wird: sonst bekäme jedes JPG IPTC-Einträge, und eine Änderung, die
+        # exiftool ablehnt (z. B. ungültiges Datum), gälte trotzdem als gespeichert
+        args.append("-codedcharacterset=utf8")
     for a in aenderungen:
         schluessel = str(a.get("schluessel", "")).strip()
         if not _SCHLUESSEL.match(schluessel):
@@ -115,22 +120,51 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         raise ValueError(f"Neben dem Bild liegt schon eine Sicherung ({sicherung.name}), die nicht von "
                          f"ImgSortSearch stammt. Bitte erst prüfen und ggf. entfernen.")
     sicherung_neu = not sicherung.exists()
-    meldung = exif.befehl(args)
-    warnungen = [z.split(":", 1)[-1].strip() for z in meldung.splitlines()
-                 if z.startswith("Warning") and "[minor]" not in z.lower()]
-    if "Error" in meldung or ("updated" not in meldung and "unchanged" not in meldung):
-        raise ValueError(" ".join(meldung.split()) or "exiftool: keine Rückmeldung")
-    m = re.search(r"(\d+) image files? updated", meldung)
-    if sicherung_neu and sicherung.exists() and m and int(m.group(1)) and sortieren._gleich(pfad, sicherung):
-        sicherung.unlink()  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
-        m = None
-    if not (m and int(m.group(1))) or not sicherung.exists():
-        return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
     protokoll_ordner.mkdir(parents=True, exist_ok=True)
     datei = sortieren.neue_protokolldatei(protokoll_ordner)
-    eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(sicherung),
-               "sicherung_stand": sortieren._stand(sicherung), "bild_id": bild_id, "stand": sortieren._stand(pfad),
+    zwischen = None
+    if not sicherung_neu:
+        # Die Sicherung neben dem Bild stammt von einer früheren Bearbeitung (exiftool lässt sie stehen).
+        # Rückgängig dieser Bearbeitung soll nur sie zurücknehmen, nicht auch alle früheren: den jetzigen
+        # Stand eigens sichern (beim Protokoll) und ohne neue Sicherung schreiben.
+        zwischen = datei.with_suffix(".sicherungen") / pfad.name
+        zwischen.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(pfad, zwischen)
+        args = ["-overwrite_original_in_place"] + args
+    try:
+        meldung = exif.befehl(args)
+    except Exception:
+        _weg(zwischen)
+        raise
+    warnungen = [z.split(":", 1)[-1].strip() for z in meldung.splitlines()
+                 if z.startswith("Warning") and "[minor]" not in z.lower()]
+    m = re.search(r"(\d+) image files? updated", meldung)
+    nichts = "Nothing to do" in meldung  # z. B. nur ein ungültiges Datum: exiftool schreibt gar nichts
+    if not nichts and ("Error" in meldung or ("updated" not in meldung and "unchanged" not in meldung)):
+        _weg(zwischen)
+        raise ValueError(" ".join(meldung.split()) or "exiftool: keine Rückmeldung")
+    vorher = sicherung if sicherung_neu else zwischen
+    if m and int(m.group(1)) and vorher.exists() and sortieren._gleich(pfad, vorher):
+        m = None  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
+        if sicherung_neu:
+            sicherung.unlink()
+    if not (m and int(m.group(1))) or not vorher.exists():
+        _weg(zwischen)
+        return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
+    eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(vorher),
+               "sicherung_stand": sortieren._stand(vorher), "bild_id": bild_id, "stand": sortieren._stand(pfad),
                "zeit": datetime.now().isoformat(timespec="seconds")}
     with open(datei, "a", encoding="utf-8") as f:
         f.write(json.dumps(eintrag, ensure_ascii=False) + "\n")
     return {"protokoll": str(datei), "warnungen": warnungen}
+
+
+def _weg(zwischen: Path | None) -> None:
+    """Nicht gebrauchte Zwischensicherung (und ihren Ordner, wenn leer) wieder entfernen."""
+    if zwischen is None:
+        return
+    zwischen.unlink(missing_ok=True)
+    try:
+        zwischen.parent.rmdir()
+    except OSError:
+        pass

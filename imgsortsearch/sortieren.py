@@ -5,6 +5,7 @@ ein Lauf vollständig zurücknehmen. Originale werden nie gelöscht.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -423,6 +424,24 @@ def _verschieben(quelle: Path, ziel: Path) -> None:
     shutil.move(str(quelle), str(ziel), copy_function=_sicher_kopieren)
 
 
+def _zurueckholen(sicherung: Path, ziel: Path) -> None:
+    """Sicherung an die Stelle der Datei setzen. Liegt sie auf einem anderen Laufwerk (Zwischensicherung des
+    Metadaten-Editors beim Protokoll), erst daneben kopieren und dann in einem Schritt ersetzen."""
+    try:
+        sicherung.replace(ziel)
+        return
+    except OSError as ex:
+        if ex.errno != errno.EXDEV:
+            raise
+    tmp = ziel.with_name(ziel.name + ".imgsortsearch-zurueck")
+    try:
+        shutil.copy2(sicherung, tmp)
+        tmp.replace(ziel)
+    finally:
+        tmp.unlink(missing_ok=True)
+    sicherung.unlink()
+
+
 def _fruehere_laeufe(protokoll_ordner: Path) -> tuple[set[str], dict[str, tuple[str, list | None]]]:
     """Aus den Protokollen früherer Läufe:
     - Sicherungen (*_original), die sie angelegt haben und die noch da sind (ein Rückgängig verbraucht sie).
@@ -804,7 +823,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                 elif sicherung.exists():  # fehlt sie, hat ein späterer Lauf sie beim Rückgängig verbraucht
                     schritte.append(f"Metadaten wiederherstellen: {ziel}")
                     if echt:
-                        sicherung.replace(ziel)
+                        _zurueckholen(sicherung, ziel)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
         except OSError as ex:
             fehlgeschlagen += 1
