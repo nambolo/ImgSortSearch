@@ -1560,10 +1560,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt = {norm(x) for x in z.e["quellen"]}
         for quelle in quellen:
             qu = norm(quelle)
+            if qu not in alt and not Path(str(quelle)).is_absolute():
+                # ein relativer Pfad hinge davon ab, aus welchem Ordner das Programm gestartet wurde
+                raise HTTPException(400, f"„{quelle}“ ist kein vollständiger Pfad. Bitte den ganzen Pfad angeben, "
+                                         "z. B. D:\\Bilder, oder den Ordner über „Wählen …“ aussuchen.")
             if qu not in alt and (qu == qn or qu.startswith(qn + os.sep)):
                 raise HTTPException(400, f"Dieser Ordner liegt im Quarantäne-Ordner ({quarantaene_ordner(z.e)}). "
                                          "Dort aussortierte Dateien liest der Index nie ein. Bitte einen anderen "
-                                         "Ordner wählen oder in den Einstellungen unter Dubletten einen anderen "
+                                         "Ordner wählen oder in der Ansicht „Dubletten“ einen anderen "
                                          "Quarantäne-Ordner festlegen.")
 
     def _quarantaene_pruefen(q, quellen: list | None = None):
@@ -1596,8 +1600,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         d = z.e.get("dubletten") or {}
         # während des Laufs nur den Fortschritt (die Liste braucht den ganzen Index, die Oberfläche fragt oft)
         laeuft = z.pruefung.status["laeuft"]
+        dateien = None if laeuft else dateipruefung.liste(z.db)
+        if dateien:
+            # schon gerettet: die Oberfläche bietet „Retten“ dann nicht erneut an und warnt beim Aussortieren nicht
+            schon = _schon_gerettet()
+            for x in dateien:
+                if x["pfad"] in schon:
+                    x["gerettet"] = schon[x["pfad"]]
         return {"status": z.pruefung.status, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
-                "dateien": None if laeuft else dateipruefung.liste(z.db),
+                "dateien": dateien,
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
 
