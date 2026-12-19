@@ -130,7 +130,7 @@ def test_rueckgaengig_mit_fehler_bleibt_wiederholbar(client, zustand, heim, monk
         "ziel": str(ziel), "modus": "verschieben", "tags": "keine", "ordner": "{kategorie}"}})
     _fertig(client, "sortieren")
     pid = client.get("/api/protokolle").json()["protokolle"][0]["id"]
-    echt_move = shutil.move
+    echt_move = sortieren._verschieben
     zaehler = []
 
     def gesperrt(a, b, *x, **k):  # eine Datei ist in einem Bildbetrachter offen
@@ -138,7 +138,7 @@ def test_rueckgaengig_mit_fehler_bleibt_wiederholbar(client, zustand, heim, monk
             zaehler.append(1)
             raise PermissionError(32, "Datei wird verwendet")
         return echt_move(a, b, *x, **k)
-    monkeypatch.setattr(sortieren.shutil, "move", gesperrt)
+    monkeypatch.setattr(sortieren, "_verschieben", gesperrt)
     r = client.post(f"/api/protokolle/{pid}/rueckgaengig?echt=true").json()
     assert r["fehlgeschlagen"] == 1
     assert not client.get("/api/protokolle").json()["protokolle"][0]["rueckgaengig"]

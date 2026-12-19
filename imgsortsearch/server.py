@@ -1084,7 +1084,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """``s["beschreibung"]``: beste (ausführlich, sonst kurz) | kurz | keine. ``ids``: nur diese Bilder."""
         wahl = (s or {}).get("beschreibung", "beste")
         if ids is not None:
-            ids = [int(i) for i in ids][:100000]
+            ids = [int(i) for i in ids]  # nicht kürzen: sonst blieben bei sehr vielen markierten Bildern still welche aus
             zeilen = []
             for start in range(0, len(ids), 500):
                 teil = ids[start:start + 500]
@@ -1692,14 +1692,22 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         eintrag.abschliessen(erg)
         # Dateien, die es gar nicht mehr gibt (z. B. im Explorer gelöscht), aus dem Index nehmen: sonst
         # stünden sie bis zum nächsten Indexlauf weiter in der Liste
-        fehlen = [r["id"] for r in z.db.abfrage(
-            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(weg))})", list(weg))
-            if r["id"] not in set(erg["erledigt"]) and not Path(r["pfad"]).exists()] if weg else []
+        erledigt = set(erg["erledigt"])
+        fehlen = [i for i, p in _pfade_von(weg).items() if i not in erledigt and not Path(p).exists()]
         erg["fehlen"] = len(fehlen)
         bilder_entfernen(z.db, erg["erledigt"] + fehlen)
         _dubletten_ohne(set(erg["erledigt"]) | set(fehlen))
         erg["fehler"] = [("Datei nicht mehr vorhanden: " + f[16:]) if f.startswith("Nicht gefunden: ") else f
                          for f in erg["fehler"]]
+        return erg
+
+    def _pfade_von(ids) -> dict[int, str]:
+        """Bildnummer -> Pfad, in Blöcken (SQLite unter Windows nimmt höchstens 32766 Werte je Abfrage)."""
+        ids, erg = list(ids), {}
+        for a in range(0, len(ids), 900):
+            teil = ids[a:a + 900]
+            erg.update({r["id"]: r["pfad"] for r in z.db.abfrage(
+                f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)})
         return erg
 
     def _schon_gerettet() -> dict[str, str]:
@@ -1721,8 +1729,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         ids = _auffaellig(daten.get("ids", []))
         if not ids:
             raise HTTPException(400, "Keine kaputten Dateien gewählt.")
-        pfade = {r["id"]: r["pfad"] for r in z.db.abfrage(
-            f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(ids))})", ids)}
+        pfade = _pfade_von(ids)
         protokolle_ordner = daten_ordner() / "protokolle"
         protokolle_ordner.mkdir(parents=True, exist_ok=True)
         prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
