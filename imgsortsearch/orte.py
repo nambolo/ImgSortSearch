@@ -142,10 +142,15 @@ def _gps_schluessel(lat, lon) -> str:
     return f"{lat:.4f},{lon:.4f}"
 
 
-def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschritt=None) -> int:
-    """Ortsnamen für alle Bilder mit (neuen oder geänderten) GPS-Daten eintragen. Liefert die Anzahl."""
-    offen = db.abfrage("SELECT id, gps_lat, gps_lon, ort_fuer FROM bilder WHERE "
-                       "(gps_lat IS NOT NULL AND gps_lon IS NOT NULL) OR ort_fuer IS NOT NULL")
+def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschritt=None, nur=None) -> int:
+    """Ortsnamen für alle Bilder mit (neuen oder geänderten) GPS-Daten eintragen. Liefert die Anzahl.
+    ``nur``: nur diese Bilder ansehen (z. B. GPS im Metadaten-Editor geändert)."""
+    bed, par = "", []
+    if nur is not None:
+        nur = [int(i) for i in nur]
+        bed, par = f"id IN ({','.join('?' * len(nur))}) AND ", nur
+    offen = db.abfrage(f"SELECT id, gps_lat, gps_lon, ort_fuer FROM bilder WHERE {bed}"
+                       "((gps_lat IS NOT NULL AND gps_lon IS NOT NULL) OR ort_fuer IS NOT NULL)", par)
     offen = [r for r in offen if (None if r["gps_lat"] is None or r["gps_lon"] is None
                                   else _gps_schluessel(r["gps_lat"], r["gps_lon"])) != r["ort_fuer"]]
     if not offen:

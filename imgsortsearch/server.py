@@ -662,6 +662,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                        info.datum_quelle, info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                        ", ".join(info.schlagwoerter), bild_id))
         z.db.suchtext_aktualisieren_viele([bild_id])
+        # Ortsname zu geänderten GPS-Daten und Einordnung nach dem neuen Datum (Arbeitszeit) gleich
+        # nachführen: sonst stimmten Karte, Ortsfilter und Kategorie erst nach dem nächsten Indexlauf
+        try:
+            orte.orte_zuordnen(z.db, nur=[bild_id])
+            alle_neu_einordnen(z.db, z.e, z.m, nur=[bild_id])
+        except Exception:
+            log.exception("Einordnen nach dem Bearbeiten der Metadaten fehlgeschlagen: %s", p)
 
     def _bild_antwort(p: Path, request: Request):
         """Zwischengespeichertes Bild mit ETag; der Browser fragt jedes Mal kurz nach (no-cache)."""

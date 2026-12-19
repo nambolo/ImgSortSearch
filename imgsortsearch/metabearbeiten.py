@@ -153,6 +153,7 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
     eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(vorher),
                "sicherung_stand": sortieren._stand(vorher), "bild_id": bild_id, "stand": sortieren._stand(pfad),
+               "pruefsumme": sortieren._hash(pfad),
                "zeit": datetime.now().isoformat(timespec="seconds")}
     with open(datei, "a", encoding="utf-8") as f:
         f.write(json.dumps(eintrag, ensure_ascii=False) + "\n")

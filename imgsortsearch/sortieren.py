@@ -156,9 +156,16 @@ def xmp_sidecar(a: Auftrag, schlagwoerter: bool = True) -> str:
 # dem Windows-Explorer (EXIF: „Titel“/„Betreff“ bzw. „Kommentare“).
 BESCHREIBUNG_FELDER = ("XMP-dc:Description", "IPTC:Caption-Abstract", "IFD0:ImageDescription", "IFD0:XPComment")
 
-# Was Kameras von sich aus als Beschreibung eintragen: zählt als leer und wird ersetzt
-_PLATZHALTER = re.compile(r"^\s*(|[A-Z0-9 _<>.-]*(CAMERA|DSC|DIGITAL|IMAGE)[A-Z0-9 _<>.-]*|default|untitled|"
-                          r"image|bild|picture)\s*$", re.IGNORECASE)
+# Was Kameras von sich aus als Beschreibung eintragen: zählt als leer und wird ersetzt. Kameras schreiben
+# GROSSBUCHSTABEN ("OLYMPUS DIGITAL CAMERA", "SONY DSC"); deshalb ist dieser Teil nicht unabhängig von der
+# Schreibweise: sonst galt auch "Meine neue Digitalkamera am Strand" als Platzhalter und wurde überschrieben.
+_PLATZHALTER_KAMERA = re.compile(r"^\s*[A-Z0-9 _<>./-]*(CAMERA|DSC|DIGITAL|IMAGE)[A-Z0-9 _<>./-]*\s*$")
+_PLATZHALTER_WORT = re.compile(r"^\s*(|default|untitled|image|bild|picture|camera|digital camera|digital image|"
+                               r"[a-z]+ digital camera|[a-z]+ dsc)\s*$", re.IGNORECASE)
+
+
+def ist_platzhalter(text: str) -> bool:
+    return bool(_PLATZHALTER_KAMERA.match(text) or _PLATZHALTER_WORT.match(text))
 
 
 def beschreibung_felder(datei: Path) -> list[str]:
@@ -183,7 +190,7 @@ def ersetzbar(vorhanden, a: Auftrag, ueberschreiben: bool) -> bool:
     if isinstance(vorhanden, list):  # z. B. mehrere Sprachen: nur, wenn alle ersetzbar sind
         return all(ersetzbar(v, a, ueberschreiben) for v in vorhanden)
     alt = _normal(vorhanden)
-    if ueberschreiben or not alt or _PLATZHALTER.match(alt):
+    if ueberschreiben or not alt or ist_platzhalter(alt):
         return True
     for eigen in [a.beschreibung] + a.beschreibung_bekannt:
         eigen = _normal(eigen)
@@ -816,7 +823,11 @@ def rueckgaengig(protokoll: Path, echt: bool = False) -> dict:
                     pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
             elif op == "eingebettet":
                 sicherung = Path(e["sicherung"])
-                if sicherung.exists() and ziel.exists() and e.get("stand") and _stand(ziel) != e["stand"]:
+                # "pruefsumme": Bearbeitungen im Metadaten-Editor ändern oft weder Größe noch Zeit (-P, gleich
+                # lange Texte); ohne sie ging eine spätere Bearbeitung beim Rückgängig einer früheren verloren
+                if sicherung.exists() and ziel.exists() and (
+                        (e.get("stand") and _stand(ziel) != e["stand"])
+                        or (e.get("pruefsumme") and _hash(ziel) != e["pruefsumme"])):
                     # seit dem Lauf bearbeitet: nicht mit dem alten Stand überschreiben, beide bleiben
                     probleme.append(f"Übersprungen (seit dem Lauf verändert, bleibt erhalten; "
                                     f"Fassung vor dem Lauf: {sicherung}): {ziel}")
