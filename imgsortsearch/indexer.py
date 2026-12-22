@@ -1017,7 +1017,8 @@ class Indexer:
                 continue
             try:
                 bw, bh = img.size  # Boxen relativ (0..1) speichern
-                self._gesichter_speichern(z["id"], gef, bw, bh, getattr(gesichter, "kennung", modelle.GESICHT_KENNUNG))
+                with self.db.schreib_lock:  # Korrekturen des Nutzers zwischen Lesen und Schreiben gingen sonst verloren
+                    self._gesichter_speichern(z["id"], gef, bw, bh, getattr(gesichter, "kennung", modelle.GESICHT_KENNUNG))
             except Exception as ex:
                 self._fehler(f"Gesichter {Path(z['pfad']).name}: {ex}")
             self._als_erledigt("schritt_gesichter", folge.erfolg())
@@ -1304,6 +1305,8 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     # Punkte bleiben (Dateinamen wie "IMG_0001.jpg")
     woerter = [w.strip(SATZZEICHEN) for w in normalisiere(begriffe).split()]
     woerter = [w for w in woerter if w]
+    # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
+    woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
     # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen

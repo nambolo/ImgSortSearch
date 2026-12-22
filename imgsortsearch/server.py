@@ -221,6 +221,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             _quellen_pruefen(quellen_neu)
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
+        alt_zusatz = set(zusatz_kategorien(z.e.werte))
         try:
             werte = z.e.aktualisieren(neu)
         except ValueError as ex:
@@ -243,6 +244,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE bilder SET kategorie_manuell=NULL WHERE kategorie_manuell=?", (k,))
                     z.db.zusatz_setzen(ids, k, True, zusatz)
+            # Umgekehrt: wird eine Zusatzkategorie (wieder) Hauptkategorie, gilt die Zuordnung von Hand dort weiter,
+            # außer das Bild liegt schon von Hand in einer anderen Hauptkategorie
+            for k in haupt_kategorien(werte):
+                if k in alt_zusatz:
+                    with z.db.verbindung() as v:
+                        ids = [r[0] for r in v.execute(
+                            "SELECT b.id FROM bilder b JOIN bild_zusatz x ON x.bild_id=b.id AND x.kategorie=? AND x.an=1 "
+                            "WHERE b.kategorie_manuell IS NULL", (k,)).fetchall()]
+                        v.executemany("UPDATE bilder SET kategorie_manuell=? WHERE id=?", [(k, i) for i in ids])
+                        v.executemany("DELETE FROM bild_zusatz WHERE bild_id=? AND kategorie=?", [(i, k) for i in ids])
             # Entfernte Kategorie: von Hand dorthin gelegte Bilder blieben sonst in einer Kategorie, die es nicht
             # mehr gibt (links gezählt, im Filter nicht wählbar, beim Sortieren ein eigener Ordner)
             weg = alt_namen - {k["name"] for k in werte["kategorien"]} - {UNKLAR}
@@ -451,6 +462,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                aehnlich_zu: int = 0, nur_manuell: bool = False, sortierung: str = "relevanz",
                offset: int = 0, limit: int = 200, art: str = "beides", ort: str = "", bereich: str = ""):
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema, nur_manuell, ort, bereich)
+        erlaubt = _filter_ids(wo, par) if aehnlich_zu or q.strip() else None
 
         rang: dict[int, float] | None = None
         if aehnlich_zu:
@@ -458,8 +470,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not r or r["clip"] is None:
                 raise HTTPException(400, "Für dieses Bild gibt es noch keinen Bildvektor.")
             from .datenbank import blob_zu_vektor
-            # mit Filtern weiter suchen, sonst blieben von den 1000 ähnlichsten kaum welche übrig
-            rang = _vektor_rang(blob_zu_vektor(r["clip"]), schwelle=0.0, max_n=1000 if wo == "1=1" else 10000)
+            rang = _vektor_rang(blob_zu_vektor(r["clip"]), schwelle=0.0, max_n=1000, erlaubt=erlaubt)
         elif q.strip():
             rang = {}
             # Namen erkannter Personen: direkt über die Gesichter, egal welche Suchart eingestellt ist
@@ -478,12 +489,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     if art in ("beides", "bedeutung"):
                         clip = z.m.clip()
                         if clip is not None:
-                            sem_p = _vektor_rang(clip.texte([rest])[0], schwelle=0.17, max_n=600, nur=bilder_p)
-                            if sem_p:
-                                grenze = max(sem_p.values()) - 0.05
-                                for i, s in sem_p.items():
-                                    if s >= grenze and i not in teil:
-                                        rang[i] = 2.5 + s  # hinter den Textbefunden der Person
+                            sem_p = _vektor_rang(clip.texte([rest])[0], schwelle=0.17, max_n=600, nur=bilder_p,
+                                                 erlaubt=erlaubt, abstand=0.05)
+                            for i, s in sem_p.items():
+                                if i not in teil:
+                                    rang[i] = 2.5 + s  # hinter den Textbefunden der Person
                     bilder_p = list(teil)
                 for i in bilder_p:
                     rang[i] = 3.0
@@ -499,14 +509,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 clip = z.m.clip()
                 if clip is not None:
                     qv = clip.texte([q.strip()])[0]
-                    sem = _vektor_rang(qv, schwelle=0.17, max_n=600)
-                    if sem:
-                        # nur Treffer nahe am besten: sonst kommt bei seltenen Begriffen viel Rauschen dazu
-                        grenze = max(sem.values()) - (0.08 if art == "bedeutung" else 0.05)
-                        sem = {i: s for i, s in sem.items() if s >= grenze}
-                        for i, s in sem.items():
-                            rang[i] = max(rang.get(i, 0), s)
-                    for i, s in _beschreibung_rang(qv, sem).items():
+                    # nur Treffer nahe am besten: sonst kommt bei seltenen Begriffen viel Rauschen dazu
+                    sem = _vektor_rang(qv, schwelle=0.17, max_n=600, erlaubt=erlaubt,
+                                       abstand=0.08 if art == "bedeutung" else 0.05)
+                    for i, s in sem.items():
+                        rang[i] = max(rang.get(i, 0), s)
+                    for i, s in _beschreibung_rang(qv, sem, erlaubt).items():
                         rang[i] = max(rang.get(i, 0), s)
         if rang is not None:
             if not rang:
@@ -567,7 +575,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 name_woerter.append(w)
         return bool(name_woerter) and personen.namen_treffer(z.db, " ".join(name_woerter))[2]
 
-    def _beschreibung_rang(v: np.ndarray, sem: dict[int, float]) -> dict[int, float]:
+    def _filter_ids(wo: str, par: list) -> set[int] | None:
+        """Nummern der Bilder, die die Filter erfüllen (None: kein Filter gesetzt)."""
+        return None if wo == "1=1" else {r["id"] for r in z.db.abfrage(f"SELECT id FROM bilder WHERE {wo}", par)}
+
+    def _beschreibung_rang(v: np.ndarray, sem: dict[int, float], erlaubt: set[int] | None = None) -> dict[int, float]:
         """Bedeutungssuche in den ausführlichen Beschreibungen (Satz für Satz).
         Text-zu-Text-Ähnlichkeiten liegen höher als Text-zu-Bild, deshalb keine feste Schwelle:
         ein Satz zählt, wenn er deutlich über dem Durchschnitt aller Sätze liegt (in Standardabweichungen)
@@ -581,17 +593,25 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         grenze = max(float(sims.mean() + strenge * sims.std()), float(sims.max()) - 0.06)
         bester: dict[int, float] = {}
         for i, s in zip(ids.tolist(), sims.tolist()):
-            if s >= grenze and s > bester.get(i, -1):
+            if s >= grenze and s > bester.get(i, -1) and (erlaubt is None or i in erlaubt):
                 bester[i] = s
         basis = min(sem.values()) if sem else 0.2  # knapp unter dem schwächsten Bildtreffer
         top = max(bester.values(), default=0)
         return {i: basis - 0.001 - (top - s) for i, s in sorted(bester.items(), key=lambda x: -x[1])[:300]}
 
-    def _vektor_rang(v: np.ndarray, schwelle: float, max_n: int, nur=None) -> dict[int, float]:
-        # nur: nur unter diesen Bildern suchen
+    def _vektor_rang(v: np.ndarray, schwelle: float, max_n: int, nur=None, erlaubt: set[int] | None = None,
+                     abstand: float | None = None) -> dict[int, float]:
+        """Die bis zu max_n ähnlichsten Bilder. ``nur``: nur unter diesen suchen. ``abstand``: höchstens so weit
+        hinter dem besten davon. ``erlaubt``: Bilder, die die Filter erfüllen. Erst filtern, dann kürzen: von den
+        600 besten "Strand"-Bildern des ganzen Index blieben für ein einzelnes Jahr sonst kaum welche übrig."""
         ids, sims = z.db.clip_aehnlichkeit(v / (np.linalg.norm(v) + 1e-9), ids_filter=nur)
         if not len(ids):
             return {}
+        if abstand is not None:  # gemessen am besten Bild überhaupt, nicht am besten der gefilterten
+            schwelle = max(schwelle, float(sims.max()) - abstand)
+        if erlaubt is not None:
+            maske = np.isin(ids, np.fromiter(erlaubt, dtype=np.int64, count=len(erlaubt)))
+            ids, sims = ids[maske], sims[maske]
         if len(sims) > max_n:  # nur die besten max_n sortieren, nicht alle 180.000
             teil = np.argpartition(-sims, max_n - 1)[:max_n]
             ordnung = teil[np.argsort(-sims[teil])]
@@ -609,8 +629,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if clip is None:
             raise HTTPException(503, "Bildmodell nicht verfügbar")
         wo, par = bedingungen(kategorie, jahr, kamera, 0, thema, False, ort, bereich)
-        # mit Filtern weiter suchen, sonst blieben von den 300 ähnlichsten kaum welche übrig
-        rang = _vektor_rang(clip.bilder([img])[0], schwelle=0.0, max_n=300 if wo == "1=1" else 3000)
+        rang = _vektor_rang(clip.bilder([img])[0], schwelle=0.0, max_n=300, erlaubt=_filter_ids(wo, par))
         zeilen = _zeilen_mit_filter(rang, wo, par, max_n=300)
         _sortieren(zeilen, rang, sortierung)  # gewählte Sortierung gilt auch hier (wurde früher still übergangen)
         return {"gesamt": len(zeilen), "bilder": [kurz(r) for r in zeilen]}
@@ -861,6 +880,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if kat in zusatz_kategorien(z.e.werte):  # Zusatzkategorie: hinzufügen statt ersetzen
             z.db.zusatz_setzen(ids, kat, True, zusatz_kategorien(z.e.werte))
             return {"geaendert": len(ids)}
+        if kat and kat != UNKLAR and kat not in haupt_kategorien(z.e.werte):
+            # inzwischen gelöscht: die Bilder lägen sonst in einer Kategorie, die es im Filter nicht gibt
+            raise HTTPException(400, f"Die Kategorie „{kat}“ gibt es nicht mehr.")
         with z.db.verbindung() as v:
             v.executemany("UPDATE bilder SET kategorie_manuell=? WHERE id=?", [(kat, i) for i in ids])
         return {"geaendert": len(ids)}
@@ -901,7 +923,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             punkte = [list(x) for x in zip(ids_, np.round(lat, 6).tolist(), np.round(lon, 6).tolist(), nummer)]
         else:
             punkte = []
-        ohne = z.db.eins(f"SELECT COUNT(*) n FROM bilder WHERE {wo} AND gps_lat IS NULL", par)["n"]
+        ohne = z.db.eins(f"SELECT COUNT(*) n FROM bilder WHERE {wo} AND (gps_lat IS NULL OR gps_lon IS NULL)", par)["n"]
         return JSONResponse({"punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
 
     @app.get("/api/karte/info")
@@ -958,7 +980,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         themen = lade_themen(z.db, z.e, z.m, laden=False)
         ids, mat = z.db.clip_matrix(halb=True)
         zaehler, beispiele = {}, {}
-        if themen is not None and len(ids):
+        # nach einem Wechsel des Bildmodells passen die alten Bildvektoren bis zum nächsten Indexlauf nicht
+        if themen is not None and len(ids) and mat.shape[1] == themen.vektoren.shape[1]:
             # gleiche Bildvektoren und gleiche Themen: Ergebnis vom letzten Mal (Rechnen kostet ~1 s)
             schluessel = (getattr(z.db, "_clip_stand", 0), len(ids), themen.vektoren.tobytes(), json.dumps(themen.themen, sort_keys=True, default=str))
             if themen_cache.get("schluessel") != schluessel:
@@ -1030,7 +1053,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/personen/{person_id}/gesichter")
     def person_gesichter(person_id: int):
-        return {"gesichter": personen.person_gesichter(z.db, person_id)}
+        n = z.db.eins("SELECT COUNT(*) AS n FROM gesichter WHERE person_id=? AND ignoriert=0", (person_id,))["n"]
+        return {"gesichter": personen.person_gesichter(z.db, person_id), "gesamt": n}
 
     @app.get("/api/personen/{person_id}/typisch")
     def person_typisch(person_id: int, anzahl: int = 8):
@@ -1041,6 +1065,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         ids = [int(i) for i in daten.get("gesichter", [])]
         if not ids:
             raise HTTPException(400, "Keine Gesichter ausgewählt")
+        # neu analysierte Bilder bekommen neue Gesichter: eine Korrektur an den alten ginge sonst still ins Leere
+        # (und "Neue Person" legte eine Person ohne Bilder an)
+        da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE id IN (SELECT value FROM json_each(?))",
+                       (json.dumps(ids),))["n"]
+        if da < len(set(ids)):
+            raise HTTPException(409, "Die Gesichter wurden inzwischen neu erkannt. Bitte die Ansicht neu laden "
+                                     "und es noch einmal versuchen.")
         return ids
 
     @app.post("/api/gesichter/nicht-diese-person")
