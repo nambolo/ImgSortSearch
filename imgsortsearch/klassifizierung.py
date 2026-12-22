@@ -185,7 +185,8 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
         werte = {k: v for k, v in inhalt.get("kategorien", {}).items() if k in punkte}
         if werte:
             # nur der Vorsprung des Inhalts zählt: ein Bild, das zu allem ein bisschen passt, sagt wenig
-            mittel = sum(werte.values()) / max(1, len(punkte))
+            # (bei nur einer Hauptkategorie gegen eine gedachte leere zweite, sonst wäre der Vorsprung immer 0)
+            mittel = sum(werte.values()) / max(2, len(punkte))
             for k, v in werte.items():
                 g = gewicht * max(0.0, v - mittel)
                 if g >= 0.05:

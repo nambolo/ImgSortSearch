@@ -21,6 +21,10 @@ NIE_GRUPPEN1 = {"IFD1", "SubIFD1", "MakerNotes"}          # IFD1 = eingebettetes
 NIE_NAMEN = {"XMPToolkit", "ExifByteOrder", "CurrentIPTCDigest", "ThumbnailImage", "ThumbnailOffset",
              "ThumbnailLength", "PreviewImage", "CodedCharacterSet", "EnvelopeRecordVersion",
              "ApplicationRecordVersion", "ExifVersion", "FlashpixVersion", "InteropVersion", "GPSVersionID"}
+# Schlagwort-Felder mit mehreren Einträgen. Steht erst einer drin, liefert exiftool einen einfachen Text:
+# ohne diese Liste würde aus „Urlaub, Strand“ dann ein einziges Schlagwort
+LISTEN_NAMEN = {"subject", "keywords", "supplementalcategories", "hierarchicalsubject", "weightedflatsubject",
+                "tagslist", "lastkeywordxmp", "lastkeywordiptc", "catalogsets", "personinimage"}
 _SCHLUESSEL = re.compile(r"^[A-Za-z0-9-]+:[A-Za-z0-9_-]+$")
 
 _schreibbar: set[str] | None = None
@@ -49,6 +53,12 @@ def datei_schreibbar(pfad: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _kann_liste(bereich: str) -> bool:
+    """Mehrere Einträge gibt es nur in XMP und IPTC (in EXIF bliebe von „a, b“ nur der letzte übrig)."""
+    b = bereich.upper()
+    return b.startswith(("XMP", "IPTC")) and b != "XMP-PDF"
+
+
 def _text(wert) -> str:
     if isinstance(wert, (dict, list)) and not (isinstance(wert, list) and all(
             not isinstance(x, (dict, list)) for x in wert)):
@@ -61,7 +71,7 @@ def _text(wert) -> str:
 def felder(pfad: Path, exif: sortieren._Exiftool) -> list[dict]:
     """Alle Metadaten als Liste: schluessel (zum Schreiben, z. B. XMP-dc:Description), gruppe (Familie 0),
     bereich (Familie 1), name, wert (Text), liste (mehrere Einträge), schreibbar."""
-    d = exif.lesen_json(["-G0:1", str(pfad)])
+    d = exif.lesen_json(["-G0:1", str(pfad)], zahlen_als_text=True)
     darf, _ = datei_schreibbar(pfad)
     namen = _schreibbare_namen(exif) if darf else set()
     erg = []
@@ -74,11 +84,19 @@ def felder(pfad: Path, exif: sortieren._Exiftool) -> list[dict]:
         text = _text(wert)
         binaer = isinstance(wert, str) and wert.startswith("(Binary data")
         struktur = isinstance(wert, dict) or (isinstance(wert, list) and any(isinstance(x, (dict, list)) for x in wert))
+        liste = (isinstance(wert, list) and not struktur) or (
+            isinstance(wert, str) and name.lower() in LISTEN_NAMEN and _kann_liste(g1) and "," not in wert)
         schreibbar = (darf and g0 in SCHREIBBAR_GRUPPEN and g1 not in NIE_GRUPPEN1 and name not in NIE_NAMEN
                       and name.lower() in namen and not binaer and not struktur)
         erg.append({"schluessel": f"{g1}:{name}", "gruppe": g0, "bereich": g1, "name": name, "wert": text,
-                    "liste": isinstance(wert, list) and not struktur, "schreibbar": schreibbar})
+                    "liste": liste, "schreibbar": schreibbar})
     return erg
+
+
+def _wert(aenderung: dict) -> str:
+    """Neuer Wert als Text, Zeilenumbrüche einheitlich als \\n. In einer Liste trennt nur das Komma."""
+    wert = "\n".join(str(aenderung.get("wert") or "").splitlines()).strip()
+    return " ".join(wert.split("\n")) if aenderung.get("liste") else wert
 
 
 def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str]:
@@ -87,6 +105,10 @@ def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str
         # nur wenn IPTC geschrieben wird: sonst bekäme jedes JPG IPTC-Einträge, und eine Änderung, die
         # exiftool ablehnt (z. B. ungültiges Datum), gälte trotzdem als gespeichert
         args.append("-codedcharacterset=utf8")
+    # Zeilenumbrüche: exiftool liest ein Argument je Zeile, deshalb als HTML-Zeichen (&#10;) übergeben
+    umbruch = any("\n" in _wert(a) for a in aenderungen)
+    if umbruch:
+        args.append("-E")
     for a in aenderungen:
         schluessel = str(a.get("schluessel", "")).strip()
         if not _SCHLUESSEL.match(schluessel):
@@ -96,8 +118,10 @@ def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str
         if bereich in NIE_GRUPPEN1 or name in NIE_NAMEN or bereich in ("File", "System", "Composite", "ExifTool") \
                 or name.lower() not in namen:
             raise ValueError(f"Das Feld {schluessel} lässt sich nicht bearbeiten.")
-        wert = " ".join(str(a.get("wert") or "").splitlines()).strip()  # eine Zeile je Argument
-        if a.get("liste") and wert:
+        wert = _wert(a)
+        if umbruch:
+            wert = wert.replace("&", "&amp;").replace("\n", "&#10;")
+        if a.get("liste") and wert and _kann_liste(bereich):
             teile = [t.strip() for t in wert.split(",") if t.strip()]
             args += [f"-{schluessel}={t}" for t in teile]  # erste Zuweisung ersetzt die alte Liste
         else:

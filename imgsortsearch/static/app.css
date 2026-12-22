@@ -222,6 +222,7 @@ main { min-width: 0; min-height: 0; position: relative; }
 .vollbild .zu { position: absolute; top: 16px; right: 20px; all: unset; cursor: pointer; font-size: 22px; color: #fff; position: absolute; top: 16px; right: 22px; }
 .dialog-huelle { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: grid; place-items: center; z-index: 30; backdrop-filter: blur(3px); }
 .dialog { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 16px; padding: 20px 22px; width: min(560px, 92vw); box-shadow: var(--schatten); }
+.dialog-huelle:focus { outline: none; }
 .dialog h3 { margin: 0 0 10px; }
 .dialog #dialog-text { color: var(--text2); margin-bottom: 16px; max-height: 60vh; overflow: auto; }
 .toast { position: fixed; bottom: 22px; right: 22px; background: #232a3c; border: 1px solid #39405a; padding: 10px 16px; border-radius: 10px; box-shadow: var(--schatten); opacity: 0; transform: translateY(10px); transition: .25s; pointer-events: none; z-index: 40; max-width: 420px; }
