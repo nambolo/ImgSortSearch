@@ -24,7 +24,7 @@ from .datenbank import Datenbank
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -62,6 +62,8 @@ class Zustand:
         self.dubletten_datei = daten_ordner() / "dubletten-ergebnis.json"
         self.dubletten_ergebnis = None
         self.dubletten_geladen = False
+        self.dubletten_lade_lock = threading.Lock()
+        self.pfad_umzug: list[tuple[int, str, str]] = []  # (Bild, alter, neuer Pfad) seit dem letzten Abgleich
         self.pruef_stop = threading.Event()
         self.pruefung = dateipruefung.Pruefung(self.db, self.pruef_stop)
         self.pruefung.drossel = Drossel(self.e)
@@ -201,7 +203,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
         werte = z.e.aktualisieren(neu)
-        if alt_ocr == "text_bilder" and werte["ocr"]["modus"] == "alle":
+        # zuletzt benutzte Art merken, auch wenn die Texterkennung zwischendurch aus war
+        ocr_zuletzt = alt_ocr if alt_ocr != "aus" else z.db.meta("ocr_modus") or "text_bilder"
+        if werte["ocr"]["modus"] != alt_ocr:
+            z.db.meta_setzen("ocr_modus", ocr_zuletzt)
+        if alt_ocr != "alle" and ocr_zuletzt == "text_bilder" and werte["ocr"]["modus"] == "alle":
             # Bisher wurde nur bei Bildern mit Text gelesen. Die übrigen sind schon "erledigt" und kämen
             # sonst nie dran: Texterkennung für Bilder ohne erkannten Text neu einplanen.
             with z.db.verbindung() as v:
@@ -524,7 +530,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         from .datenbank import normalisiere
         uebrig = rest.split()
         name_woerter = []
-        for w in normalisiere(q).split():
+        # Satzzeichen wie in namen_treffer abtrennen: sonst galt bei "Anna, Strand!" der Rest als Teil des Namens
+        for w in filter(None, (w.strip(SATZZEICHEN) for w in normalisiere(q).split())):
             if w in uebrig:
                 uebrig.remove(w)
             else:
@@ -563,10 +570,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ordnung = np.argsort(-sims)
         return {int(ids[i]): float(sims[i]) for i in ordnung if sims[i] >= schwelle}
 
+    # Suchen mit Bild ohne "async": sie laufen dann in einem eigenen Thread. In der Ereignisschleife stand während
+    # des Rechnens (beim ersten Mal: Laden des Modells) die ganze Oberfläche.
     @app.post("/api/suche-mit-bild")
-    async def suche_mit_bild(datei: UploadFile = File(...), kategorie: str = "", jahr: str = "", kamera: str = "",
+    def suche_mit_bild(datei: UploadFile = File(...), kategorie: str = "", jahr: str = "", kamera: str = "",
                              thema: str = "", ort: str = "", bereich: str = "", sortierung: str = "relevanz"):
-        img = _upload_bild(await datei.read())
+        img = _upload_bild(datei.file.read())
         clip = z.m.clip()
         if clip is None:
             raise HTTPException(503, "Bildmodell nicht verfügbar")
@@ -712,15 +721,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(404)
         cache = daten_ordner() / "gesichter" / f"{gesicht_id}.jpg"
         if not cache.exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
+            try:
+                img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
+            except Exception:
+                raise HTTPException(404, "Bild nicht lesbar")
             w, h = img.size
             rand = 0.25
             x0, y0 = (g["x"] - g["w"] * rand) * w, (g["y"] - g["h"] * rand) * h
             x1, y1 = (g["x"] + g["w"] * (1 + rand)) * w, (g["y"] + g["h"] * (1 + rand)) * h
             ausschnitt = img.crop((max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))))
             ausschnitt.thumbnail((200, 200))
-            ausschnitt.save(cache, "JPEG", quality=85)
+            jpeg_speichern(cache, ausschnitt, quality=85)
         return _bild_antwort(cache, request)
 
     @app.post("/api/bilder/zusatz")
@@ -1024,10 +1035,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/personensuche")
-    async def personensuche(datei: UploadFile = File(...), gesicht: int = 0, kategorie: str = "", jahr: str = "",
-                            kamera: str = "", thema: str = "", ort: str = "", bereich: str = "",
-                            sortierung: str = "relevanz"):
-        img = _upload_bild(await datei.read())
+    def personensuche(datei: UploadFile = File(...), gesicht: int = 0, kategorie: str = "", jahr: str = "",
+                      kamera: str = "", thema: str = "", ort: str = "", bereich: str = "",
+                      sortierung: str = "relevanz"):
+        img = _upload_bild(datei.file.read())
         modell = z.m.gesichter()
         if modell is None:
             raise HTTPException(503, f"Gesichtserkennung nicht verfügbar: {z.m.fehler.get('gesichter')}")
@@ -1068,10 +1079,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return sorted(zeilen, key=lambda r: -rang[r["id"]])
 
     def _upload_bild(daten: bytes) -> Image.Image:
-        from PIL import ImageOps
         try:
             img = Image.open(io.BytesIO(daten))
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = modelle.richtig_drehen(img).convert("RGB")
             img.thumbnail((2000, 2000))
             return img
         except Exception:
@@ -1177,11 +1187,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         def lauf():
             st = z.sortier_status
             try:
+                dubletten_auffrischen()  # vor dem Verschieben laden: danach passten die Pfade nicht mehr
                 erg = sortieren.ausfuehren(auftraege, s, daten_ordner() / "protokolle", echt=True,
                                            fortschritt=lambda n, g: st.update(fertig=n, gesamt=g),
                                            protokoll_angelegt=angelegt, pfade_melden=_pfade_aktualisieren,
                                            abbrechen=z.sortier_stop.is_set)
                 _pfade_aktualisieren(erg.pop("pfad_aenderungen"))
+                erg["pfade_geaendert"] = bool(z.pfad_umzug)  # Oberfläche: Suchergebnis neu holen
                 if prot_id:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
@@ -1190,8 +1202,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 st["ergebnis"] = erg
             except Exception as ex:
                 log.exception("Sortieren fehlgeschlagen")
-                st["ergebnis"] = {"fehler": [str(ex)]}
+                st["ergebnis"] = {"fehler": [str(ex)], "pfade_geaendert": bool(z.pfad_umzug)}
             finally:
+                try:
+                    _dubletten_umziehen()
+                except Exception:
+                    log.exception("Dubletten-Ergebnis nicht an die neuen Pfade angepasst")
                 st["laeuft"] = False
                 # ein Modell für ausführliche Beschreibungen kam während des Sortierens: jetzt loslegen
                 try:
@@ -1250,6 +1266,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
                           (pfad, st.st_mtime, st.st_size, r[0]))
                 geaendert.append(r[0])
+                if pfad != alt:
+                    z.pfad_umzug.append((r[0], alt, pfad))
         if veraltet:
             bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
@@ -1309,12 +1327,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = z.db.eins("SELECT * FROM protokolle WHERE id=?", (pid,))
         if not r:
             raise HTTPException(404)
+        if echt:
+            dubletten_auffrischen()  # vor dem Zurücklegen, siehe sortieren_start
         try:
             erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
         except FileNotFoundError as ex:
             raise HTTPException(404, str(ex))
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
+            _dubletten_umziehen()
             # zurückgeholte Bilder, die nicht (mehr) im Index stehen (z. B. Index inzwischen zurückgesetzt):
             # die Oberfläche startet dann einen Indexlauf
             erg["nicht_im_index"] = sum(1 for _i, alt, pfad in erg["pfad_aenderungen"] if alt != pfad
@@ -1358,10 +1379,32 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def dubletten_auffrischen():
         """Gespeichertes Ergebnis einmal laden (beim ersten Öffnen der Ansicht nach dem Start)."""
-        if not z.dubletten_geladen and not z.dubletten.status["laeuft"]:
-            z.dubletten_geladen = True
-            if z.dubletten_ergebnis is None:
-                z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+        with z.dubletten_lade_lock:
+            if not z.dubletten_geladen and not z.dubletten.status["laeuft"]:
+                if z.dubletten_ergebnis is None:
+                    z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+                z.dubletten_geladen = True
+
+    def _dubletten_umziehen():
+        """Sortieren und Rückgängig ändern Pfade: im Dublettenergebnis nachführen, sonst hieße es beim
+        Bereinigen „Das Bild zum Behalten ist nicht mehr da“. Die Größe bleibt die von der Suche: daran
+        erkennt das Bereinigen Dateien, die sich seitdem verändert haben."""
+        umzug, z.pfad_umzug = z.pfad_umzug, []
+        if not umzug or not z.dubletten_ergebnis:
+            return
+        eintraege: dict[int, list[dict]] = {}
+        for g in z.dubletten_ergebnis["gruppen"]:
+            for b in g["bilder"]:
+                eintraege.setdefault(b["id"], []).append(b)
+        geaendert = False
+        for bild_id, alt, neu in umzug:
+            for b in eintraege.get(bild_id, []):
+                if b["pfad"] == alt:
+                    p = Path(neu)
+                    b.update(pfad=neu, name=p.name, ordner=str(p.parent))
+                    geaendert = True
+        if geaendert:
+            dubletten_merken()
 
     @app.get("/api/dubletten")
     def dubletten_lesen(gruppen: bool = False):

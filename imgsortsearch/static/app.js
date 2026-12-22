@@ -79,8 +79,11 @@ const S = {
   bilder: [], gesamt: 0, gewaehlt: new Set(), letzter: null, fokus: null,
   modus: localStorage.getItem("modus") || "raster",
   person: null, personName: "", aehnlich: null, bildSuche: null, bereich: null,
-  laedt: false,
+  laedt: false, quellenFehlen: [],
 };
+
+// Pfad aus einem Eingabefeld: „Als Pfad kopieren“ im Explorer setzt Anführungszeichen drumherum
+function pfadAus(feld) { return $(feld).value.trim().replace(/^["“„](.*)["“”]$/, "$1").trim(); }
 
 function farbe(kat) { return S.farben[kat] || "#475069"; }
 
@@ -173,6 +176,8 @@ async function status() {
             + ((e.fehler || []).length ? `, ${e.fehler.length} Fehler (siehe Sortieren)` : ""), !!(e.fehler || []).length);
       }
       ladeProtokolle();
+      // umbenannt oder verschoben: Suchergebnis und Detailansicht zeigten sonst weiter die alten Namen und Pfade
+      if (e.pfade_geaendert) ergebnisNeu();
     }
     if (S.indexLief && !i.laeuft) {
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
@@ -985,6 +990,7 @@ document.addEventListener("keydown", (e) => {
     if (!$("#vollbild").hidden) { $("#vollbild").hidden = true; return; }
     if (!$("#dialog").hidden) { $("#dialog-nein").click(); return; }
     if (!$("#meta").hidden) { metaSchliessen(); return; }
+    if ($("#ansicht-karte").classList.contains("aktiv")) { window.karteAbbrechen?.(); return; }
   }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
@@ -1424,7 +1430,7 @@ ablage.addEventListener("drop", (e) => { e.preventDefault(); ablage.classList.re
 
 function sortierEinstellungen() {
   return {
-    modus: $("input[name=modus]:checked").value, ziel: $("#s-ziel").value.trim(), ordner: $("#s-ordner").value,
+    modus: $("input[name=modus]:checked").value, ziel: pfadAus("#s-ziel"), ordner: $("#s-ordner").value,
     umbenennen: $("#s-umbenennen").checked, name: $("#s-name").value, tags: $("#s-tags").value,
     schlagwoerter: $("#s-schlagwoerter").checked, beschreibung: $("#s-beschreibung").value,
     beschreibung_ueberschreiben: $("#s-beschr-ueber").checked,
@@ -1558,14 +1564,19 @@ async function ladeProtokolle() {
         status();
       }
       ladeProtokolle();
-      // eine Suche per Foto nicht verwerfen, sondern mit den zurückgelegten Bildern neu stellen
-      if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
-      else suchen(false, true);
+      ergebnisNeu();
     } catch (e) { b.disabled = false; toast(e.message, true); }
   });
 }
 
 /* ------------------------------------------------------------ Dubletten */
+
+// Dateien wurden verschoben, umbenannt oder zurückgelegt: Suchergebnis neu holen, Auswahl behalten.
+// Eine Suche per Foto nicht verwerfen, sondern neu stellen.
+function ergebnisNeu() {
+  if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
+  else suchen(false, true);
+}
 
 // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
 // Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
@@ -1580,7 +1591,7 @@ function ergebnisOhne(ids) {
 }
 
 // anzeigen: Gruppen erst nach Klick auf „Ergebnis anzeigen“ laden (bei zehntausenden Gruppen dauert das)
-const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false };
+const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false, stand: null };
 
 function gbText(n) {
   return n >= 1073741824 ? `${(n / 1073741824).toLocaleString("de", { maximumFractionDigits: 1 })} GB` : groesseText(n);
@@ -1663,7 +1674,9 @@ function zeigeDublettenStatus(d) {
       + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "")
       + (d.ergebnis.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     D.gruppen = d.ergebnis.gruppen;
-    // Auswahl merken, solange die Gruppe noch da ist
+    // Auswahl merken, solange die Gruppe noch da ist. Ein neues Suchergebnis vergibt die Nummern neu: dann von
+    // vorn. Erst hier leeren, nicht beim Start der Suche: bis dahin sind die alten Gruppen noch bedienbar.
+    if (D.stand !== d.ergebnis.zeit) { D.wahl = new Map(); D.stand = d.ergebnis.zeit; }
     const neu = new Map();
     const ohneWahl = [];
     D.gruppen.forEach((g) => {
@@ -1880,7 +1893,7 @@ async function dubBereinigen(gruppen, teil = false) {
   const n = auftrag.reduce((s, g) => s + g.weg.length, 0);
   if (!n) return;
   const ziel = $("input[name=d-ziel]:checked").value;
-  const quarantaene = $("#d-quarantaene").value.trim();
+  const quarantaene = pfadAus("#d-quarantaene");
   const bytes = gruppen.flatMap(dubWeg).reduce((s, b) => s + b.groesse, 0);
   const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const aehnlich = gruppen.filter((g) => g.art === "aehnlich").length;
@@ -1920,7 +1933,7 @@ $("#d-suchen").onclick = async () => {
   try {
     const d = await api("/api/dubletten");
     if (d.status.laeuft) await api("/api/dubletten/stop", { method: "POST" });
-    else { await api("/api/dubletten/suchen", { method: "POST" }); D.wahl = new Map(); }
+    else { await api("/api/dubletten/suchen", { method: "POST" }); }
     ladeDubletten();
   } catch (e) { toast(e.message, true); }
 };
@@ -2102,7 +2115,7 @@ $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
   if (!ids.length) return;
   const ziel = $("input[name=k-ziel]:checked").value;
-  const quarantaene = $("#k-quarantaene").value.trim();
+  const quarantaene = pfadAus("#k-quarantaene");
   const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
   const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
   const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;  // gerettete zählen nicht
@@ -2130,8 +2143,13 @@ $("#k-starten").onclick = async () => {
     const d = await api("/api/dateipruefung");
     if (d.status.laeuft) await api("/api/dateipruefung/stop", { method: "POST" });
     else {
-      const alles = $("#k-alles").checked;
-      await api("/api/dateipruefung/starten", { json: { modus: $("input[name=k-modus]:checked").value, alles } });
+      const alles = $("#k-alles").checked, modus = $("input[name=k-modus]:checked").value;
+      const u = d.ueberblick;
+      if (!alles && u.gesamt && !u.uebersprungen && (modus === "schnell" ? u.geprueft : u.gruendlich) >= u.gesamt) {
+        toast("Alle Bilder sind schon geprüft und unverändert. Zum Wiederholen „Alles neu prüfen“ einschalten.");
+        return;
+      }
+      await api("/api/dateipruefung/starten", { json: { modus, alles } });
       $("#k-alles").checked = false;
     }
     ladeKaputt();
@@ -2154,9 +2172,20 @@ function einstStand() {
   einstGeaendert = true;
   einstStand();
 }));
+function zeitKategorien(arbeit, freizeit) {
+  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
+  $("#e-az-kat").innerHTML = opt(arbeit);
+  $("#e-fz-kat").innerHTML = opt(freizeit);
+}
 function ladeEinstellungen() {
   modelleZeigen();
-  if (einstGeaendert) { zeichneQuellen(); kartenSpeicher(); return; }
+  if (einstGeaendert) {
+    // Eingaben behalten; die Kategorien können sich unter „Themen“ inzwischen geändert haben
+    zeitKategorien($("#e-az-kat").value, $("#e-fz-kat").value);
+    zeichneQuellen();
+    kartenSpeicher();
+    return;
+  }
   const e = S.einst;
   quellen = [...e.quellen];
   zeichneQuellen();
@@ -2166,9 +2195,7 @@ function ladeEinstellungen() {
   $$("#e-tage button").forEach((b) => b.onclick = () => { b.classList.toggle("an"); einstGeaendert = true; einstStand(); });
   $("#e-von").value = az.von;
   $("#e-bis").value = az.bis;
-  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
-  $("#e-az-kat").innerHTML = opt(az.kategorie);
-  $("#e-fz-kat").innerHTML = opt(az.kategorie_freizeit);
+  zeitKategorien(az.kategorie, az.kategorie_freizeit);
   $("#e-beschreibung").checked = e.beschreibung.aktiv;
   const lang = e.beschreibung.ausfuehrlich || {};
   $("#e-lang").checked = !!lang.aktiv;
@@ -2316,7 +2343,7 @@ async function quellenSpeichern() {
   }
 }
 function quelleHinzufuegen() {
-  const p = $("#e-quelle-neu").value.trim();
+  const p = pfadAus("#e-quelle-neu");
   $("#e-quelle-neu").value = "";
   // derselbe Ordner mit „\“ am Ende oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
   const norm = (x) => x.replace(/[\\/]+$/, "").toLowerCase();

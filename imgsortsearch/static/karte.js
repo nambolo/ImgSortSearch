@@ -107,6 +107,7 @@ async function ladePunkte(anpassen) {
     return m;
   });
   K.gruppe.addLayers(neu);
+  gezeigteAuffrischen();
   $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} Fotos mit Standort`
     + (r.ohne_gps ? ` · ${r.ohne_gps.toLocaleString("de")} ohne` : "");
   if (anpassen && neu.length) {
@@ -117,6 +118,17 @@ async function ladePunkte(anpassen) {
   }
 }
 
+// Inzwischen aussortierte Fotos aus der offenen Leiste nehmen (und neue im gewählten Rechteck zeigen)
+function gezeigteAuffrischen() {
+  if (!K.gezeigt) return;
+  const { ids, grenzen } = K.gezeigt;
+  const da = grenzen ? [...K.marker.values()].filter((m) => grenzen.contains(m.getLatLng()))
+    : ids.map((i) => K.marker.get(i)).filter(Boolean);
+  if (!da.length) { fotosSchliessen(); return; }
+  const alt = new Set(ids);
+  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) zeigeFotos(da, grenzen);
+}
+
 async function ladeKarte() {
   if (!K.karte) karteAnlegen();
   // Filterauswahl wie in der Suche
@@ -124,6 +136,7 @@ async function ladeKarte() {
     const alt = $(nach).value;
     $(nach).innerHTML = $(von).innerHTML;
     $(nach).value = alt;
+    if ($(nach).selectedIndex < 0) { $(nach).value = ""; fotosSchliessen(); }  // Kategorie inzwischen gelöscht
   }
   setTimeout(() => K.karte.invalidateSize(), 0);  // war die Ansicht versteckt, kennt Leaflet die Größe nicht
   const online = !!(S.einst.karte && S.einst.karte.online);
@@ -133,6 +146,7 @@ async function ladeKarte() {
     $("#k-kategorie").value = "";
     $("#k-jahr").value = "";
     fotosSchliessen();
+    if (K.auswahlModus) K.auswahlEnde();
   }
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
   await ladePunkte(!K.geladen && !K.ziel);
@@ -246,6 +260,7 @@ function bereichAuswahl() {
     $("#landkarte").classList.remove("auswahl");
     K.karte.dragging.enable();
   };
+  K.auswahlEnde = ende;
   $("#k-bereich").onclick = () => {
     if (K.auswahlModus) { ende(); return; }
     K.auswahlModus = true;
@@ -254,8 +269,14 @@ function bereichAuswahl() {
     K.karte.dragging.disable();
     toast("Mit gedrückter Maustaste ein Rechteck aufziehen");
   };
-  const abschliessen = () => {
+  const abschliessen = (e) => {
     if (!start || !K.rechteck) return;
+    if (e && e.type === "mouseup") {
+      // sehr schnell gezogen: zwischen Drücken und Loslassen kam womöglich keine Bewegung an
+      const g = K.karte.getSize(), p = K.karte.mouseEventToContainerPoint(e);
+      const ecke = L.point(Math.min(g.x, Math.max(0, p.x)), Math.min(g.y, Math.max(0, p.y)));
+      K.rechteck.setBounds(L.latLngBounds(start, K.karte.containerPointToLatLng(ecke)));
+    }
     start = null;
     ende();
     const b = K.rechteck.getBounds();
@@ -267,6 +288,12 @@ function bereichAuswahl() {
     const drin = [...K.marker.values()].filter((m) => b.contains(m.getLatLng()));
     if (!drin.length) { toast("In diesem Bereich sind keine Fotos."); fotosSchliessen(); return; }
     zeigeFotos(drin, b);
+  };
+  // Esc: ein angefangenes Rechteck verwerfen, sonst die Fotoleiste schließen
+  window.karteAbbrechen = () => {
+    if (!K.auswahlModus) { fotosSchliessen(); return; }
+    if (start) { start = null; K.rechteck.remove(); K.rechteck = null; }
+    ende();
   };
   K.karte.on("mousedown", (e) => {
     if (!K.auswahlModus) return;

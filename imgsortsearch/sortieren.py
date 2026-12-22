@@ -575,6 +575,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     if modus == "nur_taggen" and not s.get("umbenennen") and not schlagwoerter \
             and s.get("beschreibung", "beste") == "keine":
         raise ValueError("Nichts zu tun: weder umbenennen noch Schlagwörter oder Beschreibung schreiben.")
+    if s.get("umbenennen") and not str(s.get("name") or "").strip():
+        raise ValueError("Bitte ein Namensschema eintragen, z. B. {datum:%Y-%m-%d}_{original}.")  # sonst hießen alle "_"
     if tags_modus == "einbetten" and not shutil.which("exiftool"):
         raise ValueError("Für eingebettete Tags wird exiftool gebraucht. Alternative: XMP-Datei daneben.")
 

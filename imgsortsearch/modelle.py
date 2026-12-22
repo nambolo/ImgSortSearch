@@ -121,6 +121,18 @@ def _als_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
+def richtig_drehen(img: Image.Image) -> Image.Image:
+    """Nach der EXIF-Angabe drehen. Unlesbare EXIF-Daten (kommen bei PNG und WebP vor) machen das Bild selbst
+    nicht kaputt: dann bleibt es, wie es ist."""
+    try:
+        return ImageOps.exif_transpose(img)
+    except MemoryError:
+        raise
+    except Exception as e:
+        log.info("EXIF-Drehung nicht lesbar: %s", e)
+        return img
+
+
 def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
     """Öffnet ein Bild (auch HEIC, RAW über die eingebettete Vorschau), richtig gedreht, RGB."""
     pfad = Path(pfad)
@@ -137,6 +149,10 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                 if f < 1:
                     img.draft("RGB", (max(1, int(w * f)), max(1, int(h * f))))
             img.load()
+        except (PermissionError, MemoryError):
+            # Datei gerade gesperrt oder Arbeitsspeicher voll: das Bild ist nicht kaputt. Nicht auf das winzige
+            # eingebettete Vorschaubild ausweichen, der Aufrufer versucht es später noch einmal
+            raise
         except Exception:
             img = None
     if img is None:
@@ -155,7 +171,7 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                 break
         else:
             raise ValueError(f"Keine Vorschau in {pfad.name}")
-    img = ImageOps.exif_transpose(img)
+    img = richtig_drehen(img)
     if img.mode != "RGB":
         img = _als_rgb(img)
     if max_kante:

@@ -8,6 +8,7 @@ Bereits erledigte Schritte werden übersprungen, ein Abbruch verliert also nicht
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
 import threading
@@ -186,11 +187,31 @@ def quarantaene_ordner(e: Einstellungen) -> Path:
     return Path((e.get("dubletten") or {}).get("quarantaene") or (daten_ordner() / "dubletten-quarantaene"))
 
 
+def jpeg_speichern(p: Path, img, quality: int) -> None:
+    """Zwischengespeichertes Bild in einem Zug ersetzen: die Oberfläche liest es womöglich gerade, und beim
+    Beenden mitten im Schreiben bliebe ein abgeschnittenes Bild liegen."""
+    puffer = io.BytesIO()
+    img.save(puffer, "JPEG", quality=quality)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(puffer.getvalue())
+        try:
+            tmp.replace(p)
+        except PermissionError:  # Windows: die alte Datei wird gerade gelesen, dann hineinschreiben
+            p.write_bytes(puffer.getvalue())
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def vorschau_erzeugen(bild_id: int, img) -> Path:
     p = vorschau_pfad(bild_id)
     klein = img.copy()
     klein.thumbnail((VORSCHAU_KANTE, VORSCHAU_KANTE))
-    klein.save(p, "JPEG", quality=82)
+    jpeg_speichern(p, klein, quality=82)
     return p
 
 
@@ -306,7 +327,15 @@ def lade_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle, laden: bool 
 
 def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None = None) -> int:
     """Wendet Themen, Arbeitszeit und Regeln auf alle Bilder an (ohne neue Analyse).
-    ``nur``: nur diese Bilder (z. B. nachdem ihr Datum im Metadaten-Editor geändert wurde)."""
+    ``nur``: nur diese Bilder (z. B. nachdem ihr Datum im Metadaten-Editor geändert wurde).
+
+    Immer nur ein Durchgang zur Zeit: sonst wurde bei zwei schnell nacheinander gespeicherten Einstellungen der
+    ältere womöglich zuletzt fertig, und alle Bilder standen nach den alten Einstellungen da."""
+    with db.einordnen_lock:
+        return _alle_neu_einordnen(db, e, modelle_, nur)
+
+
+def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None) -> int:
     ids, mat = db.clip_matrix()
     if nur is not None:
         nur = sorted({int(i) for i in nur})
@@ -374,6 +403,7 @@ class Indexer:
         self._zuletzt_aktiv: set[str] = set()
         self._gesicht_fehler, self._besch_fehler, self._ocr_fehler = FehlerFolge(5), FehlerFolge(3), FehlerFolge(5)
         self._fehlt: set[int] = set()
+        self._gesperrt: set[int] = set()  # Teil von _fehlt: Datei ist da, ließ sich aber gerade nicht öffnen
         self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
@@ -410,6 +440,7 @@ class Indexer:
         self._setze(laeuft=True, fehler=[], start=time.time(), meldung="", zeiten="")
         self.m.fehler_vergessen()  # Modelle, die beim letzten Mal fehlten, erneut versuchen
         self._fehlt = set()  # Bilder, deren Datei in diesem Lauf nicht da war (Laufwerk getrennt)
+        self._gesperrt = set()
         self._ausgesetzt = set()
         try:
             self._bildmodell_pruefen()
@@ -426,8 +457,8 @@ class Indexer:
                 if self._stop.is_set() or not self._offen_ohne_fehlende(self._zuletzt_aktiv or None):
                     break
                 self.analysieren(schritte)
-            if self._fehlt:
-                self._fehler(f"{_zahl(len(self._fehlt))} Bilder nicht gefunden (Laufwerk getrennt?). "
+            if weg := len(self._fehlt - self._gesperrt):
+                self._fehler(f"{_zahl(weg)} Bilder nicht gefunden (Laufwerk getrennt?). "
                              f"Sie werden beim nächsten Lauf analysiert, wenn sie wieder da sind.")
             if not self._stop.is_set():
                 self.satzvektoren_nachtragen()
@@ -454,6 +485,12 @@ class Indexer:
         if alt is None:
             self.db.meta_setzen("clip_kennung", kennung)
         elif alt != kennung:
+            if self.m.clip() is None:
+                # nicht ladbar (offline, Tippfehler im Namen): die alten Bildvektoren behalten, sonst müsste nach
+                # dem Zurückstellen alles neu berechnet werden
+                self._fehler(f"Neues Bildmodell nicht verfügbar, die bisherigen Bildvektoren bleiben: "
+                             f"{self.m.fehler.get('clip')}")
+                return
             log.info("Bildmodell gewechselt (%s -> %s), Bildvektoren werden neu berechnet", alt, kennung)
             with self.db.verbindung() as v:
                 # auch die Satzvektoren der ausführlichen Beschreibungen stammen vom Bildmodell (Textteil)
@@ -483,6 +520,8 @@ class Indexer:
         gefunden = list({os.path.normcase(str(t[0])): t for t in gefunden}.values())
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
+
+        bekannt = self._schreibweise_angleichen(bekannt, gefunden)
 
         # verschwundene Dateien austragen (nur unterhalb erreichbarer Quellen)
         erreichbar = [str(Path(q)) for q in self.e["quellen"] if Path(q).is_dir()]
@@ -526,6 +565,25 @@ class Indexer:
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
                 r["id"] for r in self.db.abfrage("SELECT id FROM bilder WHERE suchtext IS NULL OR suchtext=''"))
+
+    def _schreibweise_angleichen(self, bekannt: dict, gefunden: list) -> dict:
+        """Windows unterscheidet Groß- und Kleinschreibung nicht: wurde ein Ordner nur in der Schreibweise geändert
+        (Fotos -> fotos) oder so neu eingetragen, sind es dieselben Dateien. Pfade im Index anpassen, statt die
+        Bilder auszutragen und ohne Kategorien und Personen neu aufzunehmen. (Linux: normcase ändert nichts.)"""
+        neu = [str(p) for p, _, _ in gefunden if str(p) not in bekannt]
+        if not neu:
+            return bekannt
+        vorhanden = {str(p) for p, _, _ in gefunden}
+        alt = {os.path.normcase(p): p for p in bekannt if p not in vorhanden}
+        paare = [(p, alt[k]) for p in neu if (k := os.path.normcase(p)) in alt]
+        if not paare:
+            return bekannt
+        with self.db.verbindung() as v:
+            v.executemany("UPDATE bilder SET pfad=? WHERE id=?", [(p, bekannt[a][0]) for p, a in paare])
+        bekannt = dict(bekannt)
+        for p, a in paare:
+            bekannt[p] = bekannt.pop(a)
+        return bekannt
 
     def _metadaten_lesen(self, pfade: list[Path]) -> None:
         """Metadaten in Stapeln lesen, mehrere exiftool parallel. Jeder Stapel wird sofort gespeichert:
@@ -797,11 +855,18 @@ class Indexer:
                         # Vorschau ließ sich nicht speichern (z. B. Festplatte des Programmordners voll):
                         # das Bild ist nicht kaputt, die Oberfläche erzeugt die Vorschau später selbst
                         self._fehler(f"Vorschaubild {Path(z['pfad']).name} nicht gespeichert: {ex}")
-                        vorschau_pfad(z["id"]).unlink(missing_ok=True)
+                        caches_entfernen(bild_ids=[z["id"]])
                 if tensoren is not None and not z["schritt_clip"] and hasattr(clip, "vorbereiten"):
                     with zeiten.messen("clip_vorbereiten"):
                         tensoren[z["id"]] = clip.vorbereiten(img)
             return z, img
+        except (PermissionError, MemoryError) as ex:
+            # von einem anderen Programm gesperrt oder Arbeitsspeicher voll: nicht kaputt, nächster Lauf
+            self._fehler(f"{Path(z['pfad']).name} ließ sich gerade nicht öffnen, kommt beim nächsten Lauf dran: "
+                         f"{ex or type(ex).__name__}")
+            self._gesperrt.add(z["id"])
+            self._fehlt.add(z["id"])
+            return None
         except Exception as ex:
             if not _datei_da(z["pfad"]):
                 # Datei (oder das ganze Laufwerk) beim Lesen verschwunden: nicht dauerhaft als kaputt
@@ -986,8 +1051,8 @@ class Indexer:
                         self._setze(aktuell=z["id"], aktuell_pfad=z["pfad"])
                     except Exception as ex:  # Datei kaputt: nicht bei jedem Lauf neu versuchen
                         self._fehler(f"Ausführliche Beschreibung {Path(z['pfad']).name}: {ex}")
-                        if not _datei_da(z["pfad"]):
-                            continue  # Laufwerk getrennt: beim nächsten Lauf nachholen
+                        if isinstance(ex, (PermissionError, MemoryError)) or not _datei_da(z["pfad"]):
+                            continue  # gesperrt oder Laufwerk getrennt: beim nächsten Lauf nachholen
                         with self.db.verbindung() as v:
                             v.execute("UPDATE bilder SET schritt_lang=1 WHERE id=?", (z["id"],))
                 if not geladen:
