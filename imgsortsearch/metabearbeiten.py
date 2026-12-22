@@ -99,7 +99,9 @@ def _wert(aenderung: dict) -> str:
     return " ".join(wert.split("\n")) if aenderung.get("liste") else wert
 
 
-def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str]:
+def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str], sprachen: set[str] = frozenset()) -> list[str]:
+    """``sprachen``: Felder, die es zusätzlich mit Sprachangabe gibt (XMP-dc:Description-de). Dort nur den
+    Standardtext ändern: ohne die Angabe löscht exiftool alle anderen Sprachen."""
     args = ["-P", "-charset", "filename=utf8", "-charset", "iptc=utf8"]
     if any(str(a.get("schluessel", "")).upper().startswith("IPTC") for a in aenderungen):
         # nur wenn IPTC geschrieben wird: sonst bekäme jedes JPG IPTC-Einträge, und eine Änderung, die
@@ -125,7 +127,7 @@ def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str]) -> list[str
             teile = [t.strip() for t in wert.split(",") if t.strip()]
             args += [f"-{schluessel}={t}" for t in teile]  # erste Zuweisung ersetzt die alte Liste
         else:
-            args.append(f"-{schluessel}={wert}")  # leer: Feld löschen
+            args.append(f"-{schluessel}{'-x-default' if schluessel in sprachen else ''}={wert}")  # leer: Feld löschen
     args.append(str(pfad))
     return args
 
@@ -138,7 +140,13 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         raise ValueError(grund)
     if not aenderungen:
         raise ValueError("Keine Änderungen.")
-    args = _argumente(pfad, aenderungen, _schreibbare_namen(exif))
+    geaendert = [str(a.get("schluessel", "")).strip() for a in aenderungen]
+    sprachen = set()
+    if any(k.startswith("XMP") for k in geaendert):
+        vorhanden = exif.lesen_json(["-G1", "-XMP:all", str(pfad)])
+        sprachen = {k for k in geaendert if any(re.fullmatch(re.escape(k) + r"-[a-z]{2,3}(-[A-Za-z0-9]+)*", v)
+                                                for v in vorhanden)}
+    args = _argumente(pfad, aenderungen, _schreibbare_namen(exif), sprachen)
     sicherung = Path(str(pfad) + "_original")
     if sicherung.exists() and str(sicherung) not in sortieren._eigene_sicherungen(protokoll_ordner):
         raise ValueError(f"Neben dem Bild liegt schon eine Sicherung ({sicherung.name}), die nicht von "
@@ -155,25 +163,37 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         zwischen.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(pfad, zwischen)
         args = ["-overwrite_original_in_place"] + args
+    umgestellt = False
+
+    def verwerfen():
+        """Nichts gespeichert: auch das Umstellen der alten IPTC-Texte zurücknehmen."""
+        if umgestellt and vorher.exists():
+            sortieren._zurueckholen(vorher, pfad)
+        _weg(zwischen)
+
+    vorher = sicherung if sicherung_neu else zwischen
     try:
+        if any(k.upper().startswith("IPTC") for k in geaendert):
+            umgestellt = sortieren._iptc_umstellen(pfad, sicherung_neu, exif)
+            if umgestellt:  # Zeichensatz steht jetzt drin; noch einmal gesetzt gälte jede Ablehnung als gespeichert
+                args.remove("-codedcharacterset=utf8")
         meldung = exif.befehl(args)
     except Exception:
-        _weg(zwischen)
+        verwerfen()
         raise
     warnungen = [z.split(":", 1)[-1].strip() for z in meldung.splitlines()
                  if z.startswith("Warning") and "[minor]" not in z.lower()]
     m = re.search(r"(\d+) image files? updated", meldung)
     nichts = "Nothing to do" in meldung  # z. B. nur ein ungültiges Datum: exiftool schreibt gar nichts
     if not nichts and ("Error" in meldung or ("updated" not in meldung and "unchanged" not in meldung)):
-        _weg(zwischen)
+        verwerfen()
         raise ValueError(" ".join(meldung.split()) or "exiftool: keine Rückmeldung")
-    vorher = sicherung if sicherung_neu else zwischen
     if m and int(m.group(1)) and vorher.exists() and sortieren._gleich(pfad, vorher):
         m = None  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
         if sicherung_neu:
             sicherung.unlink()
     if not (m and int(m.group(1))) or not vorher.exists():
-        _weg(zwischen)
+        verwerfen()
         return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
     eintrag = {"op": "eingebettet", "ziel": str(pfad), "sicherung": str(vorher),
                "sicherung_stand": sortieren._stand(vorher), "bild_id": bild_id, "stand": sortieren._stand(pfad),

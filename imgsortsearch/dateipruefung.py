@@ -547,7 +547,13 @@ def retten(pfad: Path) -> dict:
         kw["icc_profile"] = icc
     ziel = _freier_name(pfad.parent, f"{pfad.stem}_repariert", endung)
     puffer = io.BytesIO()
-    img.save(puffer, "JPEG" if endung == ".jpg" else "PNG", **kw)
+    try:
+        img.save(puffer, "JPEG" if endung == ".jpg" else "PNG", **kw)
+    except Exception:  # Metadaten kaputt oder zu groß für JPEG (über 64 KB): das Bild trotzdem retten
+        for k in ("exif", "icc_profile"):
+            kw.pop(k, None)
+        puffer = io.BytesIO()
+        img.save(puffer, "JPEG" if endung == ".jpg" else "PNG", **kw)
     _neu_schreiben(ziel, puffer.getvalue())
     _zeit_uebernehmen(pfad, ziel)
     return {"ziel": str(ziel), "art": art, "breite": img.width, "hoehe": img.height}

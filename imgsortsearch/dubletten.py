@@ -28,7 +28,7 @@ from PIL import Image
 from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
-from .sortieren import MARKER, _hash, _sidecars, _verschieben, ordner_anlegen
+from .sortieren import MARKER, ProtokollFehler, _hash, _sidecars, _verschieben, ordner_anlegen
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -467,11 +467,23 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     prot_datei = protokoll_ordner / prot_name(lauf)
     erledigt, fehler, bytes_ = [], [], 0
     lauf_ordner = quarantaene / lauf
-    with open(prot_datei, "a", encoding="utf-8") as prot:
+    prot = open(prot_datei, "a", encoding="utf-8")
+    try:
         def schreibe(e):
             e["zeit"] = datetime.now().isoformat(timespec="seconds")
-            prot.write(json.dumps(e, ensure_ascii=False) + "\n")
-            prot.flush()
+            try:
+                prot.write(json.dumps(e, ensure_ascii=False) + "\n")
+                prot.flush()
+            except OSError as ex:
+                raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({ex})") from ex
+
+        def verschieben(q: Path, z: Path):
+            _verschieben(q, z)  # über Laufwerke: nie eine halbe Datei unter dem Zielnamen
+            try:
+                schreibe({"op": "verschoben", "quelle": str(q), "ziel": str(z)})
+            except ProtokollFehler:  # Platte voll: ohne Eintrag ließe es sich nicht rückgängig machen
+                _verschieben(z, q)
+                raise
 
         schreibe({"op": "start", "ordner_protokolliert": True})
         if protokoll_angelegt:
@@ -482,7 +494,12 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                 fehler.append("Angehalten (Programm beendet), der Rest bleibt liegen.")
                 break
             p = pfade.get(i)
-            if p is None or not p.exists():
+            try:
+                fehlt = p is None or not p.exists()
+            except OSError as ex:  # kein Zugriff, Lesefehler der Platte: nur diese Datei auslassen
+                fehler.append(f"{p}: {ex}")
+                continue
+            if fehlt:
                 fehler.append(f"Nicht gefunden: {p or i}")
                 continue
             if _datei_kennung(p) in behalten_dateien:
@@ -492,14 +509,18 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                 groesse = p.stat().st_size
                 begleiter = _sidecars(p)
                 if art == "papierkorb":
-                    papierkorb.hineinlegen(p)
+                    # vorher eintragen: aus dem Papierkorb kommt sie sonst nur über den Explorer zurück. Klappt das
+                    # Hineinlegen nicht, liegt die Datei noch da, und Rückgängig überspringt sie
                     schreibe({"op": "papierkorb", "quelle": str(p), "ziel": str(p)})
+                    papierkorb.hineinlegen(p)
                     erledigt.append(i)  # Bild ist weg: zählt, auch wenn eine XMP-Datei danach scheitert
                     bytes_ += groesse
                     for x in begleiter:
                         try:
                             papierkorb.hineinlegen(x)
                             schreibe({"op": "papierkorb", "quelle": str(x), "ziel": str(x)})
+                        except ProtokollFehler:
+                            raise
                         except OSError as ex:
                             fehler.append(f"{x}: {ex}")
                 else:
@@ -514,8 +535,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                         # die aussortierten Dateien nicht wieder ein (z. B. Quarantäne in einem Bilder-Ordner)
                         (lauf_ordner / MARKER).write_text("Von ImgSortSearch aussortiert.\n", encoding="utf-8")
                     ordner_anlegen(ziel.parent, schreibe)
-                    _verschieben(p, ziel)  # über Laufwerke: nie eine halbe Datei unter dem Zielnamen
-                    schreibe({"op": "verschoben", "quelle": str(p), "ziel": str(ziel)})
+                    verschieben(p, ziel)
                     erledigt.append(i)
                     bytes_ += groesse
                     for x in begleiter:
@@ -525,12 +545,21 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                             fehler.append(f"XMP-Datei bleibt liegen (Name in der Quarantäne belegt): {x}")
                             continue
                         try:
-                            _verschieben(x, x_ziel)
-                            schreibe({"op": "verschoben", "quelle": str(x), "ziel": str(x_ziel)})
+                            verschieben(x, x_ziel)
+                        except ProtokollFehler:
+                            raise
                         except OSError as ex:
                             fehler.append(f"{x}: {ex}")
+            except ProtokollFehler as ex:
+                fehler.insert(0, f"{p}: {ex}")
+                break
             except Exception as ex:
                 fehler.append(f"{p}: {ex}")
+    finally:
+        try:
+            prot.close()
+        except OSError:  # Platte voll: steht schon in den Fehlern
+            pass
     if not erledigt:
         prot_datei.unlink(missing_ok=True)
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
@@ -620,3 +649,18 @@ def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
     erg["gruppen"] = neu
     erg["gespeichert"] = True
     return erg
+
+
+def pfade_auffrischen(db: Datenbank, erg: dict) -> None:
+    """Wurde während der Suche sortiert, stehen im Ergebnis noch alte Pfade: an den Index anpassen (gleiche
+    Nummer und Größe). Sonst hieße es beim Bereinigen „Das Bild zum Behalten ist nicht mehr da“."""
+    bilder = [b for g in erg.get("gruppen") or [] for b in g["bilder"]]
+    for a in range(0, len(bilder), 900):
+        teil = bilder[a:a + 900]
+        zeilen = {r["id"]: r for r in db.abfrage(
+            f"SELECT id, pfad, groesse FROM bilder WHERE id IN ({','.join('?' * len(teil))})", [b["id"] for b in teil])}
+        for b in teil:
+            r = zeilen.get(b["id"])
+            if r and r["pfad"] != b["pfad"] and r["groesse"] == b["groesse"]:
+                p = Path(r["pfad"])
+                b.update(pfad=r["pfad"], name=p.name, ordner=str(p.parent))
