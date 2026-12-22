@@ -149,11 +149,13 @@ async function ladeKarte() {
     if (K.auswahlModus) K.auswahlEnde();
   }
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
-  await ladePunkte(!K.geladen && !K.ziel);
+  // beim ersten Mal auf die Fotos einpassen, auch wenn die Karte bis eben noch leer war (Indexlauf)
+  await ladePunkte((!K.geladen || !K.punkte.length) && !K.ziel);
   K.geladen = true;
   if (K.ziel) { const z = K.ziel; K.ziel = null; springeZu(z); }
 }
 window.ladeKarte = ladeKarte;
+window.kartenbilderNeu = () => { if (K.kacheln) K.kacheln.redraw(); };
 ["#k-kategorie", "#k-jahr"].forEach((s) => $(s).addEventListener("change", () => {
   fotosSchliessen();  // die gezeigten Fotos passen sonst nicht mehr zum Filter
   ladePunkte(true).catch((e) => toast(e.message, true));
@@ -206,6 +208,8 @@ function ortsText(marker) {
 // Gruppe enthielte auch Fotos der Nachbargruppen).
 function zeigeFotos(marker, grenzen) {
   if (!marker.length) { $("#k-fotos").hidden = true; return; }
+  // Gruppe oder Foto angeklickt: ein vorher aufgezogenes Rechteck gehört nicht zu diesen Fotos
+  if (!grenzen && K.rechteck) { K.rechteck.remove(); K.rechteck = null; }
   K.gezeigt = { ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
   $("#k-fotos-titel").textContent = `${marker.length.toLocaleString("de")} ${marker.length === 1 ? "Foto" : "Fotos"}`;
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";

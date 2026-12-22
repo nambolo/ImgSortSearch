@@ -44,6 +44,7 @@ class Zustand:
         if personen.modellwechsel_pruefen(self.db):
             log.info("Gesichtsmodell gewechselt, Gesichter werden beim nächsten Indexlauf neu erkannt")
         self.fenster = None           # pywebview-Fenster, falls vorhanden
+        self.einordnungen = 0         # fertige Neu-Einordnungen nach geänderten Einstellungen (für die Oberfläche)
         self.sortier_status = {"laeuft": False, "fertig": 0, "gesamt": 0, "ergebnis": None}
         # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
         self.sortier_lock = threading.Lock()
@@ -184,8 +185,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # "fertig", aber noch die (während des Laufs nur alle paar Sekunden gezählten) alten Zahlen
         index = dict(z.indexer.status)
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
-        return {"index": index, "einordnet": bool(einordnen_offen), "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
+        return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
+                "einordnungen": z.einordnungen,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
 
@@ -257,7 +259,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not z.m.download.starten(a["modell"]) and modelle.ausfuehrlich_vorhanden(a["modell"]):
                 z._nach_download(a["modell"])
         if any(k in neu for k in ("kategorien", "arbeitszeit", "inhalt", "schwelle", "regeln", "themen")):
-            _einordnen_starten()
+            threading.Thread(target=_einordnen, daemon=True).start()
         return werte
 
     def _namen_pruefen(neu: dict):
@@ -291,24 +293,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             _dubletten_ohne(set(ids))
         return {"einstellungen": werte, "entfernt": entfernt}
 
-    einordnen_offen: list[int] = []  # laufende Durchgänge im Hintergrund (die Oberfläche wartet darauf)
-
-    def _einordnen_starten():
-        einordnen_offen.append(1)  # vor der Antwort: gleich danach fragt die Oberfläche den Stand ab
-
-        def lauf():
-            try:
-                _einordnen()
-            finally:
-                einordnen_offen.pop()
-        threading.Thread(target=lauf, daemon=True).start()
-
     def _einordnen():
         try:
             if lade_themen(z.db, z.e, z.m, laden=False) is None and z.db.eins(
                     "SELECT 1 FROM bilder WHERE clip IS NOT NULL LIMIT 1"):
                 lade_themen(z.db, z.e, z.m, laden=True)  # neue Themen brauchen das Modell
             alle_neu_einordnen(z.db, z.e, z.m)
+            z.einordnungen += 1
         except Exception:
             log.exception("Neu einordnen fehlgeschlagen")
 
@@ -925,7 +916,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if daten is None:
             return Response(status_code=404)
         art = "image/jpeg" if daten.startswith(b"\xff\xd8") else "image/png"
-        return Response(daten, media_type=art, headers={"Cache-Control": "max-age=86400"})
+        # nicht im Browser aufheben: sonst blieben Kartenbilder nach „Gespeicherte Kartenbilder löschen“ noch
+        # einen Tag lang sichtbar. Sie liegen ohnehin im Datenordner auf diesem Rechner.
+        return Response(daten, media_type=art, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/karte/leeren")
     def karte_leeren():
@@ -1055,7 +1048,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _regeln_mit_gesichtern_anwenden():
         """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
         if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
-            _einordnen_starten()
+            threading.Thread(target=_einordnen, daemon=True).start()
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
