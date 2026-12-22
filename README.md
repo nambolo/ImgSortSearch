@@ -28,6 +28,9 @@ Aktualisieren: **`update.bat`** doppelklicken. Holt den neuesten Stand von GitHu
 wird ein portables git nach `umgebung\git` geladen) und zieht neue Pakete nach. `umgebung` und `daten`
 (Index, Einstellungen, Modelle) bleiben erhalten. Funktioniert auch mit einem Ordner aus dem ZIP-Download.
 
+Ordner verschoben oder umbenannt: danach einmal **`install.bat`** (oder `update.bat`) doppelklicken, das passt die
+Python-Umgebung an den neuen Ort an.
+
 Hat exiftool bei der Installation nicht geklappt: **`exiftool-nachladen.bat`** doppelklicken. Das lädt nur exiftool, alles andere bleibt.
 
 Deinstallieren: den Ordner löschen.

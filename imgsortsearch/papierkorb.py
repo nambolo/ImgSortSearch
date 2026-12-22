@@ -92,9 +92,17 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None) -> bool:
     pfad = Path(pfad)
     if pfad.exists():
         return False
+    # hineinlegen übergibt Windows den aufgelösten Pfad; liegt der Bilder-Ordner hinter einer Verknüpfung
+    # (Junction, subst-Laufwerk), steht im Papierkorb also nicht der Pfad aus dem Index
+    pfade = [pfad]
+    try:
+        pfade.append(pfad.resolve())
+    except OSError:
+        pass
     if ordner is None:
-        ordner = _ordner(os.path.splitdrive(str(pfad))[0])
-    ziel = os.path.normcase(str(pfad))
+        ordner = [o for lw in dict.fromkeys(os.path.splitdrive(str(p))[0].upper() for p in pfade)
+                  for o in _ordner(lw)]
+    ziele = {os.path.normcase(str(p)) for p in pfade}
     beste = None
     for o in ordner:
         for info in o.glob("$I*"):
@@ -102,7 +110,7 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None) -> bool:
                 orig, zeit = lies_info(info)
             except (OSError, struct.error, UnicodeDecodeError):
                 continue
-            if os.path.normcase(orig) == ziel and (beste is None or zeit > beste[1]):
+            if os.path.normcase(orig) in ziele and (beste is None or zeit > beste[1]):
                 beste = (info, zeit)
     if beste is None:
         return False

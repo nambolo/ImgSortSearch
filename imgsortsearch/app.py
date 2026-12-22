@@ -46,8 +46,9 @@ def main(argv=None) -> int:
         # start.bat doppelt geklickt (das Fenster braucht ein paar Sekunden): kein zweites Programm auf
         # demselben Index starten, sondern das laufende Fenster zeigen
         logging.getLogger(__name__).info("ImgSortSearch läuft schon, hole das vorhandene Fenster nach vorne")
-        _vorhandenes_zeigen()
-        return 0
+        sperre = _zeigen_oder_uebernehmen()
+        if sperre is None:
+            return 0
     import uvicorn
     from .server import Zustand, erstelle_app
 
@@ -68,7 +69,7 @@ def main(argv=None) -> int:
     if args.ohne_fenster:
         print(f"ImgSortSearch läuft auf {url}")
         server.run()
-        return 0
+        return _beenden(zustand, server, None)
 
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
@@ -78,6 +79,8 @@ def main(argv=None) -> int:
         time.sleep(0.1)
     if not server.started:
         logging.getLogger(__name__).error("Server konnte nicht starten (Port %s)", port)
+        fehler_melden(f"ImgSortSearch konnte nicht starten (Port {port}).\n\n"
+                      f"Einzelheiten stehen in {logdatei}")
         return 1
 
     webview = None
@@ -112,6 +115,49 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     return _beenden(zustand, server, t)
+
+
+def _zeigen_oder_uebernehmen(warten: float = 75.0):
+    """Zweiter Start: das laufende Fenster nach vorne holen (Ergebnis None). Wird das andere Programm gerade
+    beendet (es macht noch die aktuelle Datei fertig), auf sein Ende warten und dann selbst starten
+    (Ergebnis: die Sperre). Früher öffnete sich dann ein Browser mit einer Seite, die gleich darauf tot war."""
+    ende = time.monotonic() + warten
+    while True:
+        if _vorhandenes_zeigen(0):
+            return None
+        sperre = _instanz_sperren()
+        if sperre is not None:
+            return sperre
+        if time.monotonic() > ende:
+            logging.getLogger(__name__).warning("Laufendes ImgSortSearch antwortet nicht")
+            fehler_melden("ImgSortSearch läuft schon, antwortet aber nicht.\n\nBitte im Task-Manager den Prozess "
+                          "„pythonw.exe“ beenden oder den Rechner neu starten und dann erneut starten.")
+            return None
+        time.sleep(0.5)
+
+
+def fehler_melden(text: str) -> None:
+    """Fehler beim Start sichtbar machen: mit pythonw.exe gibt es keine Konsole, ein Doppelklick auf start.bat
+    bliebe sonst ohne jede Reaktion."""
+    if sys.platform != "win32":
+        print(text, file=sys.stderr)
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, "ImgSortSearch", 0x10 | 0x10000)  # Fehlersymbol, Vordergrund
+    except Exception:
+        logging.getLogger(__name__).exception("Meldung konnte nicht gezeigt werden")
+
+
+def starten() -> int:
+    """main() für start.bat: ein Absturz beim Start wird angezeigt, nicht nur ins Log geschrieben."""
+    try:
+        return main()
+    except Exception as ex:
+        logging.getLogger(__name__).exception("Start fehlgeschlagen")
+        fehler_melden(f"ImgSortSearch konnte nicht starten:\n{type(ex).__name__}: {ex}\n\n"
+                      f"Einzelheiten stehen in {daten_ordner() / 'imgsortsearch.log'}")
+        return 1
 
 
 def _instanz_sperren():
@@ -155,7 +201,6 @@ def _vorhandenes_zeigen(warten: float = 20.0) -> bool:
             return True
         except Exception:
             if time.monotonic() > ende:
-                logging.getLogger(__name__).warning("Laufendes ImgSortSearch antwortet nicht")
                 return False
             time.sleep(0.5)
 
@@ -184,14 +229,17 @@ def _beenden(zustand, server, t, warten: float = 60.0) -> int:
     """Fenster zu: laufende Arbeiten anhalten. Sortieren und Aussortieren machen die aktuelle Datei noch fertig,
     sonst bräche das Programmende mitten im Kopieren oder Verschieben ab (halbe Zwischendatei im Ziel, oder ein
     Bild läge doppelt da, ohne dass Rückgängig davon weiß)."""
+    zustand.beenden.set()
     zustand.indexer.stoppen()
     zustand.sortier_stop.set()
     zustand.dubletten_stop.set()
     zustand.pruef_stop.set()
     ende = time.monotonic() + warten
-    while time.monotonic() < ende and (zustand.sortier_status.get("laeuft") or zustand.aussortieren_lock.locked()):
+    while time.monotonic() < ende and (zustand.sortier_status.get("laeuft") or zustand.aussortieren_lock.locked()
+                                       or zustand.retten_lock.locked()):
         time.sleep(0.1)
     zustand.indexer.stoppen()  # nach dem Sortieren startet womöglich ein Indexlauf (neues Modell): auch anhalten
     server.should_exit = True
-    t.join(timeout=5)
+    if t is not None:
+        t.join(timeout=5)
     return 0

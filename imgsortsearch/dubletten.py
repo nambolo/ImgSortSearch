@@ -13,10 +13,12 @@ Windows-Papierkorb. Jeder Lauf hat ein Protokoll und lässt sich rückgängig ma
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -176,11 +178,14 @@ class Suche:
         self._speichern(geaendert)
 
         mit = [z["id"] for z in zeilen if cache[z["id"]]["dhash"] not in (None, "", KEIN_HASH)]
-        kanten += self._aehnliche_paare(mit, cache, info)
-        gruppen = self._gruppieren(kanten, info, cache)
+        # Angehalten: kein halbes Ergebnis melden. Früher galt es als fertig (nur die exakten Gruppen) und
+        # ersetzte das vollständige Ergebnis der letzten Suche.
+        paare = self._aehnliche_paare(mit, cache, info)
+        gruppen = None if paare is None else self._gruppieren(kanten + paare, info, cache)
         return self._fertig(gruppen)
 
-    def _aehnliche_paare(self, ids, cache, info) -> list[tuple[int, int, str, float]]:
+    def _aehnliche_paare(self, ids, cache, info) -> list[tuple[int, int, str, float]] | None:
+        """None: angehalten."""
         if len(ids) < 2:
             return []
         self.status.update(phase="vergleich", meldung="Ähnliche Bilder werden gesucht ...", fertig=0, gesamt=len(ids))
@@ -198,13 +203,13 @@ class Suche:
                     hat_clip[k] = True
         seitenv = np.array([_seitenverhaeltnis(info[i]) for i in ids], dtype=np.float32)
         zeit = [_kamerazeit(info[i]) for i in ids]
-        paare = []
+        paare: list[tuple[int, int, str, float]] = []
         # Ein Block (Zeilen x alle Bilder) soll höchstens rund 150 MB je Zwischenergebnis belegen:
         # mit festen 1000 Zeilen waren es bei 180.000 Bildern über 2 GB
         block = int(max(32, min(1000, 4e7 // len(ids))))
         for a in range(0, len(ids), block):
             if self._abbruch():
-                return []
+                return None
             e = min(a + block, len(ids))
             # Hamming-Abstand = gesetzte Bits in a + in b - 2 * gemeinsame; nur gegen die späteren Bilder
             # (j > i), jedes Paar also einmal. Halb so viele Multiplikationen wie vorher, ein Viertel der Paare.
@@ -230,7 +235,7 @@ class Suche:
             self.status.update(fertig=min(len(ids), a + block))
         return paare
 
-    def _gruppieren(self, kanten, info, cache) -> list[dict]:
+    def _gruppieren(self, kanten, info, cache) -> list[dict] | None:
         eltern: dict[int, int] = {}
 
         def wurzel(x):
@@ -257,13 +262,21 @@ class Suche:
         for x in list(eltern):
             gruppen.setdefault(wurzel(x), []).append(x)
         erg = []
-        for ids in gruppen.values():
+        # ähnliche Fassungen werden dabei auf Bildfehler geprüft (ganze Dateien lesen): das kann dauern
+        self.status.update(phase="gruppen", meldung="Gruppen werden geprüft ...", fertig=0, gesamt=len(gruppen))
+        for n, ids in enumerate(gruppen.values(), 1):
+            if self._abbruch():
+                return None
+            self.status.update(fertig=n)
             ids = [i for i in ids if Path(info[i]["pfad"]).exists()]
             if len(ids) < 2:
                 continue
             shas = {cache[i]["sha1"] for i in ids}
             art = "exakt" if len(shas) == 1 and None not in shas else "aehnlich"
-            erg.append(gruppe_bauen(self.db, ids, art))
+            with self.drossel.arbeit(self.stop):
+                g = gruppe_bauen(self.db, ids, art)
+            if g is not None:
+                erg.append(g)
         erg.sort(key=lambda g: (g["art"] != "exakt", -g["sparen"]))
         for n, g in enumerate(erg, 1):
             g["nr"] = n
@@ -296,11 +309,15 @@ def _kamerazeit(z):
 
 # ---------------------------------------------------------------- Vorschlag
 
-def gruppe_bauen(db: Datenbank, ids: list[int], art: str) -> dict:
+def gruppe_bauen(db: Datenbank, ids: list[int], art: str) -> dict | None:
+    """Gruppe mit Vorschlag. None, wenn davon keine zwei Bilder mehr im Index stehen (z. B. Bilder-Ordner
+    inzwischen entfernt)."""
     platz = ",".join("?" * len(ids))
     zeilen = [dict(r) for r in db.abfrage(
         f"SELECT id, pfad, groesse, mtime, breite, hoehe, datum, datum_quelle, kamera FROM bilder "
         f"WHERE id IN ({platz})", ids)]
+    if len(zeilen) < 2:
+        return None
     beschaedigt = _beschaedigt(db, zeilen, pruefen=art != "exakt")
     bilder = []
     for z in zeilen:
@@ -382,21 +399,38 @@ def vorschlag(bilder: list[dict]) -> tuple[int, list[str]]:
 
 # ---------------------------------------------------------------- Bereinigen
 
+# Windows erlaubt 259 Zeichen je Pfad; etwas Luft für XMP-Dateien daneben und die Zwischendatei beim Kopieren
+MAX_PFAD = 230 if sys.platform == "win32" else 0
+
+
 def _quarantaene_ziel(quarantaene: Path, lauf: str, pfad: Path) -> Path:
     """Ursprüngliche Ordnerstruktur nachbauen: D:\\Fotos\\a.jpg -> <Q>\\<lauf>\\D\\Fotos\\a.jpg"""
     laufwerk, rest = os.path.splitdrive(str(pfad))
     teile = [t for t in Path(rest).parts if t not in ("\\", "/")]
     kopf = laufwerk.replace(":", "").strip("\\/").replace("\\", "_") or "_"
-    return quarantaene / lauf / kopf / Path(*teile)
+    ziel = quarantaene / lauf / kopf / Path(*teile)
+    if MAX_PFAD and len(str(ziel)) > MAX_PFAD:
+        # Windows lehnt Pfade ab 260 Zeichen ab: tief liegende Dateien ließen sich sonst nie aussortieren.
+        # Kurzer Ordner statt der nachgebauten Struktur; den alten Platz kennt das Protokoll.
+        kennung = hashlib.sha1(str(pfad.parent).encode("utf-8", "replace")).hexdigest()[:8]
+        ziel = quarantaene / lauf / "lange-pfade" / kennung / pfad.name
+        zu_viel = len(str(ziel)) - MAX_PFAD
+        if zu_viel > 0:
+            # Prüfsumme des vollen Namens: gekürzte Namen (auch "…_2") bleiben verschieden
+            eigen = hashlib.sha1(pfad.name.encode("utf-8", "replace")).hexdigest()[:6]
+            ziel = ziel.with_name(f"{pfad.stem[:max(8, len(pfad.stem) - zu_viel - 7)].rstrip(' .')}-{eigen}{pfad.suffix}")
+    return ziel
 
 
 def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: str, quarantaene: Path,
-               protokoll_ordner: Path, name: str = "dubletten", protokoll_angelegt=None) -> dict:
+               protokoll_ordner: Path, name: str = "dubletten", protokoll_angelegt=None,
+               abbrechen=None) -> dict:
     """Dateien in Quarantäne oder Papierkorb legen. Ein Bild, das zum Behalten markiert ist,
     wird nie angefasst. Liefert Protokolldatei, verschobene Bild-ids und Fehler.
     ``name``: Anfang des Protokollnamens; bei anderen als Dubletten auch Anfang des Quarantäne-Unterordners.
     ``protokoll_angelegt(datei)``: gleich zu Beginn, damit auch ein abgebrochener Lauf (Fenster zu) unter den
-    bisherigen Läufen steht und sich rückgängig machen lässt."""
+    bisherigen Läufen steht und sich rückgängig machen lässt.
+    ``abbrechen``: Programmende, nach der aktuellen Datei aufhören (der Rest bleibt liegen)."""
     if art not in ("quarantaene", "papierkorb"):
         raise ValueError("Unbekanntes Ziel")
     if art == "papierkorb" and not papierkorb.verfuegbar():
@@ -444,6 +478,9 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             protokoll_angelegt(str(prot_datei))
 
         for i in weg_ids:
+            if abbrechen and abbrechen():
+                fehler.append("Angehalten (Programm beendet), der Rest bleibt liegen.")
+                break
             p = pfade.get(i)
             if p is None or not p.exists():
                 fehler.append(f"Nicht gefunden: {p or i}")
@@ -575,7 +612,10 @@ def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
         if len(ids) < 2:
             continue
         if len(ids) != len(g["bilder"]):
-            g = dict(gruppe_bauen(db, ids, g["art"]), nr=g["nr"])
+            neue = gruppe_bauen(db, ids, g["art"])
+            if neue is None:
+                continue
+            g = dict(neue, nr=g["nr"])
         neu.append(g)
     erg["gruppen"] = neu
     erg["gespeichert"] = True

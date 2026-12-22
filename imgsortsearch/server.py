@@ -55,6 +55,7 @@ class Zustand:
         # Während Dateien verschoben werden, keinen Indexlauf starten (auch nicht automatisch nach einem
         # Download oder über "Neu beschreiben"): er läse die Ordner halb verschoben ein und trüge Bilder aus
         self.indexer.sperre = self.dateien_sperre
+        self.beenden = threading.Event()  # Programm wird geschlossen: Aussortieren/Rückgängig hören auf
         self.dubletten_stop = threading.Event()
         self.dubletten = dubletten.Suche(self.db, vorschau_pfad, self.dubletten_stop)
         self.dubletten.drossel = Drossel(self.e)
@@ -63,7 +64,7 @@ class Zustand:
         self.dubletten_ergebnis = None
         self.dubletten_geladen = False
         self.pruef_stop = threading.Event()
-        self.pruefung = dateipruefung.Pruefung(self.db, self.pruef_stop)
+        self.pruefung = dateipruefung.Pruefung(self.db, self.pruef_stop, lambda: self.e["quellen"])
         self.pruefung.drossel = Drossel(self.e)
         dateipruefung.schema(self.db)
         self.kacheln = orte.Kacheln()
@@ -122,6 +123,12 @@ class Zustand:
     def _personen_zuordnen(self):
         self.indexer.status["meldung"] = "Gesichter werden Personen zugeordnet ..."
         personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
+
+
+def _pfad_eingabe(text) -> str:
+    """Eingetippter oder eingefügter Pfad ohne Leerzeichen und Anführungszeichen am Rand
+    (der Explorer kopiert Pfade mit „Als Pfad kopieren“ in Anführungszeichen)."""
+    return str(text or "").strip().strip('"').strip()
 
 
 def _dateien(n: int) -> str:
@@ -260,7 +267,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(409, "Der Index läuft gerade. Bitte erst anhalten.")
         andere = [q for q in z.e["quellen"] if q != pfad]
         werte = z.e.aktualisieren({"quellen": andere})
-        entfernt = bilder_entfernen(z.db, bilder_im_ordner(z.db, pfad, andere)) if aus_index and pfad else 0
+        entfernt = 0
+        if aus_index and pfad:
+            ids = bilder_im_ordner(z.db, pfad, andere)
+            entfernt = bilder_entfernen(z.db, ids)
+            _dubletten_ohne(set(ids))
         return {"einstellungen": werte, "entfernt": entfernt}
 
     def _einordnen():
@@ -275,6 +286,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.post("/api/fenster/vorholen")
     def fenster_vorholen():
         """Zweiter Start (start.bat doppelt geklickt): das vorhandene Fenster nach vorne holen."""
+        if z.beenden.is_set():  # wird gerade geschlossen: der neue Start wartet und übernimmt dann
+            raise HTTPException(503, "Das Programm wird gerade beendet.")
         f = z.fenster
         if f is None:
             return {"fenster": False}
@@ -625,6 +638,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r, p = _meta_datei(bild_id)
         if not meta_lock.acquire(blocking=False):
             raise HTTPException(409, "Es wird gerade schon gespeichert.")
+        # solange geschrieben wird, darf weder ein Sortieren/Aussortieren starten (es verschöbe die Datei
+        # unter exiftool weg) noch das Programm enden
+        if not z.aussortieren_lock.acquire(blocking=False):
+            meta_lock.release()
+            raise HTTPException(409, "Es werden gerade Dateien aussortiert oder zurückgelegt. Bitte kurz warten.")
         try:
             with z.sortier_lock:
                 _nicht_beim_sortieren()
@@ -644,6 +662,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             finally:
                 exif.schliessen()
         finally:
+            z.aussortieren_lock.release()
             meta_lock.release()
         return {"felder": felder, "warnungen": erg["warnungen"], "gespeichert": bool(erg["protokoll"])}
 
@@ -1117,12 +1136,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def _sortier_ziel_pruefen(s: dict):
         """Zielordner: vollständiger Pfad (ein relativer landete im Ordner, aus dem das Programm startet)."""
-        if s.get("modus") == "nur_taggen" or not str(s.get("ziel") or "").strip():
+        ziel = s["ziel"] = _pfad_eingabe(s.get("ziel"))
+        if s.get("modus") == "nur_taggen" or not ziel:
             return
-        ziel = str(s["ziel"]).strip()
         if not Path(ziel).is_absolute():
             raise HTTPException(400, f"Bitte für den Zielordner einen vollständigen Pfad angeben, z. B. "
                                      f"D:\\Fotos sortiert (nicht nur „{ziel}“).")
+        def norm(p):
+            return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
+        q = norm(quarantaene_ordner(z.e))
+        if norm(ziel) == q or norm(ziel).startswith(q + os.sep):
+            raise HTTPException(400, "Der Zielordner liegt im Quarantäne-Ordner. Was dort liegt, liest der Index nie "
+                                     "ein. Bitte einen anderen Zielordner wählen.")
 
     @app.post("/api/sortieren/vorschau")
     def sortieren_vorschau(daten: dict = Body(...)):
@@ -1149,12 +1174,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 # (mit ihren von Hand gesetzten Kategorien und Namen)
                 raise HTTPException(409, "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten, "
                                          "dann sortieren.")
-            _sortier_ziel_pruefen(dict(z.e["sortieren"], **daten.get("einstellungen", {})))
+            s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
+            _sortier_ziel_pruefen(s)
             # schon hier setzen: sonst sieht die Oberfläche kurz "läuft nicht" und zeigt ein altes Ergebnis
             z.sortier_status.update(laeuft=True, fertig=0, gesamt=0, ergebnis=None, protokoll_id=None)
             z.sortier_stop.clear()
         try:
-            s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
             if daten.get("merken", True):  # "Beschreibung in die Datei" für markierte Bilder: nicht merken
                 z.e.aktualisieren({"sortieren": s})
             auftraege = _auftraege(daten.get("nur"), s, daten.get("ids"))
@@ -1267,6 +1292,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 or z.pruefung.status.get("laeuft")):
             raise HTTPException(409, "Es läuft gerade etwas (Index, Sortieren, Dublettensuche oder Dateiprüfung). "
                                      "Bitte erst anhalten.")
+        if z.dateien_sperre():  # Aussortieren/Rückgängig verschieben gerade Dateien und tragen sie danach um
+            raise HTTPException(409, z.dateien_sperre())
         n = z.db.zuruecksetzen()
         for ordner in ("vorschau", "gesichter"):
             shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
@@ -1310,9 +1337,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not r:
             raise HTTPException(404)
         try:
-            erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
+            erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt, abbrechen=z.beenden.is_set)
         except FileNotFoundError as ex:
             raise HTTPException(404, str(ex))
+        # Ein späterer Lauf hat Dateien dieses Laufs weiterverschoben oder verändert: erst der muss zurück.
+        # Ohne den Hinweis galt dieser Lauf als rückgängig gemacht, obwohl nichts zurückkam, und der Knopf war weg.
+        offen = erg.pop("uebersprungen")
+        if offen:
+            for spaeter in z.db.abfrage("SELECT * FROM protokolle WHERE id>? AND COALESCE(rueckgaengig,0)=0 "
+                                        "ORDER BY id DESC", (pid,)):
+                n = sortieren.haengt_an(Path(spaeter["datei"]), offen)
+                if n:
+                    erg["fehlgeschlagen"] += n
+                    erg["probleme"].insert(0, f"Fehler bei {_dateien(n)}: Der spätere Lauf „{spaeter['beschreibung']}“ vom "
+                                              f"{datetime.fromisoformat(spaeter['zeit']):%d.%m.%Y %H:%M} hat sie noch "
+                                              "einmal geändert. Bitte zuerst den späteren Lauf rückgängig machen.")
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
             # zurückgeholte Bilder, die nicht (mehr) im Index stehen (z. B. Index inzwischen zurückgesetzt):
@@ -1335,7 +1374,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 bilder_entfernen(z.db, weg)
                 _dubletten_ohne(set(weg))
             if (r["beschreibung"] or "").startswith("Dubletten aussortiert") and z.dubletten_ergebnis \
-                    and erg["pfad_aenderungen"]:
+                    and erg["anzahl"]:  # nicht pfad_aenderungen: die gibt es beim Papierkorb nicht
                 # zurückgelegte Kopien fehlen im gespeicherten Ergebnis: darauf hinweisen
                 z.dubletten_ergebnis["zurueckgelegt"] = True
                 dubletten_merken()
@@ -1390,6 +1429,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             try:
                 with z.dubletten.drossel.hintergrund():
                     erg = z.dubletten.ausfuehren()
+                if erg["abgebrochen"] and not z.dubletten_geladen:
+                    # seit dem Start noch nicht gelesen: das gespeicherte Ergebnis nicht mit einem leeren ersetzen
+                    z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
                 z.dubletten_geladen = True
                 if not erg["abgebrochen"] or z.dubletten_ergebnis is None:
                     z.dubletten_ergebnis = erg
@@ -1423,14 +1465,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _nicht_beim_sortieren()
         dubletten_auffrischen()
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
+        if "quarantaene" in neu:
+            neu["quarantaene"] = _pfad_eingabe(neu["quarantaene"])
         _quarantaene_pruefen(neu.get("quarantaene"))
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
-        weg, behalten = [], set()
+        weg, behalten, ausgelassen, fertig_nr = [], set(), [], []
         bekannt = {g["nr"]: {b["id"] for b in g["bilder"]} for g in (z.dubletten_ergebnis or {}).get("gruppen", [])}
         ordner_von = {b["id"]: b.get("ordner") for g in (z.dubletten_ergebnis or {}).get("gruppen", [])
                       for b in g["bilder"]}
+        erwartet = {bb["id"]: bb for gg in (z.dubletten_ergebnis or {}).get("gruppen", []) for bb in gg["bilder"]}
         for g in daten.get("gruppen", []):
             if g.get("teil") and isinstance(g.get("ordner"), list):
                 # „Gewählte Ordner bereinigen“: nur Dateien in diesen Ordnern, auch wenn die Auswahl in der
@@ -1450,27 +1495,41 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # (z. B. veraltetes Ergebnis, Datei inzwischen woanders)
             # Und es muss dieselbe Datei wie bei der Suche sein: die Nummer eines gelöschten Bildes vergibt
             # SQLite neu, dann gehörte sie einer fremden Datei und alle Exemplare kämen weg.
-            erwartet = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
-                        for bb in gg["bilder"]}
-            da = [r["pfad"] for r in z.db.abfrage(
-                f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b))
-                if r["id"] not in erwartet or erwartet[r["id"]] == r["pfad"]]
-            if not any(Path(p).is_file() for p in da):
-                raise HTTPException(400, "Das Bild zum Behalten ist nicht mehr da. Bitte die Dublettensuche "
-                                         "neu starten.")
+            # Ebenso darf es seit der Suche nicht verändert sein (zugeschnitten, abgeschnitten, ersetzt): sonst
+            # kämen die unveränderten Fassungen weg, und nur die veränderte bliebe.
+            da, veraendert = False, None
+            for r in z.db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b)):
+                e = erwartet.get(r["id"])
+                if (e is not None and e["pfad"] != r["pfad"]) or not Path(r["pfad"]).is_file():
+                    continue
+                if e is not None and Path(r["pfad"]).stat().st_size != e["groesse"]:
+                    veraendert = r["pfad"]
+                    continue
+                da = True
+            if not da:
+                # nur diese Gruppe auslassen: bei tausenden Gruppen scheiterte sonst alles an einer
+                ausgelassen.append(f"Bild zum Behalten seit der Suche verändert, Gruppe bleibt unverändert: {veraendert}"
+                                   if veraendert else "Das Bild zum Behalten ist nicht mehr da, Gruppe bleibt "
+                                                      f"unverändert (Gruppe {g.get('nr', '?')}).")
+                continue
             behalten |= b
             weg += [int(i) for i in g.get("weg", [])]
+            fertig_nr.append(g)
+        if ausgelassen and not weg:
+            raise HTTPException(400, ausgelassen[0] + " Bitte die Dublettensuche neu starten.")
         # Seit der Suche verändert (bearbeitet) oder die Bildnummer gehört inzwischen einer anderen Datei
         # (SQLite vergibt die Nummer gelöschter Bilder neu): solche Dateien bleiben liegen
         erwartet_alle = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
                          for bb in gg["bilder"]}
         weg, veraltet = _wie_bei_der_suche([i for i in weg if i not in behalten])
+        veraltet = ausgelassen + veraltet
         quarantaene = quarantaene_ordner(z.e)
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
         eintrag = _aussortier_eintrag(f"Dubletten aussortiert ({ort})")
         try:
             erg = dubletten.bereinigen(z.db, weg, behalten, d.get("ziel", "quarantaene"), quarantaene,
-                                       daten_ordner() / "protokolle", protokoll_angelegt=eintrag)
+                                       daten_ordner() / "protokolle", protokoll_angelegt=eintrag,
+                                       abbrechen=z.beenden.is_set)
         except ValueError as ex:
             if veraltet:
                 raise HTTPException(400, veraltet[0] + " Bitte die Dublettensuche neu starten.")
@@ -1480,7 +1539,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         bilder_entfernen(z.db, erg["erledigt"])  # Rückgängig legt sie zurück, der nächste Indexlauf nimmt sie auf
         # erledigte Gruppen aus der Liste nehmen (nicht verschobene Dateien bleiben in ihrer Gruppe sichtbar)
         # nur nach Ordnern bereinigt ("teil"): übrige Kopien in anderen Ordnern sind weiter Dubletten
-        fertig = {int(g["nr"]) for g in daten.get("gruppen", []) if g.get("nr") is not None and not g.get("teil")}
+        fertig = {int(g["nr"]) for g in fertig_nr if g.get("nr") is not None and not g.get("teil")}
         _dubletten_ohne(set(erg["erledigt"]), fertig, set(weg))
         # „Nicht gefunden: 85“: statt der nackten Nummer den Pfad nennen
         pfad_von = {b["id"]: b["pfad"] for g in (z.dubletten_ergebnis or {}).get("gruppen", []) for b in g["bilder"]}
@@ -1502,7 +1561,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if len(bilder) >= 2 and (g["nr"] not in fertig or offen_weg):
                 if len(bilder) < len(g["bilder"]):
                     # Vorschlag neu bestimmen: das vorgeschlagene Bild kann gerade aussortiert worden sein
-                    rest.append(dict(g, **dubletten.gruppe_bauen(z.db, [b["id"] for b in bilder], g["art"])))
+                    neue = dubletten.gruppe_bauen(z.db, [b["id"] for b in bilder], g["art"])
+                    if neue is not None:  # None: die übrigen Bilder stehen auch nicht mehr im Index
+                        rest.append(dict(g, **neue))
                 else:
                     rest.append(g)
         z.dubletten_ergebnis["gruppen"] = rest
@@ -1673,6 +1734,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _nicht_beim_sortieren()
         dateipruefung.schema(z.db)
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
+        if "quarantaene" in neu:
+            neu["quarantaene"] = _pfad_eingabe(neu["quarantaene"])
         _quarantaene_pruefen(neu.get("quarantaene"))
         if neu:
             z.e.aktualisieren({"dubletten": neu})
@@ -1686,14 +1749,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         eintrag = _aussortier_eintrag(f"Kaputte Dateien aussortiert ({ort})")
         try:
             erg = dubletten.bereinigen(z.db, weg, set(), d.get("ziel", "quarantaene"), quarantaene_ordner(z.e),
-                                       daten_ordner() / "protokolle", name="kaputt", protokoll_angelegt=eintrag)
+                                       daten_ordner() / "protokolle", name="kaputt", protokoll_angelegt=eintrag,
+                                       abbrechen=z.beenden.is_set)
         except ValueError as ex:
             raise HTTPException(400, str(ex))
         eintrag.abschliessen(erg)
         # Dateien, die es gar nicht mehr gibt (z. B. im Explorer gelöscht), aus dem Index nehmen: sonst
         # stünden sie bis zum nächsten Indexlauf weiter in der Liste
         erledigt = set(erg["erledigt"])
-        fehlen = [i for i, p in _pfade_von(weg).items() if i not in erledigt and not Path(p).exists()]
+        # (nicht, wenn das ganze Laufwerk fehlt: abgezogene Platte, die Bilder sind nicht weg)
+        fehlen = [i for i, p in _pfade_von(weg).items() if i not in erledigt and not Path(p).exists()
+                  and dateipruefung.erreichbar(p, z.e["quellen"])]
         erg["fehlen"] = len(fehlen)
         bilder_entfernen(z.db, erg["erledigt"] + fehlen)
         _dubletten_ohne(set(erg["erledigt"]) | set(fehlen))
@@ -1740,6 +1806,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             schon = _schon_gerettet()
             with open(prot, "a", encoding="utf-8") as f:
                 for i in ids:
+                    if z.beenden.is_set():  # Fenster zu: aktuelle Datei ist fertig, der Rest später
+                        break
                     if i not in pfade:
                         continue
                     if pfade[i] in schon:
@@ -1759,15 +1827,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                                         "stand": sortieren._stand(Path(r["ziel"])),
                                         "zeit": datetime.now().isoformat(timespec="seconds")},
                                        ensure_ascii=False) + "\n")
+            if gerettet:
+                with z.db.verbindung() as v:
+                    v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                              (str(prot), datetime.now().isoformat(timespec="seconds"),
+                               f"Kaputte Bilder gerettet (Kopien), {_dateien(len(gerettet))}"))
+            else:
+                prot.unlink(missing_ok=True)
         finally:
             z.retten_lock.release()
-        if gerettet:
-            with z.db.verbindung() as v:
-                v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
-                          (str(prot), datetime.now().isoformat(timespec="seconds"),
-                           f"Kaputte Bilder gerettet (Kopien), {_dateien(len(gerettet))}"))
-        else:
-            prot.unlink(missing_ok=True)
         return {"gerettet": gerettet, "fehler": fehler[:100]}
 
     @app.post("/api/dateipruefung/in-ordnung")

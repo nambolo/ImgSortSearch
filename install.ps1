@@ -97,6 +97,28 @@ function ExiftoolLaden($exDir) {
     return $geladen
 }
 
+function PythonLaeuft {
+    try { return ("$(& $Py -c 'print(1)')".Trim() -eq "1") } catch { return $false }
+}
+# Programmordner verschoben oder umbenannt? In der Umgebung steht der volle Pfad zu Python (pyvenv.cfg), danach
+# startet nichts mehr. Pfad anpassen; hilft das nicht, die Umgebung loeschen (sie wird gleich neu angelegt).
+function UmgebungReparieren {
+    if (-not (Test-Path $Py) -or (PythonLaeuft)) { return }
+    Write-Host "Der Programmordner wurde verschoben oder umbenannt. Passe die Python-Umgebung an ..."
+    $cfg = Join-Path $Venv "pyvenv.cfg"
+    $basis = Get-ChildItem (Join-Path $Umg "python") -Directory -Filter "cpython-3.12.*" |
+        Where-Object { Test-Path (Join-Path $_.FullName "python.exe") } | Select-Object -Last 1
+    if ($basis -and (Test-Path $cfg)) {
+        $zeilen = @([IO.File]::ReadAllLines($cfg) | ForEach-Object {
+            if ($_ -match '^\s*home\s*=') { "home = " + $basis.FullName } else { $_ } })
+        [IO.File]::WriteAllLines($cfg, [string[]]$zeilen)   # ohne BOM, sonst liest Python die erste Zeile nicht
+    }
+    if (-not (PythonLaeuft)) {
+        Write-Host "Das hat nicht gereicht, die Umgebung wird neu angelegt (Pakete werden erneut geladen)."
+        Remove-Item $Py -Force
+    }
+}
+
 function Pruefe($was) { if ($LASTEXITCODE -ne 0) { throw "$was fehlgeschlagen (Fehlercode $LASTEXITCODE)" } }
 
 # Laeuft das Programm noch? Dann sind Pakete (torch-DLLs) und exiftool in Benutzung und wuerden nur halb
@@ -140,7 +162,8 @@ Schritt "2/6  Python 3.12 in den Ordner installieren"
 # --no-bin/--no-registry: nichts im Benutzerprofil oder in der Windows-Registry eintragen
 & $uv python install 3.12 --no-bin --no-registry
 Pruefe "Python-Installation"
-if (-not (Test-Path $Py)) { & $uv venv $Venv --python 3.12; Pruefe "Anlegen der Umgebung" }
+UmgebungReparieren
+if (-not (Test-Path $Py)) { & $uv venv $Venv --python 3.12 --clear; Pruefe "Anlegen der Umgebung" }
 
 Schritt "3/6  Grafikkarte erkennen und PyTorch installieren"
 $karten = @()

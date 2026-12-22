@@ -38,7 +38,7 @@ function Ende($code) {
     exit $code
 }
 
-Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-19)" -ForegroundColor DarkGray
+Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-22)" -ForegroundColor DarkGray
 try {
     # Laeuft das Programm noch? Dann koennen Dateien nicht sauber ersetzt werden.
     $py = Join-Path $Umg "venv\Scripts"
@@ -62,7 +62,14 @@ try {
         $zip = Join-Path $Umg "mingit.zip"
         $url = "https://github.com/git-for-windows/git/releases/download/v$MinGitVersion.windows.1/MinGit-$MinGitVersion-64-bit.zip"
         Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath (Join-Path $Umg "git") -Force
+        # erst daneben entpacken: wird das Fenster mittendrin geschlossen, bliebe sonst ein halbes git liegen,
+        # das jedes weitere Update scheitern laesst
+        $neuGit = Join-Path $Umg "git-neu"
+        if (Test-Path $neuGit) { Remove-Item $neuGit -Recurse -Force }
+        Expand-Archive -Path $zip -DestinationPath $neuGit -Force
+        $altGit = Join-Path $Umg "git"
+        if (Test-Path $altGit) { Remove-Item $altGit -Recurse -Force }
+        Move-Item $neuGit $altGit
         Remove-Item $zip
         $git = $portabel
     }
@@ -76,7 +83,16 @@ try {
             Write-Host "Ordner ist noch nicht mit GitHub verbunden, richte das einmalig ein."
             & $git init -q
             if ($LASTEXITCODE -ne 0) { throw "git init fehlgeschlagen" }
-            & $git remote add origin $RepoUrl
+        }
+        # auch wenn ein frueheres Update zwischen "init" und "remote add" abgebrochen wurde
+        if (@(& $git remote) -notcontains "origin") { & $git remote add origin $RepoUrl }
+        # Rest eines abgebrochenen Updates (Fenster geschlossen, Stromausfall): mit dieser Sperrdatei verweigert
+        # git jede Aenderung, und jedes weitere Update scheiterte. Laeuft gerade ein anderes git, bleibt sie.
+        if (-not (Get-Process git -ErrorAction SilentlyContinue)) {
+            foreach ($name in "index.lock", "HEAD.lock", "config.lock", "shallow.lock") {
+                $sperre = Join-Path (Join-Path $Root ".git") $name
+                if (Test-Path $sperre) { Remove-Item $sperre -Force }
+            }
         }
         & $git config core.autocrlf false     # Dateien genau so wie auf GitHub (.bat mit Windows-Zeilenenden)
         & $git remote set-url origin $RepoUrl

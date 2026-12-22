@@ -1,3 +1,3 @@
-from .app import main
+from .app import starten
 
-raise SystemExit(main())
+raise SystemExit(starten())

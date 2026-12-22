@@ -136,6 +136,8 @@ class _Z:
         self.sortier_stop, self.dubletten_stop, self.pruef_stop = (threading.Event() for _ in range(3))
         self.sortier_status = {"laeuft": True}
         self.aussortieren_lock = threading.Lock()
+        self.retten_lock = threading.Lock()
+        self.beenden = threading.Event()
         self.indexer = type("I", (), {"gestoppt": 0, "stoppen": lambda s: setattr(s, "gestoppt", s.gestoppt + 1)})()
 
 

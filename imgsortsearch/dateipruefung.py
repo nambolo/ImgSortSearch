@@ -68,6 +68,23 @@ BEFUNDE = {
 }
 UEBERSPRUNGEN = {"cloud", "gesperrt"}  # nicht geprüft, kein Fehler
 
+
+def erreichbar(pfad: Path, quellen=()) -> bool:
+    """Ist der Ort der Datei da (Laufwerk angeschlossen)? Fehlt dann nur die Datei, ist sie wirklich weg.
+    ``quellen``: die Bilder-Ordner; liegt die Datei in einem davon, zählt, ob dieser da ist."""
+    pfad = Path(pfad)
+    for q in quellen:
+        try:
+            if pfad.is_relative_to(q):
+                return Path(q).is_dir()
+        except OSError:
+            return False
+    try:
+        return pfad.parent.is_dir()
+    except OSError:
+        return False
+
+
 RAW = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"}
 ENDE = 65536             # so viel liest die Schnellprüfung vom Dateiende
 NULLBLOCK = 4096         # kleinste Lücke, die als Speicherfehler zählt
@@ -101,7 +118,7 @@ def format_erkennen(kopf: bytes) -> str | None:
         return "bmp"
     if kopf[4:8] == b"ftyp":
         return "isobmff"  # HEIC, AVIF, CR3
-    if kopf[:4] in (b"II*\0", b"MM\0*", b"IIRO", b"IIRS", b"IIU\0") or kopf[:15] == b"FUJIFILMCCD-RAW":
+    if kopf[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+", b"IIRO", b"IIRS", b"IIU\0") or kopf[:15] == b"FUJIFILMCCD-RAW":
         return "tiff"     # TIFF und die meisten RAW-Formate
     return None
 
@@ -291,6 +308,8 @@ def pruefen(pfad: Path, modus: str = "gruendlich") -> dict | None:
     except FileNotFoundError:
         return None
     except OSError as ex:
+        if not erreichbar(pfad):  # Laufwerk abgezogen: kein Fehler der Datei
+            return None
         return dict(_befund("unlesbar", str(ex)), modus=modus)
     if getattr(st, "st_file_attributes", 0) & CLOUD_ATTRIBUTE:
         return dict(_befund("cloud", "Nur in der Cloud, nicht heruntergeladen"), modus=modus)
@@ -315,6 +334,8 @@ def pruefen(pfad: Path, modus: str = "gruendlich") -> dict | None:
     except PermissionError as ex:
         return dict(_befund("gesperrt", f"Zugriff verweigert: {ex}"), modus=modus)
     except OSError as ex:
+        if not erreichbar(pfad) or not pfad.exists():  # mitten im Lesen abgezogen oder gelöscht
+            return None
         return dict(_befund("unlesbar", str(ex)), modus=modus)
     return dict(_gruendlich(daten), modus="gruendlich")
 
@@ -509,6 +530,9 @@ def retten(pfad: Path) -> dict:
         raise ValueError("Nichts Lesbares mehr in der Datei.")
     exif = img.info.get("exif")
     icc = img.info.get("icc_profile")
+    if img.mode not in ("1", "L", "LA", "P", "PA", "RGB", "RGBA", "RGBX", "I", "I;16", "I;16B"):
+        img = img.convert("RGB")  # z. B. CMYK, Lab: PNG kennt das nicht ...
+        icc = None                # ... und das alte Farbprofil passt nicht mehr zu RGB
     if fmt in ("jpeg", "isobmff"):
         endung, kw = ".jpg", {"quality": 95, "subsampling": 0}
         if img.mode not in ("RGB", "L"):
@@ -555,8 +579,9 @@ def _zeit_uebernehmen(quelle: Path, ziel: Path) -> None:
 class Pruefung:
     """Prüft im Hintergrund; ``status`` zeigt den Fortschritt für die Oberfläche."""
 
-    def __init__(self, db: Datenbank, stop: threading.Event | None = None):
+    def __init__(self, db: Datenbank, stop: threading.Event | None = None, quellen=lambda: ()):
         self.db = db
+        self.quellen = quellen  # liefert die Bilder-Ordner (für "Laufwerk nicht angeschlossen")
         self.stop = stop or threading.Event()
         self.drossel = OHNE
         self.status = {"laeuft": False, "phase": "", "fertig": 0, "gesamt": 0, "meldung": "",
@@ -593,9 +618,11 @@ class Pruefung:
         threads = self.drossel.threads(min(4, os.cpu_count() or 2))
         puffer: list[tuple] = []
         weg: list[int] = []
+        nicht_da = 0
         sperre = threading.Lock()
 
         def eins(z):
+            nonlocal nicht_da
             if self.stop.is_set():
                 return
             with self.drossel.arbeit(self.stop):
@@ -604,8 +631,12 @@ class Pruefung:
                 except Exception as ex:  # darf den Lauf nicht beenden
                     log.exception("Prüfung %s", z["pfad"])
                     erg = dict(_befund("defekt", _text(ex)), modus=modus)
+            # Laufwerk nicht angeschlossen: bisherige Ergebnisse (auch "Ist in Ordnung") behalten
+            ort_da = erg is not None or erreichbar(z["pfad"], self.quellen())
             with sperre:
-                if erg is None:
+                if erg is None and not ort_da:
+                    nicht_da += 1
+                elif erg is None:
                     weg.append(z["id"])
                 else:
                     puffer.append((z["id"], z["groesse"], z["mtime"], erg["modus"], erg["befund"], erg["detail"],
@@ -629,7 +660,8 @@ class Pruefung:
         n = self.anzahl_befunde()
         st.update(laeuft=False, phase="angehalten" if abgebrochen else "fertig",
                   meldung=("Angehalten. Beim Fortsetzen geht es an derselben Stelle weiter." if abgebrochen else
-                           (f"{n} auffällige Dateien." if n else "Keine kaputten Dateien gefunden.")))
+                           (f"{n} auffällige Dateien." if n else "Keine kaputten Dateien gefunden."))
+                  + (f" {nicht_da} Dateien waren nicht erreichbar (Laufwerk angeschlossen?)." if nicht_da else ""))
         return {"abgebrochen": abgebrochen, "gefunden": n}
 
     def _speichern(self, puffer: list, weg: list, sperre) -> None:
