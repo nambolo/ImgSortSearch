@@ -718,6 +718,10 @@ def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None
 
 # ------------------------------------------------------------------ Suche
 
+# Verbindungswörter neben Namen ("Anna und Ben", "Anna am Strand"): weder Name noch Suchbegriff
+FUELLWOERTER = {"und", "mit", "am", "im", "in", "an", "auf", "bei", "beim"}
+
+
 def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
     """Personen, deren Name in der Suchanfrage steckt, und der Rest der Anfrage.
 
@@ -732,13 +736,16 @@ def _namen_woerter(db: Datenbank, anfrage: str):
     from .indexer import SATZZEICHEN
     # Satzzeichen am Wortrand ("Anna," / „Anna“) gehören nicht zum Namen, wie bei der Textsuche
     woerter = [w for w in (w.strip(SATZZEICHEN) for w in normalisiere(anfrage).split()) if w]
-    if not woerter:
-        return [], {}, "", False
-    personen = [(z["id"], normalisiere(z["name"]).split())
+    # auch im Namen selbst: "Oma (Inge)" ist mit "Inge" zu finden
+    personen = [(z["id"], [n for n in (n.strip(SATZZEICHEN) for n in normalisiere(z["name"]).split()) if n])
                 # ohne Gesichter (alle herausgenommen) gibt es nichts zu finden, der Name soll dann nicht die
                 # Textsuche verdecken
                 for z in db.abfrage("SELECT id, name FROM personen p WHERE name IS NOT NULL AND EXISTS "
                                     "(SELECT 1 FROM gesichter g WHERE g.person_id=p.id)")]
+    namen = {n for _, name in personen for n in name}
+    woerter = [w for w in woerter if w in namen or (w not in FUELLWOERTER and any(c.isalnum() for c in w))]
+    if not woerter:
+        return [], {}, "", False
     # Wörter, die bei irgendeiner Person ein ganzer Name sind: "Jan" meint dann Jan, nicht auch Jana und Janine
     exakt = {i for i, w in enumerate(woerter) if any(w in name for _, name in personen)}
     treffer, je_wort = [], {}
