@@ -38,7 +38,26 @@ def test_einzelnes_schlagwort_erweitern(tmp_path, exif):
 def test_schlagwort_mit_komma_bleibt_eins(tmp_path, exif):
     p = mache_bild(tmp_path / "a.jpg")
     subprocess.run(["exiftool", "-q", "-overwrite_original", "-XMP-dc:Subject=Berlin, Mitte", str(p)], check=True)
-    assert not _feld(p, exif, "XMP-dc:Subject")["liste"]
+    f = _feld(p, exif, "XMP-dc:Subject")
+    assert f["wert"] == '"Berlin, Mitte"' and f["liste"]
+    # neben anderen Schlagwörtern: früher zerfiel es beim Speichern in „Berlin“ und „Mitte“
+    metabearbeiten.schreiben(p, [{"schluessel": "XMP-dc:Subject", "wert": f["wert"] + ", Urlaub", "liste": True}],
+                             tmp_path / "prot", 1, exif)
+    assert exif.lesen_json(["-XMP-dc:Subject", str(p)])["Subject"] == ["Berlin, Mitte", "Urlaub"]
+    assert _feld(p, exif, "XMP-dc:Subject")["wert"] == '"Berlin, Mitte", Urlaub'
+
+
+@pytest.mark.parametrize("eintraege", [["a", "b"], ["Berlin, Mitte", "x"], ['"Zitat"', "y"], ['5" Rohr', "z"],
+                                       ['a "b", c', "ü"]])
+def test_liste_hin_und_zurueck(eintraege):
+    assert metabearbeiten._liste_teile(metabearbeiten._liste_text(eintraege)) == eintraege
+
+
+def test_liste_von_hand_getippt():
+    teile = metabearbeiten._liste_teile
+    assert teile("a,b , ,c,") == ["a", "b", "c"]
+    assert teile('"offen, b') == ['"offen', "b"]  # Anführungszeichen nicht geschlossen: wörtlich
+    assert teile("") == []
 
 
 @braucht_exiftool
