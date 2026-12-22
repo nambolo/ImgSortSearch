@@ -37,7 +37,8 @@ def hineinlegen(pfad: Path) -> None:
     # Ohne diese Kennung löscht Windows stillschweigend endgültig, wenn die Datei nicht in den Papierkorb
     # passt oder der Papierkorb abgeschaltet ist. So fragt Windows in diesem Fall nach (Nein = bleibt liegen).
     FOF_WANTNUKEWARNING = 0x4000
-    op = SHFILEOPSTRUCTW(wFunc=FO_DELETE, pFrom=str(Path(pfad).resolve()) + "\0",
+    # nur den Ordner auflösen: ist die Datei selbst eine Verknüpfung (Symlink), kommt sie weg, nicht ihr Ziel
+    op = SHFILEOPSTRUCTW(wFunc=FO_DELETE, pFrom=str(Path(pfad).parent.resolve() / Path(pfad).name) + "\0",
                          fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING)
     erg = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if erg != 0 or op.fAnyOperationsAborted or Path(pfad).exists():

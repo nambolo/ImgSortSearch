@@ -1543,6 +1543,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
                 z.dubletten_geladen = True
                 if not erg["abgebrochen"] or z.dubletten_ergebnis is None:
+                    dubletten.pfade_auffrischen(z.db, erg)
                     z.dubletten_ergebnis = erg
                     dubletten_merken()
             except Exception as ex:
