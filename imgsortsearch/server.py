@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from . import dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, zwischenablage
+from . import dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
 from .version import programm_version
 from .datenbank import Datenbank
 from .drossel import Drossel
@@ -36,6 +36,10 @@ class Zustand:
     def __init__(self):
         self.e = Einstellungen()
         self.db = Datenbank(daten_ordner() / "index.sqlite")
+        try:
+            umzug.nachfuehren(self.db, self.e, daten_ordner())
+        except Exception:
+            log.exception("Pfade nach dem Verschieben des Programmordners nicht angepasst")
         self.m = Modelle(self.e)
         self.indexer = Indexer(self.db, self.e, self.m)
         self.indexer.nach_lauf.append(self._personen_zuordnen)
@@ -153,7 +157,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             return JSONResponse({"detail": "Nur lokal erreichbar"}, status_code=403)
         if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("x-imgsortsearch") != "1":
             return JSONResponse({"detail": "Anfrage abgelehnt"}, status_code=403)
+        # Fremde Seiten können Antworten zwar nicht lesen, aber Bilder einbinden (<img src="…/api/ansicht/1">)
+        # und Suchen auslösen. Der Browser nennt die Herkunft selbst; die eigene Oberfläche ist "same-origin".
+        if request.url.path.startswith("/api/") and request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+            return JSONResponse({"detail": "Anfrage abgelehnt"}, status_code=403)
         antwort = await call_next(request)
+        antwort.headers["X-Frame-Options"] = "DENY"  # nicht unsichtbar in fremde Seiten einbetten lassen
         # Oberfläche (index.html, app.js, app.css) nach einem Update nie veraltet aus dem Zwischenspeicher
         # des Fensters nehmen: jedes Mal nachfragen, unverändert kommt nur ein kurzes 304 zurück
         if not request.url.path.startswith("/api/") and "cache-control" not in antwort.headers:
@@ -205,13 +214,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt_lang = dict(z.e["beschreibung"]["ausfuehrlich"])
         alt_ocr = z.e["ocr"]["modus"]
         quellen_neu = neu.get("quellen") if isinstance(neu.get("quellen"), list) else None
-        if isinstance(neu.get("dubletten"), dict):
-            _quarantaene_pruefen(neu["dubletten"].get("quarantaene"), quellen_neu)
+        if isinstance(neu.get("dubletten"), dict) and "quarantaene" in neu["dubletten"]:
+            _quarantaene_pruefen(neu["dubletten"]["quarantaene"], quellen_neu)
+            neu["dubletten"] = dict(neu["dubletten"], quarantaene=_quarantaene_wert(neu["dubletten"]["quarantaene"]))
         if quellen_neu is not None:
             _quellen_pruefen(quellen_neu)
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
-        werte = z.e.aktualisieren(neu)
+        try:
+            werte = z.e.aktualisieren(neu)
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
         # zuletzt benutzte Art merken, auch wenn die Texterkennung zwischendurch aus war
         ocr_zuletzt = alt_ocr if alt_ocr != "aus" else z.db.meta("ocr_modus") or "text_bilder"
         if werte["ocr"]["modus"] != alt_ocr:
@@ -1311,20 +1324,28 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         Die Bilddateien selbst werden nicht angefasst."""
         if daten.get("bestaetigt") is not True:
             raise HTTPException(400, "Bitte bestätigen.")
-        if (z.indexer.status["laeuft"] or z.sortier_status["laeuft"] or z.dubletten.status.get("laeuft")
-                or z.pruefung.status.get("laeuft")):
-            raise HTTPException(409, "Es läuft gerade etwas (Index, Sortieren, Dublettensuche oder Dateiprüfung). "
-                                     "Bitte erst anhalten.")
-        if z.dateien_sperre():  # Aussortieren/Rückgängig verschieben gerade Dateien und tragen sie danach um
-            raise HTTPException(409, z.dateien_sperre())
-        n = z.db.zuruecksetzen()
-        for ordner in ("vorschau", "gesichter"):
-            shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
-        z.dubletten_ergebnis = None
-        z.dubletten_geladen = True
-        dubletten.ergebnis_speichern(z.dubletten_datei, None)
-        z.indexer.status.update(phase="bereit", fertig=0, gesamt=0, meldung="Index zurückgesetzt.", fehler=[],
-                                aktuell=None, aktuell_pfad="")
+        # Sperren halten, bis alles leer ist: sonst begann ein Indexlauf oder Sortieren mitten im Zurücksetzen, und
+        # seine Bilder oder Vorschaubilder verschwanden wieder. Ein laufendes Neueinordnen erst abwarten.
+        with z.sortier_lock, z.indexer._start_lock:
+            if (z.indexer.status["laeuft"] or z.sortier_status["laeuft"] or z.dubletten.status.get("laeuft")
+                    or z.pruefung.status.get("laeuft")):
+                raise HTTPException(409, "Es läuft gerade etwas (Index, Sortieren, Dublettensuche oder "
+                                         "Dateiprüfung). Bitte erst anhalten.")
+            # Aussortieren/Rückgängig verschieben gerade Dateien und tragen sie danach um
+            if not z.aussortieren_lock.acquire(blocking=False):
+                raise HTTPException(409, z.dateien_sperre() or "Bitte kurz warten.")
+            try:
+                with z.db.einordnen_lock:
+                    n = z.db.zuruecksetzen()
+                for ordner in ("vorschau", "gesichter"):
+                    shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
+                z.dubletten_ergebnis = None
+                z.dubletten_geladen = True
+                dubletten_merken()
+                z.indexer.status.update(phase="bereit", fertig=0, gesamt=0, meldung="Index zurückgesetzt.", fehler=[],
+                                        aktuell=None, aktuell_pfad="")
+            finally:
+                z.aussortieren_lock.release()
         log.info("Index zurückgesetzt (%d Bilder entfernt)", n)
         return {"entfernt": n}
 
@@ -1516,6 +1537,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if "quarantaene" in neu:
             neu["quarantaene"] = _pfad_eingabe(neu["quarantaene"])
         _quarantaene_pruefen(neu.get("quarantaene"))
+        if "quarantaene" in neu:
+            neu["quarantaene"] = _quarantaene_wert(neu["quarantaene"])
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
@@ -1705,6 +1728,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                                          f"enthalten ({quelle}). Bitte einen eigenen Ordner wählen, z. B. "
                                          f"einen Unterordner wie {Path(quelle) / '_Aussortiert'}.")
 
+    def _quarantaene_wert(q) -> str:
+        """Den Standardordner nicht mit vollem Pfad speichern (die Oberfläche schickt ihn so): nach dem
+        Verschieben des Programmordners landete Aussortiertes sonst weiter am alten Ort."""
+        q = str(q or "")
+        return "" if q and umzug.norm(q) == umzug.norm(daten_ordner() / "dubletten-quarantaene") else q
+
     def _nicht_beim_sortieren():
         if z.sortier_status["laeuft"]:
             raise HTTPException(409, "Das Sortieren läuft noch. Bitte warten, bis es fertig ist.")
@@ -1785,6 +1814,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if "quarantaene" in neu:
             neu["quarantaene"] = _pfad_eingabe(neu["quarantaene"])
         _quarantaene_pruefen(neu.get("quarantaene"))
+        if "quarantaene" in neu:
+            neu["quarantaene"] = _quarantaene_wert(neu["quarantaene"])
         if neu:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
