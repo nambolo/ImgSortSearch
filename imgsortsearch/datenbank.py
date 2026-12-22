@@ -151,6 +151,9 @@ class Datenbank:
         self._zahlen = None  # (stand, zusatz, zeitpunkt, dauer, ergebnis)
         self._lokal = threading.local()
         self.schreib_lock = threading.RLock()
+        # je nur ein Durchgang über alle Bilder bzw. Gesichter (Indexlauf und Oberfläche können beides starten)
+        self.einordnen_lock = threading.RLock()
+        self.gruppieren_lock = threading.Lock()
         with self.verbindung() as v:
             v.executescript(SCHEMA)
             # ältere Indexe ergänzen, ohne etwas neu analysieren zu müssen
@@ -270,7 +273,12 @@ class Datenbank:
         """Suchtext für mehrere Bilder in einem Rutsch neu bilden (schnell auch für 10.000+ Bilder)."""
         bild_ids = sorted({int(i) for i in bild_ids if i is not None})
         for start in range(0, len(bild_ids), 500):
-            teil = bild_ids[start:start + 500]
+            self._suchtext_stapel(bild_ids[start:start + 500])
+
+    def _suchtext_stapel(self, teil: list[int]) -> None:
+        # Lesen und Schreiben unter einer Sperre: sonst schreibt der Indexlauf einen Suchtext mit dem alten
+        # Namen zurück, wenn dazwischen eine Person umbenannt wurde
+        with self.schreib_lock:
             platz = ",".join("?" * len(teil))
             personen: dict[int, list[str]] = {}
             for p in self.abfrage(
@@ -322,7 +330,10 @@ class Datenbank:
     def zusatz_aktualisieren(self, gueltig, bild_ids=None) -> None:
         """Wirksame Zusatzkategorien neu bilden: automatische plus von Hand gesetzte, minus von Hand
         entfernte, nur solche, die es (noch) als Zusatzkategorie gibt. Ohne ``bild_ids``: alle Bilder."""
-        gueltig = list(dict.fromkeys(gueltig))
+        with self.schreib_lock:  # sonst ginge eine Zuordnung von Hand zwischen Lesen und Schreiben verloren
+            self._zusatz_aktualisieren(list(dict.fromkeys(gueltig)), bild_ids)
+
+    def _zusatz_aktualisieren(self, gueltig: list[str], bild_ids) -> None:
         if bild_ids is None:
             zeilen = self.abfrage("SELECT id, zusatz_auto, zusatz FROM bilder")
             hand_zeilen = self.abfrage("SELECT bild_id, kategorie, an FROM bild_zusatz")

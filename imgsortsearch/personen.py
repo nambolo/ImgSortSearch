@@ -289,8 +289,13 @@ def neu_gruppieren(db: Datenbank, einstellungen: dict | None = None, nur_wenn_ge
 
     ``nur_wenn_geaendert``: nichts tun, wenn seit dem letzten Gruppieren weder neue Gesichter noch
     Korrekturen dazugekommen sind (nach jedem Indexlauf; bei 100.000+ Gesichtern spart das Minuten)."""
-    s = schwellen(einstellungen)
-    if nur_wenn_geaendert and db.meta("personen_stand") == _stand(db, s):
+    with db.gruppieren_lock:  # Indexlauf und Knopf "Neu gruppieren" nicht gleichzeitig
+        return _neu_gruppieren(db, schwellen(einstellungen), nur_wenn_geaendert)
+
+
+def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
+    stand_vorher = _stand(db, s)
+    if nur_wenn_geaendert and db.meta("personen_stand") == stand_vorher:
         return {"zugeordnet": None, "personen": None, "uebersprungen": True}
     d = _lade(db)
     if d is None:
@@ -397,12 +402,9 @@ def neu_gruppieren(db: Datenbank, einstellungen: dict | None = None, nur_wenn_ge
         neue_ids.append(pid)
         if pid:
             benutzt.add(pid)
-    with db.verbindung() as v:
-        for k, (idx, pid) in enumerate(zip(neue, neue_ids)):
-            if not pid:
-                pid = v.execute("INSERT INTO personen (name) VALUES (NULL)").lastrowid
-                neue_ids[k] = pid
-            person[idx] = pid
+    for k, (idx, pid) in enumerate(zip(neue, neue_ids)):
+        neue_ids[k] = pid = pid or -(k + 1)  # negativ: wird erst beim Speichern angelegt
+        person[idx] = pid
     # schwache Gesichter dürfen sich neuen Gruppen anschließen
     neue_zentren = {pid: [_norm(mat[idx].mean(0))] for idx, pid in zip(neue, neue_ids)}
     zuordnen(np.where((person == 0) & ~fest)[0], neue_zentren)
@@ -410,15 +412,32 @@ def neu_gruppieren(db: Datenbank, einstellungen: dict | None = None, nur_wenn_ge
     # speichern
     geaendert = np.where(person != vorher)[0]
     with db.verbindung() as v:
+        # Das Rechnen dauert bei vielen Gesichtern Minuten, währenddessen kann der Nutzer Personen benennen,
+        # vereinen und Gesichter zuweisen. Das geht vor: solche Gesichter und Personen hier nicht anfassen.
+        unveraendert = _stand(db, s) == stand_vorher
+        if not unveraendert:
+            jetzt = {z["id"]: (z["person_id"] or 0, bool(z["person_fest"]), z["ignoriert"] or 0) for z in v.execute(
+                "SELECT id, person_id, person_fest, ignoriert FROM gesichter").fetchall()}
+            pe = {z["id"]: bool(z["fest"] or z["name"] is not None)
+                  for z in v.execute("SELECT id, name, fest FROM personen").fetchall()}
+
+            def frei_(pid: int) -> bool:  # noch da und nicht gerade erst vom Nutzer bearbeitet
+                return pid <= 0 or (pid in pe and (pid in bleibende or not pe[pid]))
+            geaendert = np.array([i for i in geaendert
+                                  if jetzt.get(int(d["id"][i])) == (int(vorher[i]), bool(fest[i]), 0)
+                                  and frei_(int(vorher[i])) and frei_(int(person[i]))], dtype=np.int64)
+        angelegt = {pid: v.execute("INSERT INTO personen (name) VALUES (NULL)").lastrowid
+                    for pid in sorted({int(person[i]) for i in geaendert if person[i] < 0}, reverse=True)}
         v.executemany("UPDATE gesichter SET person_id=? WHERE id=?",
-                      [(int(person[i]) or None, int(d["id"][i])) for i in geaendert])
+                      [(angelegt.get(int(person[i]), int(person[i])) or None, int(d["id"][i])) for i in geaendert])
         # leere, unbenannte Personen entfernen (Gesichter alter Modelle zählen noch mit)
         v.execute("DELETE FROM personen WHERE name IS NULL AND id NOT IN "
                   "(SELECT DISTINCT person_id FROM gesichter WHERE person_id IS NOT NULL)")
+        # wurde währenddessen etwas geändert, gruppiert der nächste Lauf noch einmal
+        v.execute("INSERT OR REPLACE INTO meta VALUES ('personen_stand', ?)", (_stand(db, s) if unveraendert else "",))
     db.suchtext_aktualisieren_viele({int(d["bild"][i]) for i in geaendert})
-    db.meta_setzen("personen_stand", _stand(db, s))
-    return {"zugeordnet": int((person > 0).sum()), "geaendert": int(len(geaendert)),
-            "personen": int(len(set(person[person > 0].tolist())))}
+    return {"zugeordnet": int((person != 0).sum()), "geaendert": int(len(geaendert)),
+            "personen": int(len(set(person[person != 0].tolist())))}
 
 
 def vorschlaege(db: Datenbank, einstellungen: dict | None = None, limit: int = 8,
@@ -618,6 +637,10 @@ def zusammenfuehren(db: Datenbank, ziel_id: int, quell_ids: list[int]) -> int:
                     if andere != ziel_id:
                         con.execute("INSERT OR IGNORE INTO personen_verschieden VALUES (?,?)", _paar(ziel_id, andere))
                 con.execute("DELETE FROM personen WHERE id=?", (q,))
+        # "Nicht diese Person" bei einer der Quellen gilt nicht für Gesichter, die jetzt zur vereinten Person
+        # gehören: sie zählten sonst als Gegenbeispiel und hielten ähnliche Gesichter von ihr fern
+        con.execute("DELETE FROM gesicht_abgelehnt WHERE person_id=? AND gesicht_id IN "
+                    "(SELECT id FROM gesichter WHERE person_id=?)", (ziel_id, ziel_id))
         _festhalten(con, ziel_id)
     db.suchtext_aktualisieren_viele(_bilder_von(db, [ziel_id]))  # Name gilt jetzt auch für diese Bilder
     return ziel_id
@@ -712,7 +735,10 @@ def _namen_woerter(db: Datenbank, anfrage: str):
     if not woerter:
         return [], {}, "", False
     personen = [(z["id"], normalisiere(z["name"]).split())
-                for z in db.abfrage("SELECT id, name FROM personen WHERE name IS NOT NULL")]
+                # ohne Gesichter (alle herausgenommen) gibt es nichts zu finden, der Name soll dann nicht die
+                # Textsuche verdecken
+                for z in db.abfrage("SELECT id, name FROM personen p WHERE name IS NOT NULL AND EXISTS "
+                                    "(SELECT 1 FROM gesichter g WHERE g.person_id=p.id)")]
     # Wörter, die bei irgendeiner Person ein ganzer Name sind: "Jan" meint dann Jan, nicht auch Jana und Janine
     exakt = {i for i, w in enumerate(woerter) if any(w in name for _, name in personen)}
     treffer, je_wort = [], {}
