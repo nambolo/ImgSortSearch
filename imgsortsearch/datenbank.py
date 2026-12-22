@@ -369,8 +369,9 @@ class Datenbank:
             if an is None:
                 v.executemany("DELETE FROM bild_zusatz WHERE bild_id=? AND kategorie=?", [(i, kategorie) for i in ids])
             else:
-                v.executemany("INSERT OR REPLACE INTO bild_zusatz (bild_id, kategorie, an) VALUES (?,?,?)",
-                              [(i, kategorie, int(an)) for i in ids])
+                # nur Bilder, die es noch gibt: ein inzwischen entferntes ließ sonst die ganze Änderung scheitern
+                v.executemany("INSERT OR REPLACE INTO bild_zusatz (bild_id, kategorie, an) "
+                              "SELECT id, ?, ? FROM bilder WHERE id=?", [(kategorie, int(an), i) for i in ids])
         self.zusatz_aktualisieren(gueltig, ids)
 
     # ---------------------------------------------------------- Vektoren
