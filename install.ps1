@@ -35,6 +35,11 @@ $env:HF_HOME                = Join-Path $Daten "modelle\hf"
 $env:TORCH_HOME             = Join-Path $Daten "modelle\torch"
 $env:PIP_CACHE_DIR          = Join-Path $Umg "cache\pip"
 $env:PYTHONNOUSERSITE       = "1"
+# Von anderen Programmen gesetzt, liessen sie unser Python nicht oder mit fremden Paketen starten
+Remove-Item Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue
+if ($Root -match '[\[\]]') {   # PowerShell liest eckige Klammern in Pfaden als Platzhalter
+    throw "Der Ordnername enthaelt eckige Klammern: $Root. Bitte den Ordner umbenennen und erneut starten."
+}
 
 function Schritt($text) { Write-Host ""; Write-Host "==> $text" -ForegroundColor Cyan }
 # Eigene Kennung: SourceForge liefert "Browsern" (alles mit "Mozilla", auch der PowerShell-Standard)
