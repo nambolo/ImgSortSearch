@@ -33,6 +33,8 @@ VORLADEN_STAPEL = 2
 # Metadaten: mehrere exiftool gleichzeitig (jedes liest eine Datei nach der anderen), je Stapel so viele Dateien
 METADATEN_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))
 METADATEN_STAPEL = 200
+HAENGT = "Datei reagiert nicht beim Lesen"  # steht in bilder.fehler
+HAENGT_ZEITLIMIT = 15.0  # Sekunden beim erneuten Versuch in einem späteren Lauf
 
 
 class Zeitmessung:
@@ -305,6 +307,15 @@ class Modelle:
                 self.fehler.pop(name, None)
                 self._geladen_mit.pop(name, None)
 
+    def rueckfall_vergessen(self) -> None:
+        """Modelle, die nach einem Fehler der Grafikkarte auf den Prozessor ausgewichen sind, freigeben: der nächste
+        Lauf versucht wieder die Karte. War sie nur kurz überlastet (Spiel, Treiberneustart), rechnete sonst alles
+        bis zum Programmende auf dem Prozessor, um ein Vielfaches langsamer."""
+        namen = [n for n, geraet in self.geraete().items() if "Grafikkarte fehlgeschlagen" in geraet]
+        if namen:
+            log.info("Nach einem Grafikkartenfehler neu laden: %s", ", ".join(namen))
+            self.entladen(*namen)
+
     def fehler_vergessen(self) -> None:
         """Beim nächsten Gebrauch erneut laden (z. B. Download war beim letzten Mal offline)."""
         with self._lock:
@@ -395,6 +406,7 @@ class Indexer:
     def __init__(self, db: Datenbank, e: Einstellungen, modelle_: Modelle):
         self.db, self.e, self.m = db, e, modelle_
         self.drossel = Drossel(e)
+        self._rueckfall_geprueft = False  # je Lauf einmal: Modelle nach einem Grafikfehler wieder auf die Karte
         self.status = {"laeuft": False, "phase": "bereit", "fertig": 0, "gesamt": 0,
                        "meldung": "", "fehler": [], "start": None, "aktuell": None, "aktuell_pfad": ""}
         self._stop = threading.Event()
@@ -404,6 +416,7 @@ class Indexer:
         self._gesicht_fehler, self._besch_fehler, self._ocr_fehler = FehlerFolge(5), FehlerFolge(3), FehlerFolge(5)
         self._fehlt: set[int] = set()
         self._gesperrt: set[int] = set()  # Teil von _fehlt: Datei ist da, ließ sich aber gerade nicht öffnen
+        self._haengt_jetzt: set[str] = set()  # Dateien, an denen exiftool in diesem Lauf hängen blieb
         self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
@@ -441,7 +454,9 @@ class Indexer:
         self.m.fehler_vergessen()  # Modelle, die beim letzten Mal fehlten, erneut versuchen
         self._fehlt = set()  # Bilder, deren Datei in diesem Lauf nicht da war (Laufwerk getrennt)
         self._gesperrt = set()
+        self._haengt_jetzt = set()
         self._ausgesetzt = set()
+        self._rueckfall_geprueft = False
         try:
             self._bildmodell_pruefen()
             self.dateien_einlesen()
@@ -504,11 +519,15 @@ class Indexer:
         self._setze(phase="suchen", meldung="Suche Dateien ...", fertig=0, gesamt=0)
         gefunden: list[tuple[Path, int, float]] = []  # (Pfad, Größe, mtime)
         unlesbar: list[str] = []  # Ordner/Dateien, die sich gerade nicht lesen ließen
+        # Bilder-Ordner, die wirklich durchsucht wurden. Nur dort darf ausgetragen werden: wurde die Platte erst
+        # nach der Suche angesteckt, galt sie beim zweiten Nachsehen als da, und alle ihre Bilder flogen raus
+        erreichbar: list[str] = []
         for q in self.e["quellen"]:
             if self._stop.is_set():
                 return
             qp = Path(q)
-            if qp.is_dir():
+            if os.path.isdir(qp):  # anders als Path.is_dir() nie ein Fehler (Netzlaufwerk antwortet nicht)
+                erreichbar.append(str(qp))
                 schon = len(gefunden)
                 gefunden += metadata.finde_bilder_mit_stat(
                     qp, videos=False, unlesbar=unlesbar,
@@ -524,7 +543,6 @@ class Indexer:
         bekannt = self._schreibweise_angleichen(bekannt, gefunden)
 
         # verschwundene Dateien austragen (nur unterhalb erreichbarer Quellen)
-        erreichbar = [str(Path(q)) for q in self.e["quellen"] if Path(q).is_dir()]
         vorhanden = {str(p) for p, _, _ in gefunden}
         # Was in einem Ordner liegt, der sich gerade nicht lesen ließ (keine Rechte, Netzlaufwerk hakt,
         # Platte während der Suche abgezogen), ist nicht unbedingt weg: nicht austragen, sonst gingen Namen,
@@ -550,17 +568,29 @@ class Indexer:
         gefunden = [t for t in gefunden if not _unter(str(t[0]), [quarantaene])]
 
         # Größe und Änderungszeit stammen schon aus der Dateisuche (kein zweiter Zugriff je Datei)
-        neu_oder_geaendert = []
+        neu_oder_geaendert, zeitumstellung = [], []
         for p, groesse, mtime in gefunden:
             alt = bekannt.get(str(p))
             if not alt or alt[1] != groesse or abs((alt[2] or 0) - mtime) > 1:
-                neu_oder_geaendert.append(p)
+                if alt and alt[1] == groesse and abs(abs((alt[2] or 0) - mtime) - 3600) <= 2:
+                    # FAT32 (USB-Platten, SD-Karten) speichert Ortszeit: nach jeder Sommer-/Winterzeitumstellung
+                    # meldet Windows alle Dateien um genau eine Stunde verschoben. Nicht alles neu analysieren.
+                    zeitumstellung.append((mtime, alt[0]))
+                else:
+                    neu_oder_geaendert.append(p)
+        if zeitumstellung:
+            with self.db.verbindung() as v:
+                v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)
         del bekannt, vorhanden
         gesamt = len(neu_oder_geaendert)
         self._setze(phase="metadaten", gesamt=gesamt, fertig=0,
                     meldung=f"{_zahl(len(gefunden))} Dateien, {_zahl(gesamt)} neu oder geändert. Lese Metadaten ...")
         if gesamt:
             self._metadaten_lesen(neu_oder_geaendert)
+        if not self._stop.is_set():
+            self._haengende_nochmal({str(p) for p, _, _ in gefunden})
+        if not self._stop.is_set():
+            self._raw_drehung_nachholen()
         # ältere Indexe: Bilder, die nie analysiert werden konnten, hatten keinen Suchtext
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
@@ -585,10 +615,59 @@ class Indexer:
             bekannt[p] = bekannt.pop(a)
         return bekannt
 
+    def _haengende_nochmal(self, vorhanden: set[str]) -> None:
+        """Dateien, die beim Einlesen hängen blieben (nur in der Cloud, Netzlaufwerk antwortete nicht), noch einmal
+        versuchen. Beim Herunterladen ändern sich Größe und Datum nicht, sie galten deshalb für immer als erledigt.
+        Mit kurzem Zeitlimit, und nach drei Hängern nacheinander ist für diesen Lauf Schluss."""
+        pfade = [Path(r["pfad"]) for r in self.db.abfrage("SELECT pfad FROM bilder WHERE fehler=?", (HAENGT,))
+                 if r["pfad"] in vorhanden]
+        # in diesem Lauf gerade erst hängen geblieben: nicht gleich noch einmal
+        pfade = [p for p in pfade if str(p) not in self._haengt_jetzt]
+        if not pfade or not metadata.exiftool_verfuegbar():
+            return
+        self._setze(meldung=f"{_zahl(len(pfade))} Dateien, die nicht reagiert haben, werden noch einmal gelesen ...")
+        leser = metadata.ExiftoolLeser(creationflags=self.drossel.creationflags(), stop=self._stop)
+        leser.ZEITLIMIT = min(leser.ZEITLIMIT, HAENGT_ZEITLIMIT)
+        folge = 0
+        try:
+            for p in pfade:
+                with self.drossel.arbeit(self._stop):
+                    info = metadata.lies_metadaten([p], exiftool=True, leser=leser)[0]
+                if info.haengt:
+                    folge += 1
+                    if folge >= 3:
+                        break
+                    continue
+                folge = 0
+                self._metadaten_speichern([info])
+        except InterruptedError:  # angehalten
+            pass
+        finally:
+            leser.schliessen()
+
+    def _raw_drehung_nachholen(self) -> None:
+        """Einmalig: hochkant aufgenommene RAW-Bilder lagen bisher quer (siehe modelle.bild_laden), samt Vorschau,
+        Gesichtern und Bildvektor. Nur diese neu analysieren."""
+        if self.db.meta("raw_drehung") == "1" or not metadata.exiftool_verfuegbar():
+            return
+        raw = [r for r in self.db.abfrage("SELECT id, pfad FROM bilder WHERE schritt_clip=1")
+               if Path(r["pfad"]).suffix.lower() in modelle.RAW_ENDUNGEN]
+        if any(not _datei_da(r["pfad"]) for r in raw):
+            return  # Laufwerk gerade nicht angeschlossen: beim nächsten Lauf
+        gedreht = metadata.gedrehte_bilder([Path(r["pfad"]) for r in raw]) if raw else set()
+        if gedreht is None or self._stop.is_set():
+            return
+        ids = [r["id"] for r in raw if Path(r["pfad"]) in gedreht]
+        with self.db.verbindung() as v:
+            v.executemany("UPDATE bilder SET schritt_clip=0, schritt_gesichter=0, schritt_ocr=0, "
+                          "schritt_beschreibung=0, schritt_lang=0 WHERE id=?", [(i,) for i in ids])
+        caches_entfernen(ids)
+        self.db.meta_setzen("raw_drehung", "1")
+
     def _metadaten_lesen(self, pfade: list[Path]) -> None:
         """Metadaten in Stapeln lesen, mehrere exiftool parallel. Jeder Stapel wird sofort gespeichert:
         ein Abbruch verliert höchstens die gerade laufenden Stapel, der nächste Lauf macht dort weiter."""
-        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
         exiftool = metadata.exiftool_verfuegbar()
         drossel, stop = self.drossel, self._stop
         threads = drossel.threads(METADATEN_THREADS)
@@ -601,7 +680,7 @@ class Indexer:
             if exiftool:
                 leser = getattr(lokal, "leser", None)
                 if leser is None:
-                    leser = lokal.leser = metadata.ExiftoolLeser(creationflags=drossel.creationflags())
+                    leser = lokal.leser = metadata.ExiftoolLeser(creationflags=drossel.creationflags(), stop=stop)
                     with zeiten:
                         leser_alle.append(leser)
             with drossel.arbeit(stop):
@@ -622,7 +701,10 @@ class Indexer:
                     break
                 erledigt, laufend = wait(laufend, timeout=1.0, return_when=FIRST_COMPLETED)
                 for f in erledigt:
-                    infos = f.result()
+                    try:
+                        infos = f.result()
+                    except (CancelledError, InterruptedError):  # angehalten: der nächste Lauf liest diese Dateien
+                        continue
                     self._metadaten_speichern(infos)
                     fertig += len(infos)
                     rest = (len(pfade) - fertig) * (time.time() - t0) / max(1, fertig)
@@ -630,6 +712,9 @@ class Indexer:
                                                        f"noch etwa {_dauer_text(rest)}")
                 if self._stop.is_set() and naechster < len(stapel):
                     naechster = len(stapel)  # nichts Neues mehr anfangen, laufende Stapel noch speichern
+                if self._stop.is_set():
+                    for f in laufend:
+                        f.cancel()  # wartende Stapel gar nicht erst beginnen
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
             for leser in leser_alle:
@@ -643,6 +728,7 @@ class Indexer:
                 except OSError:  # inzwischen gelöscht oder Laufwerk weg
                     continue
                 if info.haengt:
+                    self._haengt_jetzt.add(str(info.pfad))
                     self._fehler(f"Metadaten {info.pfad.name}: Datei reagiert nicht (z. B. nur in der Cloud "
                                  f"gespeichert oder Laufwerk antwortet nicht), wird übersprungen")
                 try:
@@ -662,7 +748,7 @@ class Indexer:
                                info.breite, info.hoehe, ", ".join(info.schlagwoerter),
                                # hängende Datei nicht analysieren (das Öffnen bliebe genauso hängen);
                                # ändert sie sich (z. B. heruntergeladen), wird sie neu eingelesen
-                               "Datei reagiert nicht beim Lesen" if info.haengt else None))
+                               HAENGT if info.haengt else None))
                 except Exception as ex:  # ein Bild mit seltsamen Metadaten bricht nicht den Lauf ab
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
@@ -707,6 +793,9 @@ class Indexer:
         if not offen:
             return
         e = self.e
+        if not self._rueckfall_geprueft:
+            self._rueckfall_geprueft = True
+            self.m.rueckfall_vergessen()
         clip = self.m.clip()
         if clip is None:
             raise RuntimeError(f"Bildmodell (CLIP) nicht verfügbar: {self.m.fehler.get('clip')}")
@@ -790,7 +879,10 @@ class Indexer:
                 vek_map = {}
                 if brauchen_clip:
                     with drossel.arbeit(self._stop), zeiten.messen("clip", len(brauchen_clip)):
-                        vek = clip.bilder([tensoren.pop(z["id"], img) for z, img in brauchen_clip])
+                        brauchen_clip, vek = self._clip_stapel(clip, brauchen_clip, tensoren)
+                    if len(brauchen_clip) < len(geladen):
+                        geladen = [(z, img) for z, img in geladen if z["id"] not in self._gesperrt]
+                if brauchen_clip:
                     pt = modelle.softmax(vek @ text_vek.T)[:, :n_text].sum(axis=1)
                     with self.db.verbindung() as v:
                         for (z, _), x, t in zip(brauchen_clip, vek, pt):
@@ -835,6 +927,28 @@ class Indexer:
             self._als_erledigt("schritt_ocr", self._ocr_fehler.abschluss())
             zeiten.protokollieren(endgueltig=True)
 
+    def _clip_stapel(self, clip, brauchen: list, tensoren: dict) -> tuple[list, np.ndarray]:
+        """Bildvektoren für einen Stapel: (Bilder, Vektoren). Scheitert er, einzeln versuchen: ein einziges Bild, an
+        dem das Modell scheitert, brach sonst jeden Lauf an derselben Stelle ab, und der Rest kam nie dran.
+        Scheitern alle, liegt es am Modell: dann bricht der Lauf wie bisher mit der Meldung ab."""
+        eingaben = [tensoren.pop(z["id"], img) for z, img in brauchen]
+        try:
+            return brauchen, clip.bilder(eingaben)
+        except Exception:
+            gut, vek, letzter = [], [], None
+            for (z, img), x in zip(brauchen, eingaben):
+                try:
+                    vek.append(clip.bilder([x])[0])
+                    gut.append((z, img))
+                except Exception as ex:
+                    letzter = ex
+                    self._fehler(f"Bildanalyse {Path(z['pfad']).name}: {ex}")
+                    self._gesperrt.add(z["id"])  # in diesem Lauf nicht noch einmal, beim nächsten wieder
+                    self._fehlt.add(z["id"])
+            if not gut and len(brauchen) > 1:
+                raise letzter
+            return gut, (np.stack(vek) if vek else np.zeros((0, 0), dtype=np.float32))
+
     def _bild_vorbereiten(self, z, zeiten: "Zeitmessung", clip=None, tensoren: dict | None = None):
         """Bild öffnen, verkleinern, Vorschau speichern und fürs Bildmodell vorbereiten (läuft in einem
         Lade-Thread, damit die Grafikkarte nicht auf den Prozessor warten muss)."""
@@ -857,26 +971,33 @@ class Indexer:
                         self._fehler(f"Vorschaubild {Path(z['pfad']).name} nicht gespeichert: {ex}")
                         caches_entfernen(bild_ids=[z["id"]])
                 if tensoren is not None and not z["schritt_clip"] and hasattr(clip, "vorbereiten"):
-                    with zeiten.messen("clip_vorbereiten"):
-                        tensoren[z["id"]] = clip.vorbereiten(img)
+                    try:
+                        with zeiten.messen("clip_vorbereiten"):
+                            tensoren[z["id"]] = clip.vorbereiten(img)
+                    except Exception as ex:
+                        # z. B. Arbeitsspeicher knapp (meldet PyTorch als RuntimeError): das Bild ist nicht kaputt,
+                        # clip.bilder bereitet es gleich selbst vor
+                        log.info("Bild %s nicht vorab vorbereitet: %s", z["pfad"], ex)
             return z, img
-        except (PermissionError, MemoryError) as ex:
+        except Exception as ex:
+            if not modelle.voruebergehend(ex) or not _datei_da(z["pfad"]):
+                return self._nicht_ladbar(z, ex)
             # von einem anderen Programm gesperrt oder Arbeitsspeicher voll: nicht kaputt, nächster Lauf
             self._fehler(f"{Path(z['pfad']).name} ließ sich gerade nicht öffnen, kommt beim nächsten Lauf dran: "
                          f"{ex or type(ex).__name__}")
             self._gesperrt.add(z["id"])
             self._fehlt.add(z["id"])
             return None
-        except Exception as ex:
-            if not _datei_da(z["pfad"]):
-                # Datei (oder das ganze Laufwerk) beim Lesen verschwunden: nicht dauerhaft als kaputt
-                # markieren, sonst wird das Bild nach dem Wiederanstecken nie analysiert. Der nächste Lauf
-                # trägt verschwundene Dateien aus oder analysiert sie, wenn sie wieder da sind.
-                self._fehlt.add(z["id"])
-                return None
-            with self.db.verbindung() as v:
-                v.execute("UPDATE bilder SET fehler=? WHERE id=?", (str(ex)[:300], z["id"]))
-            return None
+
+    def _nicht_ladbar(self, z, ex: Exception) -> None:
+        if not _datei_da(z["pfad"]):
+            # Datei (oder das ganze Laufwerk) beim Lesen verschwunden: nicht dauerhaft als kaputt
+            # markieren, sonst wird das Bild nach dem Wiederanstecken nie analysiert. Der nächste Lauf
+            # trägt verschwundene Dateien aus oder analysiert sie, wenn sie wieder da sind.
+            self._fehlt.add(z["id"])
+            return
+        with self.db.verbindung() as v:
+            v.execute("UPDATE bilder SET fehler=? WHERE id=?", (str(ex)[:300], z["id"]))
 
     def _gesichter_stapel(self, geladen, gesichter, zeiten: "Zeitmessung"):
         """Gesichter für einen Stapel (eigener Thread, parallel zur Texterkennung)."""
@@ -1037,7 +1158,8 @@ class Indexer:
         clip = self.m.clip()
         kennung = f"{a['modell']}/{a['stufe']}"
         stapel = max(1, int(a.get("stapel", 2)))
-        t0, erledigt, fehlversuche = time.time(), 0, 0
+        t0, erledigt = time.time(), 0
+        folge = FehlerFolge(grenze=3)
         try:
             for i in range(0, len(offen), stapel):
                 if self._stop.is_set():
@@ -1052,24 +1174,16 @@ class Indexer:
                         self._setze(aktuell=z["id"], aktuell_pfad=z["pfad"])
                     except Exception as ex:  # Datei kaputt: nicht bei jedem Lauf neu versuchen
                         self._fehler(f"Ausführliche Beschreibung {Path(z['pfad']).name}: {ex}")
-                        if isinstance(ex, (PermissionError, MemoryError)) or not _datei_da(z["pfad"]):
+                        if modelle.voruebergehend(ex) or not _datei_da(z["pfad"]):
                             continue  # gesperrt oder Laufwerk getrennt: beim nächsten Lauf nachholen
                         with self.db.verbindung() as v:
                             v.execute("UPDATE bilder SET schritt_lang=1 WHERE id=?", (z["id"],))
                 if not geladen:
                     continue
-                try:
-                    with self.drossel.arbeit(self._stop):
-                        texte = besch.beschreiben([img for _, img in geladen])
-                except Exception as ex:
-                    self._fehler(f"Ausführliche Beschreibung: {ex}")
-                    fehlversuche += 1
-                    if fehlversuche >= 3:  # Modell läuft gar nicht: nicht 10.000 Bilder lang probieren
-                        self._fehler("Ausführliche Beschreibungen angehalten (3 Fehler nacheinander).")
-                        return
-                    continue
-                fehlversuche = 0
-                for (z, _), (de, en, saetze) in zip(geladen, texte):
+                texte = self._ausfuehrlich_stapel(besch, geladen, folge)
+                if texte:
+                    self._als_erledigt("schritt_lang", folge.erfolg())
+                for z, (de, en, saetze) in texte:
                     vek = None
                     if clip is not None and saetze:
                         try:
@@ -1082,6 +1196,9 @@ class Indexer:
                                   (de, en, vek, kennung, z["id"]))
                     self.db.suchtext_aktualisieren(z["id"])
                     erledigt += 1
+                if folge.aus:  # Modell läuft gar nicht: nicht 10.000 Bilder lang probieren
+                    self._fehler("Ausführliche Beschreibungen angehalten (3 Fehler nacheinander).")
+                    return
                 dauer = time.time() - t0
                 je_bild = dauer / max(1, erledigt)
                 if erledigt >= 3:
@@ -1090,7 +1207,29 @@ class Indexer:
                             meldung=f"Ausführliche Beschreibungen ({je_bild:.1f} s je Bild auf "
                                     f"{besch.geraet_name}) ... noch etwa {_dauer_text((len(offen) - erledigt) * je_bild)}")
         finally:
+            self._als_erledigt("schritt_lang", folge.abschluss())
             self.m.entladen("ausfuehrlich")  # Grafikspeicher wieder freigeben
+
+    def _ausfuehrlich_stapel(self, besch, geladen: list, folge: FehlerFolge) -> list:
+        """[(Bildzeile, (deutsch, englisch, Sätze))]. Scheitert der Stapel, einzeln versuchen: sonst blieb auch das
+        gute Bild neben einem unlesbaren ohne Beschreibung, und jeder Lauf lud dafür das große Modell neu."""
+        try:
+            with self.drossel.arbeit(self._stop):
+                return list(zip([z for z, _ in geladen], besch.beschreiben([img for _, img in geladen])))
+        except Exception as ex:
+            if len(geladen) == 1:
+                self._fehler(f"Ausführliche Beschreibung {Path(geladen[0][0]['pfad']).name}: {ex}")
+                folge.fehler([geladen[0][0]["id"]])
+                return []
+        erg = []
+        for paar in geladen:
+            if folge.aus or self._stop.is_set():
+                break
+            teil = self._ausfuehrlich_stapel(besch, [paar], folge)
+            if teil:
+                self._als_erledigt("schritt_lang", folge.erfolg())
+            erg += teil
+        return erg
 
     def _gesichter_speichern(self, bild_id: int, gef: list[dict], bw: int, bh: int, kennung: str) -> None:
         """Ersetzt die Gesichter eines Bildes. Was der Nutzer an derselben Stelle festgelegt hat
