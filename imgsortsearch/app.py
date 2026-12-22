@@ -4,22 +4,27 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
 
-from .einstellungen import daten_ordner
+from .einstellungen import PROGRAMM_ORDNER, daten_ordner
 
 
 def _freier_port(wunsch: int) -> int:
-    for port in [wunsch] + list(range(wunsch + 1, wunsch + 20)):
+    # Zuletzt 0 (das System sucht einen freien aus): Windows reserviert z. B. für Hyper-V, WSL und Docker ganze
+    # Blöcke von 100 Ports, dann sind womöglich alle 20 Nachbarn gesperrt
+    wunsch = wunsch if 0 < wunsch < 65536 else 8765
+    for port in [p for p in range(wunsch, wunsch + 20) if p < 65536] + [0]:
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
-                return port
+                return s.getsockname()[1]
             except OSError:
                 continue
     raise RuntimeError("Kein freier Port gefunden")
@@ -33,6 +38,9 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     logdatei = daten_ordner() / "imgsortsearch.log"
+    sperre = _instanz_sperren()
+    if sperre is not None:  # nur wenn sonst niemand hineinschreibt
+        _log_begrenzen(logdatei)
     handler: list[logging.Handler] = [logging.FileHandler(logdatei, encoding="utf-8")]
     if sys.stdout is None or sys.stderr is None:  # gestartet mit pythonw.exe (ohne Konsole)
         # print() und Tracebacks landen ebenfalls im Log; kein zweiter StreamHandler, sonst steht alles doppelt drin
@@ -41,7 +49,6 @@ def main(argv=None) -> int:
         handler.append(logging.StreamHandler())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         handlers=handler)
-    sperre = _instanz_sperren()
     if sperre is None:
         # start.bat doppelt geklickt (das Fenster braucht ein paar Sekunden): kein zweites Programm auf
         # demselben Index starten, sondern das laufende Fenster zeigen
@@ -68,7 +75,10 @@ def main(argv=None) -> int:
 
     if args.ohne_fenster:
         print(f"ImgSortSearch läuft auf {url}")
-        server.run()
+        try:
+            server.run()
+        except KeyboardInterrupt:  # uvicorn reicht Strg+C weiter: trotzdem ordentlich beenden
+            pass
         return _beenden(zustand, server, None)
 
     t = threading.Thread(target=server.run, daemon=True)
@@ -117,6 +127,15 @@ def main(argv=None) -> int:
     return _beenden(zustand, server, t)
 
 
+def _log_begrenzen(logdatei, hoechstens: int = 10_000_000) -> None:
+    """Das Log wuchs sonst mit jedem Lauf ohne Ende. Der vorige Teil bleibt als imgsortsearch.alt.log."""
+    try:
+        if logdatei.stat().st_size > hoechstens:
+            os.replace(logdatei, logdatei.with_name("imgsortsearch.alt.log"))
+    except OSError:
+        pass
+
+
 def _zeigen_oder_uebernehmen(warten: float = 75.0):
     """Zweiter Start: das laufende Fenster nach vorne holen (Ergebnis None). Wird das andere Programm gerade
     beendet (es macht noch die aktuelle Datei fertig), auf sein Ende warten und dann selbst starten
@@ -155,9 +174,23 @@ def starten() -> int:
         return main()
     except Exception as ex:
         logging.getLogger(__name__).exception("Start fehlgeschlagen")
-        fehler_melden(f"ImgSortSearch konnte nicht starten:\n{type(ex).__name__}: {ex}\n\n"
-                      f"Einzelheiten stehen in {daten_ordner() / 'imgsortsearch.log'}")
+        fehler_melden(f"ImgSortSearch konnte nicht starten:\n{type(ex).__name__}: {ex}\n\n{_abhilfe(ex)}")
         return 1
+
+
+def _abhilfe(ex: Exception) -> str:
+    # ohne daten_ordner(): lässt der sich nicht anlegen, scheiterte sonst auch die Meldung darüber
+    ordner = os.environ.get("IMGSORTSEARCH_HOME") or str(PROGRAMM_ORDNER / "daten")
+    if isinstance(ex, ImportError):
+        return "Ein Programmpaket fehlt. Bitte install.bat (oder update.bat) noch einmal ausführen."
+    if isinstance(ex, PermissionError):
+        return (f"Im Datenordner {ordner} darf das Programm nicht schreiben. Bitte den Programmordner an einen Ort "
+                "mit Schreibrechten legen (z. B. D:\\ImgSortSearch, nicht „Programme“) und install.bat ausführen.")
+    if isinstance(ex, sqlite3.DatabaseError) and ("malformed" in str(ex) or "not a database" in str(ex)):
+        return (f"Die Index-Datei ist beschädigt. Deine Bilder sind davon nicht betroffen.\n"
+                f"Bitte im Ordner {ordner} alle Dateien, die mit „index.sqlite“ beginnen, in einen anderen Ordner "
+                "verschieben (nicht löschen) und das Programm neu starten. Der Index muss dann neu erstellt werden.")
+    return f"Einzelheiten stehen in {os.path.join(ordner, 'imgsortsearch.log')}"
 
 
 def _instanz_sperren():
@@ -195,7 +228,8 @@ def _vorhandenes_zeigen(warten: float = 20.0) -> bool:
             url = f"http://127.0.0.1:{port}/"
             anfrage = urllib.request.Request(url + "api/fenster/vorholen", data=b"", method="POST",
                                              headers={"x-imgsortsearch": "1"})
-            with urllib.request.urlopen(anfrage, timeout=3) as r:
+            # ohne Proxy: unter Windows nimmt urllib den eingestellten Proxy sonst auch für den eigenen Rechner
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(anfrage, timeout=3) as r:
                 if not json.loads(r.read() or b"{}").get("fenster"):
                     webbrowser.open(url)
             return True
