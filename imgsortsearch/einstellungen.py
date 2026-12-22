@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import math
 import os
+import shutil
 import threading
+import time
 from pathlib import Path
 
 from .themen_standard import STANDARD_KATEGORIEN, STANDARD_THEMEN
+
+log = logging.getLogger(__name__)
 
 PROGRAMM_ORDNER = Path(__file__).resolve().parent.parent
 
@@ -96,12 +102,53 @@ def daten_ordner() -> Path:
     return pfad
 
 
-def _mische(basis: dict, neu: dict) -> dict:
+# Listen, deren Einträge das Programm ohne weitere Prüfung benutzt
+_LISTEN = {
+    "quellen": lambda x: isinstance(x, str) and bool(x.strip()),
+    "themen": lambda x: isinstance(x, dict) and isinstance(x.get("name"), str) and bool(x["name"].strip()),
+    "kategorien": lambda x: isinstance(x, dict) and isinstance(x.get("name"), str) and bool(x["name"].strip()),
+    "regeln": lambda x: isinstance(x, dict),
+    "arbeitszeit.wochentage": lambda x: isinstance(x, int),
+}
+
+
+def _endlich(wert) -> bool:
+    if isinstance(wert, float):
+        return math.isfinite(wert)
+    if isinstance(wert, dict):
+        return all(_endlich(x) for x in wert.values())
+    return all(_endlich(x) for x in wert) if isinstance(wert, list) else True
+
+
+def _passt(name: str, bisher, neu) -> bool:
+    """Hat der neue Wert dieselbe Art wie der bisherige? Ein Text, wo eine Gruppe oder Zahl stehen muss, oder
+    ein leerer Wert (null) ließ sonst nach dem Speichern jede Anfrage scheitern, auch nach einem Neustart."""
+    if not _endlich(neu):  # unendlich lässt sich nicht als JSON an die Oberfläche schicken
+        return False
+    if isinstance(bisher, bool):
+        return isinstance(neu, bool)
+    if isinstance(bisher, (int, float)):
+        return isinstance(neu, (int, float)) and not isinstance(neu, bool)
+    if isinstance(bisher, list):
+        return isinstance(neu, list) and all(_LISTEN.get(name, lambda x: True)(x) for x in neu)
+    return bisher is None or isinstance(neu, type(bisher))
+
+
+def _mische(basis: dict, neu: dict, streng: bool = False, vorsatz: str = "") -> dict:
+    """``neu`` über ``basis`` legen. Unpassende Werte: mit ``streng`` ein ValueError (Anfrage der Oberfläche),
+    sonst bleibt der bisherige Wert (Einstellungsdatei: das Programm muss trotzdem starten)."""
     erg = copy.deepcopy(basis)
     for k, v in (neu or {}).items():
-        if isinstance(v, dict) and isinstance(erg.get(k), dict):
-            erg[k] = _mische(erg[k], v)
-        else:
+        name = f"{vorsatz}{k}"
+        if k in erg and not _passt(name, erg[k], v):
+            if streng:
+                raise ValueError(f"Ungültiger Wert für die Einstellung „{name}“.")
+            if isinstance(v, list) and name in _LISTEN:  # brauchbare Einträge behalten
+                erg[k] = [x for x in v if _endlich(x) and _LISTEN[name](x)]
+            log.warning("Einstellung %s hat einen ungültigen Wert und wird übergangen", name)
+        elif isinstance(v, dict) and isinstance(erg.get(k), dict):
+            erg[k] = _mische(erg[k], v, streng, f"{name}.")
+        elif _endlich(v):
             erg[k] = v
     return erg
 
@@ -111,15 +158,49 @@ class Einstellungen:
         self.datei = datei or daten_ordner() / "einstellungen.json"
         self._lock = threading.Lock()
         self.werte = copy.deepcopy(STANDARD)
+        self.sicherung = self.datei.with_name(self.datei.name + ".sicherung")  # vorletzter Stand
         if self.datei.exists():
             try:
-                self.werte = _mische(STANDARD, json.loads(self.datei.read_text("utf-8-sig")))
-            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.werte = _mische(STANDARD, self._lesen(self.datei))
+            except ValueError:  # auch JSONDecodeError und UnicodeDecodeError
                 # beschädigte Datei sichern, sonst wäre sie beim nächsten Speichern weg
                 try:
                     self.datei.replace(self.datei.with_name(self.datei.name + ".defekt"))
                 except OSError:
                     pass
+                self._aus_sicherung()
+
+    @staticmethod
+    def _lesen(datei: Path) -> dict:
+        werte = json.loads(datei.read_text("utf-8-sig"))
+        if not isinstance(werte, dict):
+            raise ValueError("keine Einstellungen")
+        return werte
+
+    def _aus_sicherung(self) -> None:
+        """Einstellungsdatei beschädigt (z. B. Stromausfall beim Speichern): den Stand davor nehmen, sonst wären
+        Bilder-Ordner, Themen und Kategorien weg."""
+        try:
+            self.werte = _mische(STANDARD, self._lesen(self.sicherung))
+            self._schreiben(self.werte)
+            log.warning("Einstellungsdatei beschädigt, vorherigen Stand wiederhergestellt")
+        except (OSError, ValueError):
+            log.warning("Einstellungsdatei beschädigt, Standardwerte werden benutzt")
+
+    def _schreiben(self, werte: dict) -> None:
+        tmp = self.datei.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(werte, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())  # sonst steht nach einem Stromausfall womöglich eine leere Datei da
+        for versuch in range(10):
+            try:
+                tmp.replace(self.datei)
+                return
+            except PermissionError:  # Windows: Virenscanner oder Datensicherung liest die Datei gerade
+                if versuch == 9:
+                    raise
+                time.sleep(0.1)
 
     def __getitem__(self, k):
         return self.werte[k]
@@ -129,8 +210,14 @@ class Einstellungen:
 
     def aktualisieren(self, neu: dict) -> dict:
         with self._lock:
-            self.werte = _mische(self.werte, neu)
-            tmp = self.datei.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.werte, ensure_ascii=False, indent=2), "utf-8")
-            tmp.replace(self.datei)
+            werte = _mische(self.werte, neu, streng=True)
+            try:
+                if self.datei.exists():
+                    shutil.copyfile(self.datei, self.sicherung)
+            except OSError:
+                pass
+            # erst speichern, dann übernehmen: sonst galt nach einem Fehler (Platte voll) bis zum Neustart etwas
+            # anderes, als in der Datei steht
+            self._schreiben(werte)
+            self.werte = werte
             return self.werte

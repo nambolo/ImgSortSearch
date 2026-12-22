@@ -219,8 +219,8 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
     if not rang:
         return {"kategorie": UNKLAR, "sicherheit": 0.0, "gruende": "keine Kategorien angelegt"}
     vorsprung = rang[0][1] - (rang[1][1] if len(rang) > 1 else 0.0)
-    if vorsprung < schwelle:
+    if vorsprung < schwelle or vorsprung <= 0:  # Schwelle 0: Gleichstand bleibt unklar (und teilt nicht durch 0)
         kat, sicherheit = UNKLAR, 0.0
     else:
-        kat, sicherheit = rang[0][0], min(1.0, vorsprung / (2 * schwelle))
+        kat, sicherheit = rang[0][0], min(1.0, vorsprung / (2 * schwelle)) if schwelle > 0 else 1.0
     return {"kategorie": kat, "sicherheit": round(sicherheit, 2), "gruende": " | ".join(gruende)}

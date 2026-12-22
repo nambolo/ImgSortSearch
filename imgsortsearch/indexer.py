@@ -896,7 +896,8 @@ class Indexer:
                 continue
             try:
                 bw, bh = img.size  # Boxen relativ (0..1) speichern
-                self._gesichter_speichern(z["id"], gef, bw, bh, getattr(gesichter, "kennung", modelle.GESICHT_KENNUNG))
+                with self.db.schreib_lock:  # Korrekturen des Nutzers zwischen Lesen und Schreiben gingen sonst verloren
+                    self._gesichter_speichern(z["id"], gef, bw, bh, getattr(gesichter, "kennung", modelle.GESICHT_KENNUNG))
             except Exception as ex:
                 self._fehler(f"Gesichter {Path(z['pfad']).name}: {ex}")
             self._als_erledigt("schritt_gesichter", folge.erfolg())
@@ -1107,6 +1108,7 @@ class Indexer:
                 abgelehnt.setdefault(r["gesicht_id"], []).append(r["person_id"])
         boxen = [(g["x"] / bw, g["y"] / bh, g["w"] / bw, g["h"] / bh) for g in gef]
         vorgaenger = personen.uebernahme_finden(alte, boxen)
+        neue = []
         with self.db.verbindung() as v:
             v.execute("DELETE FROM gesichter WHERE bild_id=?", (bild_id,))
             for g, box, alt in zip(gef, boxen, vorgaenger):
@@ -1120,12 +1122,15 @@ class Indexer:
                                 "person_id, person_fest, ignoriert) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (bild_id, *box, g["score"], g.get("qualitaet", g["score"]), kennung,
                                  vektor_zu_blob(g["vektor"]), person_id, fest, ignoriert)).lastrowid
+                neue.append(gid)
                 if alt:
                     v.executemany("INSERT OR IGNORE INTO gesicht_abgelehnt VALUES (?,?)",
                                   [(gid, pid) for pid in abgelehnt.get(alt["id"], [])])
             v.execute("UPDATE bilder SET schritt_gesichter=1, anzahl_gesichter=? WHERE id=?",
                       (sum(1 for g, a in zip(gef, vorgaenger) if not (a and a["ignoriert"])), bild_id))
-        caches_entfernen(gesicht_ids=[a["id"] for a in alte])
+        # auch unter den neuen Nummern: SQLite vergibt sie neu, und ein liegen gebliebener Ausschnitt (Datei war
+        # beim Löschen gerade offen) zeigte sonst dauerhaft ein fremdes Gesicht
+        caches_entfernen(gesicht_ids=[a["id"] for a in alte] + neue)
 
     def _fehler(self, text):
         log.warning(text)
@@ -1161,6 +1166,8 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     # Punkte bleiben (Dateinamen wie "IMG_0001.jpg")
     woerter = [w.strip(SATZZEICHEN) for w in normalisiere(begriffe).split()]
     woerter = [w for w in woerter if w]
+    # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
+    woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
     # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen

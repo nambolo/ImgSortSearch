@@ -64,8 +64,25 @@ def _text(wert) -> str:
             not isinstance(x, (dict, list)) for x in wert)):
         return json.dumps(wert, ensure_ascii=False)
     if isinstance(wert, list):
-        return ", ".join(str(x) for x in wert)
+        return _liste_text(wert)
     return str(wert)
+
+
+# Ein Eintrag: in Anführungszeichen (darin sind Kommas erlaubt, "" steht für ein Anführungszeichen) oder bis zum Komma
+_EINTRAG = re.compile(r'\s*(?:"((?:[^"]|"")*)"\s*(?=,|$)|([^,]*))(?:,|$)')
+
+
+def _liste_text(eintraege) -> str:
+    """Einträge mit Komma getrennt; einer, der selbst ein Komma enthält, in Anführungszeichen: "Berlin, Mitte", Urlaub"""
+    texte = [str(x) for x in eintraege]
+    return ", ".join('"' + t.replace('"', '""') + '"' if "," in t or t.startswith('"') else t for t in texte)
+
+
+def _liste_teile(text: str) -> list[str]:
+    """Gegenstück zu _liste_text (gleiche Regel in app.js metaListe). Leere Einträge fallen weg."""
+    teile = [m.group(1).replace('""', '"') if m.group(1) is not None else m.group(2)
+             for m in _EINTRAG.finditer(text)]
+    return [t.strip() for t in teile if t.strip()]
 
 
 def felder(pfad: Path, exif: sortieren._Exiftool) -> list[dict]:
@@ -85,7 +102,9 @@ def felder(pfad: Path, exif: sortieren._Exiftool) -> list[dict]:
         binaer = isinstance(wert, str) and wert.startswith("(Binary data")
         struktur = isinstance(wert, dict) or (isinstance(wert, list) and any(isinstance(x, (dict, list)) for x in wert))
         liste = (isinstance(wert, list) and not struktur) or (
-            isinstance(wert, str) and name.lower() in LISTEN_NAMEN and _kann_liste(g1) and "," not in wert)
+            isinstance(wert, str) and name.lower() in LISTEN_NAMEN and _kann_liste(g1))
+        if liste and isinstance(wert, str):
+            text = _liste_text([wert])  # ein einziges Schlagwort „Berlin, Mitte“ bleibt eines
         schreibbar = (darf and g0 in SCHREIBBAR_GRUPPEN and g1 not in NIE_GRUPPEN1 and name not in NIE_NAMEN
                       and name.lower() in namen and not binaer and not struktur)
         erg.append({"schluessel": f"{g1}:{name}", "gruppe": g0, "bereich": g1, "name": name, "wert": text,
@@ -124,7 +143,7 @@ def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str], sprachen: s
         if umbruch:
             wert = wert.replace("&", "&amp;").replace("\n", "&#10;")
         if a.get("liste") and wert and _kann_liste(bereich):
-            teile = [t.strip() for t in wert.split(",") if t.strip()]
+            teile = _liste_teile(wert)
             args += [f"-{schluessel}={t}" for t in teile]  # erste Zuweisung ersetzt die alte Liste
         else:
             args.append(f"-{schluessel}{'-x-default' if schluessel in sprachen else ''}={wert}")  # leer: Feld löschen

@@ -1,6 +1,7 @@
 """SQLite-Suchindex: Bilder, Gesichter, Personen, Bildvektoren."""
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import threading
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bilder (
@@ -209,6 +212,7 @@ class Datenbank:
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA journal_size_limit=67108864")  # -wal-Datei nach großen Läufen wieder verkleinern
             self._lokal.con = con
         return con
 
@@ -303,13 +307,18 @@ class Datenbank:
         with self.verbindung() as v:
             for tabelle in ("personen_verschieden", "gesicht_abgelehnt", "bild_zusatz", "gesichter", "personen", "bilder"):
                 v.execute(f"DELETE FROM {tabelle}")
-            v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand')")
+            v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand', 'daten_ordner')")
+        self.clip_vergessen()
         with self.schreib_lock:
             con = self._con()
-            con.commit()
-            con.execute("VACUUM")  # Platz auf der Festplatte wieder freigeben
+            try:
+                con.execute("VACUUM")  # Platz auf der Festplatte wieder freigeben
+                # die verkleinerte Fassung steht zuerst nur in der -wal-Datei: ohne dies blieben beide Dateien
+                # bis zum Programmende so groß wie vorher
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            except sqlite3.Error as ex:  # z. B. Platte voll: der Index ist trotzdem schon leer
+                log.warning("Speicherplatz des Index nicht freigegeben: %s", ex)
             self.stand += 1
-        self.clip_vergessen()
         return n
 
     # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung,
@@ -369,8 +378,9 @@ class Datenbank:
             if an is None:
                 v.executemany("DELETE FROM bild_zusatz WHERE bild_id=? AND kategorie=?", [(i, kategorie) for i in ids])
             else:
-                v.executemany("INSERT OR REPLACE INTO bild_zusatz (bild_id, kategorie, an) VALUES (?,?,?)",
-                              [(i, kategorie, int(an)) for i in ids])
+                # nur Bilder, die es noch gibt: ein inzwischen entferntes ließ sonst die ganze Änderung scheitern
+                v.executemany("INSERT OR REPLACE INTO bild_zusatz (bild_id, kategorie, an) "
+                              "SELECT id, ?, ? FROM bilder WHERE id=?", [(kategorie, int(an), i) for i in ids])
         self.zusatz_aktualisieren(gueltig, ids)
 
     # ---------------------------------------------------------- Vektoren
