@@ -29,7 +29,7 @@ wird ein portables git nach `umgebung\git` geladen) und zieht neue Pakete nach. 
 (Index, Einstellungen, Modelle) bleiben erhalten. Funktioniert auch mit einem Ordner aus dem ZIP-Download.
 
 Ordner verschoben oder umbenannt: danach einmal **`install.bat`** (oder `update.bat`) doppelklicken, das passt die
-Python-Umgebung an den neuen Ort an.
+Python-Umgebung an den neuen Ort an. Rückgängig und Quarantäne stellt das Programm beim nächsten Start selbst um.
 
 Hat exiftool bei der Installation nicht geklappt: **`exiftool-nachladen.bat`** doppelklicken. Das lädt nur exiftool, alles andere bleibt.
 
