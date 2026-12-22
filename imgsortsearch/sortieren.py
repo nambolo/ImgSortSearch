@@ -849,6 +849,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None) -> dict:
     angelegt = [Path(e["ziel"]) for e in eintraege if e.get("op") == "ordner"]
     nur_angelegte = any(e.get("op") == "start" and e.get("ordner_protokolliert") for e in eintraege)
     fehlgeschlagen = 0
+    verloren = 0  # nicht mehr im Papierkorb (geleert): das zeigt sich erst beim Zurückholen
     uebersprungen: set[str] = set()  # Dateien, die nicht im Zustand dieses Laufs sind (siehe haengt_an)
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
     staende = {}
@@ -885,7 +886,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None) -> dict:
                     ordner.add(ziel.parent)
                 else:
                     probleme.append(f"Übersprungen (Kopie oder Original fehlt): {ziel}")
-                    uebersprungen.add(str(ziel))
+                    # Kopie da, Original weg: ein späterer Lauf hat womöglich das Original verschoben (haengt_an)
+                    uebersprungen.add(e["quelle"] if ziel.exists() else str(ziel))
             elif op == "verschoben":
                 quelle = Path(e["quelle"])
                 if ziel.exists() and not quelle.exists():
@@ -905,6 +907,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None) -> dict:
                 else:
                     schritte.append(f"Aus dem Papierkorb zurück: {ziel}")
                     if echt and not papierkorb.herausholen(ziel):
+                        schritte.pop()
+                        verloren += 1
                         probleme.append(f"Nicht mehr im Papierkorb: {ziel}")
             elif op == "sidecar":
                 if ziel.exists():
@@ -984,7 +988,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None) -> dict:
             pass
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen,
-            "uebersprungen": uebersprungen}
+            "verloren": verloren, "uebersprungen": uebersprungen}
 
 
 def haengt_an(protokoll: Path, dateien: set[str]) -> int:
