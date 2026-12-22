@@ -234,6 +234,19 @@ class Kacheln:
     def gueltig(z: int, x: int, y: int) -> bool:
         return 0 <= z <= 19 and 0 <= x < 2 ** z and 0 <= y < 2 ** z
 
+    @staticmethod
+    def _gespeichert(p: Path) -> tuple[bytes | None, bool]:
+        """(Kachel, noch frisch) aus dem Zwischenspeicher; None, wenn sie fehlt oder die Datei kein Bild ist
+        (nach einem Absturz beim Schreiben, sonst bliebe dort 30 Tage lang ein Loch in der Karte)."""
+        try:
+            daten = p.read_bytes()
+            alter = time.time() - p.stat().st_mtime
+        except OSError:
+            return None, False
+        if not daten.startswith((b"\x89PNG", b"\xff\xd8")):
+            return None, False
+        return daten, alter < KACHEL_ALTER_TAGE * 86400
+
     def _aus_dem_netz(self, url: str) -> bytes:
         anfrage = urllib.request.Request(url, headers={"User-Agent": BENUTZER_KENNUNG})
         with urllib.request.urlopen(anfrage, timeout=10) as antwort:
@@ -246,16 +259,15 @@ class Kacheln:
         if not self.gueltig(z, x, y):
             return None
         p = self.pfad(z, x, y)
-        alt = None
-        if p.exists():
-            alt = p.read_bytes()
-            if not online or time.time() - p.stat().st_mtime < KACHEL_ALTER_TAGE * 86400:
-                return alt
+        alt, frisch = self._gespeichert(p)
+        if alt is not None and (frisch or not online):
+            return alt
         if not online or time.time() < self.offline_bis:
             return alt
         with self._gleichzeitig:
-            if p.exists() and time.time() - p.stat().st_mtime < KACHEL_ALTER_TAGE * 86400:
-                return p.read_bytes()  # inzwischen von einer parallelen Anfrage geholt
+            da, frisch = self._gespeichert(p)
+            if da is not None and frisch:
+                return da  # inzwischen von einer parallelen Anfrage geholt
             try:
                 daten = self._holen(url.format(z=z, x=x, y=y))
             except urllib.error.HTTPError as ex:
@@ -269,10 +281,18 @@ class Kacheln:
                 return alt
         self.offline_bis = 0.0
         self.letzter_fehler = ""
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_bytes(daten)
-        tmp.replace(p)
+        # eigener Name je Anfrage: Karte und kleine Karte im Detail holen dieselbe Kachel auch gleichzeitig
+        tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(daten)
+            tmp.replace(p)
+        except OSError as ex:  # Platte voll, Datei gerade in Benutzung: anzeigen geht trotzdem
+            log.warning("Kartenkachel nicht gespeichert: %s", ex)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return daten
 
     def groesse(self) -> tuple[int, int]:
