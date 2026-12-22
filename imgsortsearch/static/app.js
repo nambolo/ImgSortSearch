@@ -38,8 +38,13 @@ function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "", n
     $("#dialog-viertes").hidden = !viertesText;
     $("#dialog-nein").hidden = !!nurOk;
     $("#dialog").hidden = false;
+    // Fokus in den Dialog: sonst drückte die Eingabetaste noch einmal den Knopf dahinter
+    const vorher = document.activeElement;
+    $("#dialog").tabIndex = -1;
+    $("#dialog").focus();
     const fertig = (w) => {
       $("#dialog").hidden = true;
+      if (vorher && vorher.isConnected && vorher !== document.body) vorher.focus({ preventScroll: true });
       $("#dialog-nein").hidden = false;
       $("#dialog-ja").onclick = $("#dialog-nein").onclick = $("#dialog-drittes").onclick = $("#dialog-viertes").onclick = null;
       ok(w);
@@ -74,8 +79,11 @@ const S = {
   bilder: [], gesamt: 0, gewaehlt: new Set(), letzter: null, fokus: null,
   modus: localStorage.getItem("modus") || "raster",
   person: null, personName: "", aehnlich: null, bildSuche: null, bereich: null,
-  laedt: false,
+  laedt: false, quellenFehlen: [],
 };
+
+// Pfad aus einem Eingabefeld: „Als Pfad kopieren“ im Explorer setzt Anführungszeichen drumherum
+function pfadAus(feld) { return $(feld).value.trim().replace(/^["“„](.*)["“”]$/, "$1").trim(); }
 
 function farbe(kat) { return S.farben[kat] || "#475069"; }
 
@@ -85,6 +93,12 @@ function zeige(ansicht) {
   $$("nav button").forEach((b) => b.classList.toggle("aktiv", b.dataset.ansicht === ansicht));
   $$(".ansicht").forEach((a) => a.classList.toggle("aktiv", a.id === "ansicht-" + ansicht));
   const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, kaputt: ladeKaputt, einstellungen: ladeEinstellungen, karte: window.ladeKarte }[ansicht];
+  // Personen inzwischen umbenannt, zusammengeführt oder korrigiert: Treffer und Bilddetails auffrischen
+  if (ansicht === "suche" && S.personenGeaendert) {
+    S.personenGeaendert = false;
+    if (!S.bildSuche && (S.person || $("#q").value.trim())) suchen(false, true);
+    else if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
+  }
   if (laden) Promise.resolve().then(laden).catch((e) => toast(e.message, true));
 }
 $$("nav button").forEach((b) => b.addEventListener("click", () => zeige(b.dataset.ansicht)));
@@ -162,8 +176,15 @@ async function status() {
             + ((e.fehler || []).length ? `, ${e.fehler.length} Fehler (siehe Sortieren)` : ""), !!(e.fehler || []).length);
       }
       ladeProtokolle();
+      // umbenannt oder verschoben: Suchergebnis und Detailansicht zeigten sonst weiter die alten Namen und Pfade
+      if (e.pfade_geaendert) ergebnisNeu();
     }
-    if (S.indexLief && !i.laeuft) { ladeFilter().catch(() => {}).then(() => { if (!S.bildSuche) suchen(false, true); }); }
+    if (S.indexLief && !i.laeuft) {
+      // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
+      if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
+      if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
+      ladeFilter().catch(() => {}).then(() => { if (!S.bildSuche) suchen(false, true); });
+    }
     S.indexLief = i.laeuft;
     $("#e-status").innerHTML = statusText(s);
     zeigeAusfuehrlich(s.ausfuehrlich);
@@ -246,11 +267,11 @@ function sortierungAnpassen(fotoSuche = false) {
   else if (!suche && s.value === "relevanz") s.value = "datum_ab";
 }
 
-function suchParameter(offset) {
+function suchParameter(offset, limit = 240) {
   sortierungAnpassen();
   const p = new URLSearchParams({
     q: $("#q").value, art: $("#art").value, kategorie: $("#f-kategorie").value, thema: $("#f-thema").value, jahr: $("#f-jahr").value,
-    kamera: $("#f-kamera").value, ort: $("#f-ort").value, sortierung: $("#f-sort").value, offset, limit: 240,
+    kamera: $("#f-kamera").value, ort: $("#f-ort").value, sortierung: $("#f-sort").value, offset, limit,
   });
   if (S.bereich) p.set("bereich", S.bereich);
   if (S.person) p.set("person", S.person);
@@ -259,6 +280,7 @@ function suchParameter(offset) {
 }
 
 let suchNr = 0;
+let tipp;  // Wartezeit nach dem Tippen im Suchfeld
 function fotoSucheBeenden() {
   S.bildSuche = null;
   S.fotoAnfrage = null;
@@ -275,6 +297,7 @@ function filterParameter() {
 
 // Suche per Foto (ähnliche Bilder oder Person): die Datei bleibt gemerkt, damit Filter die Treffer eingrenzen können
 async function fotoSuche(anfrage) {
+  clearTimeout(tipp);  // eben noch getippt: die verzögerte Textsuche würde die Fotosuche gleich wieder ersetzen
   const neu = anfrage !== S.fotoAnfrage;
   if (neu) sortierungAnpassen(true);
   const fd = new FormData();
@@ -296,6 +319,9 @@ async function fotoSuche(anfrage) {
   return r;
 }
 
+// Foto nicht lesbar oder kein Gesicht: „Beste Treffer zuerst“ nicht stehen lassen, wenn keine Suche läuft
+function fotoSucheGescheitert() { if (!S.bildSuche) sortierungAnpassen(); }
+
 // Ein Filter hat sich geändert: eine laufende Suche per Foto bleibt bestehen und wird nur eingegrenzt
 function filterGeaendert() {
   if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch((e) => toast(e.message, true));
@@ -307,8 +333,10 @@ async function suchen(weiter = false, behalten = false) {
   if (!weiter) fotoSucheBeenden();
   const nr = ++suchNr;
   const offset = weiter ? S.bilder.length : 0;
+  // Auffrischen: so viele Bilder wie schon geladen, sonst fielen nachgeladene samt Auswahl und Position weg
+  const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length)) : 240;
   try {
-    const r = await api("/api/bilder?" + suchParameter(offset));
+    const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
     S.gesamt = r.gesamt;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
@@ -623,6 +651,7 @@ async function bilderNachladen(ids) {
     const b = await api(`/api/bild/${id}`);
     x.kategorie = b.kategorie_manuell || b.kategorie_auto || "Unklar";
     x.manuell = !!b.kategorie_manuell;
+    x.datum = b.datum;
     if (b.zusatz) x.zusatz = b.zusatz;
   }
   zeichneErgebnis();
@@ -663,7 +692,7 @@ async function beschreibungInDatei(ids) {
 const M = { id: null, felder: [], geaendert: new Map(), neu: [], bild: null, schreibbar: false };
 
 async function metadatenZeigen(id, bild) {
-  Object.assign(M, { id, felder: [], geaendert: new Map(), neu: [], bild, schreibbar: false });
+  Object.assign(M, { id, felder: [], geaendert: new Map(), neu: [], bild, schreibbar: false, speichert: null });
   $("#meta-titel").textContent = `Metadaten: ${bild.name}`;
   $("#meta-liste").innerHTML = `<div class="hinweis">Wird gelesen …</div>`;
   $("#meta-hinweis").textContent = "";
@@ -677,7 +706,7 @@ async function metadatenZeigen(id, bild) {
     $("#meta-hinweis").textContent = r.schreibbar ? "" : r.grund;
     $("#meta-neu").hidden = $("#meta-beschreibung").hidden = !r.schreibbar;
     metaZeichnen();
-  } catch (e) { $("#meta-liste").innerHTML = `<div class="hinweis">${esc(e.message)}</div>`; }
+  } catch (e) { if (M.id === id) $("#meta-liste").innerHTML = `<div class="hinweis">${esc(e.message)}</div>`; }
 }
 
 function metaWert(f) { return M.geaendert.has(f.schluessel) ? M.geaendert.get(f.schluessel) : f.wert; }
@@ -694,15 +723,18 @@ function metaZeichnen() {
   zeigen.sort((a, b) => rang(a) - rang(b));
   zeigen.forEach((f) => { const g = f.neu ? "Neu" : `${f.gruppe}${f.bereich !== f.gruppe ? " · " + f.bereich : ""}`; if (!gruppen.has(g)) gruppen.set(g, []); gruppen.get(g).push(f); });
   $("#meta-liste").innerHTML = zeigen.length ? [...gruppen].map(([g, fs]) => `<h4>${esc(g)}</h4>` + fs.map((f) => {
-    const i = alle.indexOf(f), wert = metaWert(f), lang = wert.length > 70;
+    const i = alle.indexOf(f), wert = metaWert(f);
+    // Mehrzeiliges immer im großen Feld: ein einzeiliges verschluckt die Umbrüche
+    const zeilen = wert.split("\n").reduce((n, z) => n + Math.max(1, Math.ceil(z.length / 70)), 0), lang = zeilen > 1;
     const feld = f.schreibbar
-      ? (lang ? `<textarea data-i="${i}" rows="${Math.min(6, Math.ceil(wert.length / 70))}">${esc(wert)}</textarea>` : `<input data-i="${i}" value="${esc(wert)}">`)
+      ? (lang ? `<textarea data-i="${i}" rows="${Math.min(6, zeilen)}">\n${esc(wert)}</textarea>` : `<input data-i="${i}" value="${esc(wert)}">`)
       : `<span class="meta-fest" title="${f.gruppe === "File" || f.gruppe === "Composite" ? "Dateiangabe bzw. berechnet" : "schreibgeschützt"}">${esc(wert)}</span>`;
     return `<div class="meta-zeile ${M.geaendert.has(f.schluessel) ? "geaendert" : ""}"><label title="${esc(f.schluessel)}${f.liste ? " (Liste, Einträge mit Komma trennen)" : ""}">${esc(f.name)}${f.liste ? " ≡" : ""}</label>${feld}</div>`;
   }).join("")).join("") : `<div class="hinweis">Keine passenden Felder.</div>`;
   $$("#meta-liste [data-i]").forEach((el) => el.addEventListener("input", () => {
     const f = alle[+el.dataset.i];
-    if (el.value === f.wert && !f.neu) M.geaendert.delete(f.schluessel); else M.geaendert.set(f.schluessel, el.value);
+    // unverändert, oder ein neues Feld wieder geleert: nichts zu speichern
+    if (f.neu ? !el.value.trim() : el.value === f.wert) M.geaendert.delete(f.schluessel); else M.geaendert.set(f.schluessel, el.value);
     el.closest(".meta-zeile").classList.toggle("geaendert", M.geaendert.has(f.schluessel));
     metaStand();
   }));
@@ -714,11 +746,17 @@ function metaStand() {
   $("#meta-speichern").textContent = n ? `Speichern (${n})` : "Speichern";
 }
 
+// Schlagwort-Felder mit mehreren Einträgen (wie LISTEN_NAMEN im Server); in EXIF (XPKeywords) ist es ein einziger Text
+function metaIstListe(bereich, name) {
+  return /^(XMP|IPTC)/i.test(bereich) && !/^XMP-pdf$/i.test(bereich)
+    && /^(Subject|Keywords|SupplementalCategories|HierarchicalSubject|WeightedFlatSubject|TagsList|LastKeyword(XMP|IPTC)|CatalogSets|PersonInImage)$/i.test(name);
+}
+
 function metaFeldSetzen(schluessel, wert) {
   let f = [...M.neu, ...M.felder].find((x) => x.schluessel.toLowerCase() === schluessel.toLowerCase());
   if (!f) {
     const [bereich, name] = schluessel.split(":");
-    f = { schluessel, gruppe: "Neu", bereich, name: schluessel, wert: "", liste: /Subject|Keywords/i.test(name), schreibbar: true, neu: true };
+    f = { schluessel, gruppe: "Neu", bereich, name: schluessel, wert: "", liste: metaIstListe(bereich, name), schreibbar: true, neu: true };
     M.neu.push(f);
   }
   M.geaendert.set(f.schluessel, wert);
@@ -742,6 +780,9 @@ $("#meta-beschreibung").onclick = () => {
 $("#meta-neu-dazu").onclick = () => {
   const name = $("#meta-neu-name").value.trim(), wert = $("#meta-neu-wert").value;
   if (!/^[A-Za-z0-9-]+:[A-Za-z0-9_-]+$/.test(name)) { toast("Feldname bitte als Bereich:Name, z. B. XMP-dc:Title", true); return; }
+  const da = [...M.neu, ...M.felder].some((x) => x.schluessel.toLowerCase() === name.toLowerCase());
+  if (!da && !wert.trim()) { toast("Bitte auch einen Wert eintragen.", true); return; }
+  $("#meta-filter").value = "";  // sonst bliebe das neue Feld ausgeblendet
   metaFeldSetzen(name, wert);
   $("#meta-neu-name").value = $("#meta-neu-wert").value = "";
   metaZeichnen();
@@ -754,29 +795,43 @@ $("#meta-speichern").onclick = async () => {
   const loeschen = aenderungen.filter((a) => !a.wert.trim()).length;
   if (loeschen && !(await frage("Felder löschen?", `${loeschen} Feld(er) sind leer und werden aus der Datei gelöscht.`, "Speichern"))) return;
   $("#meta-speichern").disabled = true;
+  const id = M.id;
+  M.speichert = new Map(M.geaendert);  // was gerade unterwegs ist; Eingaben währenddessen bleiben offen
+  const fertig = (a) => { if (M.geaendert.get(a.schluessel) === a.wert) M.geaendert.delete(a.schluessel); };
   try {
-    const r = await api(`/api/bild/${M.id}/metadaten`, { json: { aenderungen } });
+    const r = await api(`/api/bild/${id}/metadaten`, { json: { aenderungen } });
+    if (M.id !== id) {  // inzwischen geschlossen oder ein anderes Bild offen: dessen Felder nicht überschreiben
+      toast(r.gespeichert && !r.warnungen.length ? "Metadaten gespeichert." : r.warnungen.join("; "), !!r.warnungen.length);
+      if (S.fokus === id && S.modus === "liste") zeigeDetail(id);
+      return;
+    }
+    M.speichert = null;
     M.felder = r.felder;
-    if (r.gespeichert && !r.warnungen.length) { M.geaendert.clear(); M.neu = []; }
+    if (r.gespeichert && !r.warnungen.length) aenderungen.forEach(fertig);
     else {
       // exiftool hat (einige) Werte abgelehnt, z. B. ein ungültiges Datum: diese Eingaben stehen lassen,
       // damit man sie korrigieren kann, statt dass sie still verschwinden
       const norm = (w, liste) => { const t = String(w ?? "").split(/\r?\n/).join(" ").trim();
         return liste ? t.split(",").map((x) => x.trim()).filter(Boolean).join(", ") : t; };
       const ist = new Map(r.felder.map((f) => [f.schluessel.toLowerCase(), f.wert]));
-      aenderungen.forEach((a) => { if (norm(ist.get(a.schluessel.toLowerCase()), a.liste) === norm(a.wert, a.liste)) M.geaendert.delete(a.schluessel); });
-      M.neu = M.neu.filter((f) => M.geaendert.has(f.schluessel));
+      aenderungen.forEach((a) => { if (norm(ist.get(a.schluessel.toLowerCase()), a.liste) === norm(a.wert, a.liste)) fertig(a); });
     }
+    M.neu = M.neu.filter((f) => M.geaendert.has(f.schluessel));
     metaZeichnen();
     metaStand();
     toast(r.gespeichert ? "Gespeichert. Rückgängig unter „Sortieren → Bisherige Läufe“." + (r.warnungen.length ? ` Hinweis: ${r.warnungen.join("; ")}` : "")
       : r.warnungen.join("; "), !!r.warnungen.length);
-    if (S.fokus === M.id) zeigeDetail(M.id);
-  } catch (e) { toast(e.message, true); metaStand(); }
+    if (r.gespeichert) {  // Datum, Kamera, Ort oder Kategorie können jetzt anders sein: Liste, Filter und Details nachführen
+      ladeFilter().catch(() => {});
+      await bilderNachladen([id]);
+    }
+  } catch (e) { if (M.id === id) M.speichert = null; toast(e.message, true); metaStand(); }
 };
 
 async function metaSchliessen() {
-  if (M.geaendert.size && !(await frage("Änderungen verwerfen?", "Die geänderten Felder sind noch nicht gespeichert.", "Verwerfen"))) return;
+  // was gerade gespeichert wird, geht beim Schließen nicht verloren: danach nicht fragen
+  const offen = [...M.geaendert].some(([k, w]) => !M.speichert || M.speichert.get(k) !== w);
+  if (offen && !(await frage("Änderungen verwerfen?", "Die geänderten Felder sind noch nicht gespeichert.", "Verwerfen"))) return;
   M.id = null;
   $("#meta").hidden = true;
 }
@@ -892,13 +947,16 @@ function personFilter(id, name) {
   $("#q").value = "";
   alleFilterLeeren();
   S.person = id;
+  personChip(name);
+  zeige("suche");
+  suchen();
+}
+function personChip(name) {
   S.personName = name || "";
   const c = $("#f-person-chip");
   c.hidden = false;
   c.innerHTML = `Person: ${esc(name || "unbenannt")} <button title="Filter entfernen">✕</button>`;
   $("button", c).onclick = () => { S.person = null; c.hidden = true; suchen(); };
-  zeige("suche");
-  suchen();
 }
 
 function setzeModus(m) {
@@ -909,7 +967,6 @@ function setzeModus(m) {
 }
 $$("#ansicht-umschalter button").forEach((b) => b.onclick = () => { setzeModus(b.dataset.modus); zeichneErgebnis(); if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus); });
 
-let tipp;
 // Wer bei „Ähnlich wie …“ etwas eintippt, will danach suchen: der Ähnlich-Filter würde den Text sonst still übergehen
 function aehnlichBeiText() { if (S.aehnlich && $("#q").value.trim()) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; } }
 $("#q").addEventListener("input", () => { clearTimeout(tipp); tipp = setTimeout(() => { aehnlichBeiText(); suchen(); }, 350); });
@@ -924,7 +981,7 @@ $("#bild-suche").addEventListener("change", async (e) => {
   try {
     const r = await fotoSuche({ pfad: "/api/suche-mit-bild", datei: f, text: `Ähnlich wie ${f.name}` });
     toast(`${r.gesamt} ähnliche Bilder gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
-  } catch (err) { toast(err.message, true); }
+  } catch (err) { fotoSucheGescheitert(); toast(err.message, true); }
   e.target.value = "";
 });
 
@@ -933,6 +990,7 @@ document.addEventListener("keydown", (e) => {
     if (!$("#vollbild").hidden) { $("#vollbild").hidden = true; return; }
     if (!$("#dialog").hidden) { $("#dialog-nein").click(); return; }
     if (!$("#meta").hidden) { metaSchliessen(); return; }
+    if ($("#ansicht-karte").classList.contains("aktiv")) { window.karteAbbrechen?.(); return; }
   }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
@@ -954,7 +1012,8 @@ document.addEventListener("keydown", (e) => {
     const el = $(`[data-id="${ids[i]}"]`);
     if (el) el.scrollIntoView({ block: "nearest" });
   }
-  if (e.key === "Enter" && S.fokus && S.modus === "raster") { setzeModus("liste"); zeichneErgebnis(); zeigeDetail(S.fokus); scrolleZuFokus(); }
+  // nicht, wenn die Eingabetaste gerade einen Knopf (z. B. „Kopieren“ in der Auswahlleiste) drückt
+  if (e.key === "Enter" && S.fokus && S.modus === "raster" && !document.activeElement.closest("button, a, label")) { setzeModus("liste"); zeichneErgebnis(); zeigeDetail(S.fokus); scrolleZuFokus(); }
 });
 $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 // Eine Datei, die neben die Ablagefläche fällt, würde sonst das Programmfenster durch das Bild ersetzen
@@ -967,10 +1026,16 @@ $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 let themenDaten = null;
 let themenGeaendert = false;  // ungespeicherte Änderungen bleiben beim Wechsel der Ansicht erhalten
 async function ladeThemen() {
-  if (!themenGeaendert || !themenDaten) themenDaten = await api("/api/themen");
+  if (!themenGeaendert || !themenDaten) {
+    const neu = await api("/api/themen");
+    if (themenGeaendert && themenDaten) return;  // inzwischen etwas geändert: Eingabe nicht überschreiben
+    themenDaten = neu;
+  }
   zeichneThemen();
 }
+let themenStand = 0;  // zählt Änderungen, damit Eingaben während des Speicherns nicht als gespeichert gelten
 function themenAenderung() {
+  themenStand++;
   themenGeaendert = true;
   zeigeThemenStand();
 }
@@ -1013,7 +1078,7 @@ function zeichneThemen() {
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
       ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="/api/vorschau/${id}" alt="">`).join("")}</div>` : ""}
     </div>`).join("");
-  $$("[data-prompt]").forEach((el) => el.onchange = () => { themenDaten.themen[el.dataset.prompt].prompt = el.value; themenAenderung(); });
+  $$("[data-prompt]").forEach((el) => el.oninput = () => { themenDaten.themen[el.dataset.prompt].prompt = el.value; themenAenderung(); });
   $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { themenDaten.themen[el.dataset.kat].kategorie = el.value; themenAenderung(); zeichneThemen(); });
   $$(".thema [data-weg]").forEach((el) => el.onclick = () => { themenDaten.themen.splice(+el.dataset.weg, 1); themenAenderung(); zeichneThemen(); });
   zeigeThemenStand();
@@ -1058,13 +1123,18 @@ $("#thema-neu").onclick = () => {
 ["#neues-thema", "#neues-thema-prompt"].forEach((s) => $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#thema-neu").click(); }));
 $("#themen-speichern").onclick = async () => {
   const themen = themenDaten.themen.map(({ name, prompt, kategorie }) => ({ name, prompt, kategorie }));
+  const stand = themenStand;
   try {
     await api("/api/einstellungen", { json: { themen, kategorien: themenDaten.kategorien } });
-    themenGeaendert = false;
+    if (themenStand === stand) themenGeaendert = false;
     zeigeThemenStand();
     await ladeGrundlagen();
     toast("Gespeichert. Bilder werden neu eingeordnet …");
-    setTimeout(async () => { ladeThemen(); await ladeFilter().catch(() => {}); filterGeaendert(); }, 1500);
+    setTimeout(async () => {
+      if (!themenGeaendert) ladeThemen().catch(() => {});
+      const weg = await ladeFilter().catch(() => false);
+      if (S.bildSuche || weg) filterGeaendert(); else suchen(false, true);  // Auswahl und Nachgeladenes behalten
+    }, 1500);
   } catch (e) { toast(e.message, true); }
 };
 
@@ -1072,28 +1142,43 @@ $("#themen-speichern").onclick = async () => {
 
 const personenWahl = new Set();
 let personenDaten = [];
+let personenNr = 0;
+let personenZeichnen = false;  // beim Neuzeichnen meldet der Browser halb getippte Namen als „geändert“
+// Person ist in einer anderen aufgegangen: ein Personenfilter in der Suche zieht mit um
+function personUmgezogen(quellen, ziel) { if (quellen.includes(S.person)) S.person = ziel; }
 async function ladePersonen() {
+  const nr = ++personenNr;
   const r = await api("/api/personen");
+  if (nr !== personenNr) return;
   personenDaten = r.personen;
   ladeVorschlaege().catch(() => {});
-  personenWahl.clear();
-  $("#personen-zusammen").disabled = true;
+  const gefiltert = personenDaten.find((x) => x.id === S.person);
+  if (gefiltert) personChip(gefiltert.name);
+  // Haken und ein Name, der gerade getippt wird, überstehen das Neuzeichnen
+  [...personenWahl].forEach((id) => { if (!personenDaten.some((x) => x.id === id)) personenWahl.delete(id); });
+  $("#personen-zusammen").disabled = personenWahl.size < 2;
+  const aktiv = document.activeElement, karte = aktiv && aktiv.matches(".person input:not(.wahl)") ? aktiv.closest(".person") : null;
+  const tippt = karte && { id: +karte.dataset.id, wert: aktiv.value, von: aktiv.selectionStart, bis: aktiv.selectionEnd };
   const h = $("#personen-hinweis");
   h.hidden = !r.gesichter_offen;
   h.innerHTML = r.gesichter_offen ? `<strong>Gesichter werden mit dem verbesserten Modell neu erkannt.</strong> Noch ${r.gesichter_offen.toLocaleString("de-DE")} Bilder offen.
     Dafür links unten „Index erstellen“ starten (nur der Gesichtsschritt läuft, deine Namen bleiben). Bis dahin können Gruppen noch Fehler enthalten.` : "";
+  personenZeichnen = true;
   $("#personen-gitter").innerHTML = r.personen.length ? r.personen.map((p) =>
     `<div class="person" data-id="${p.id}"><input type="checkbox" class="wahl" title="Zum Zusammenführen auswählen">
       <img src="/api/gesicht/${p.titel_gesicht}" alt="" title="Gesichter ansehen und korrigieren">
       <input value="${esc(p.name || "")}" placeholder="Name eingeben">
       <small><a href="#" class="bilder-link" title="Alle Bilder dieser Person zeigen">${p.bilder} Bilder</a></small></div>`).join("")
     : `<div class="hinweis">Noch keine Gesichter gefunden. Sie werden beim Erstellen des Index erkannt.</div>`;
+  personenZeichnen = false;
   $$(".person").forEach((el) => {
     const id = +el.dataset.id;
     const name = $("input:not(.wahl)", el);
     $("img", el).onclick = () => personOeffnen(id, name.value).catch((e) => toast(e.message, true));
     $(".bilder-link", el).onclick = (e) => { e.preventDefault(); personFilter(id, name.value); };
     name.onchange = async () => {
+      if (personenZeichnen) return;
+      delete name.dataset.entwurf;
       // Gleicher Name wie eine andere Person: der Server führt beide zusammen. Nicht still tun, erst fragen.
       const norm = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ").toLocaleLowerCase("de");
       const neu = norm(name.value);
@@ -1106,10 +1191,22 @@ async function ladePersonen() {
       }
       try {
         const r = await api(`/api/personen/${id}/name`, { json: { name: name.value } });
+        S.personenGeaendert = true;
+        if (r.id !== id) personUmgezogen([id], r.id);
         toast(r.id !== id ? `Mit ${andere ? andere.name : name.value.trim()} zusammengeführt` : "Name gespeichert");
         await ladePersonen();
       } catch (e) { toast(e.message, true); }
     };
+    // Wiederhergestellter Entwurf: der Browser kennt ihn nicht als Änderung, also beim Verlassen selbst speichern
+    name.onblur = () => { if (name.dataset.entwurf && !personenZeichnen) name.onchange(); };
+    name.onkeydown = (e) => { if (e.key === "Enter" && name.dataset.entwurf) name.onchange(); };
+    if (tippt && tippt.id === id) {
+      if (name.value !== tippt.wert) { name.value = tippt.wert; name.dataset.entwurf = "1"; }
+      name.focus({ preventScroll: true });
+      name.setSelectionRange(tippt.von, tippt.bis);
+    }
+    $(".wahl", el).checked = personenWahl.has(id);
+    el.classList.toggle("gewaehlt", personenWahl.has(id));
     $(".wahl", el).onchange = (e) => {
       e.target.checked ? personenWahl.add(id) : personenWahl.delete(id);
       el.classList.toggle("gewaehlt", e.target.checked);
@@ -1146,7 +1243,9 @@ async function ladeVorschlaege() {
       const ja = [], nein = [];
       $$("input[data-k]", el).forEach((c) => ((c.checked && !alleNein) ? ja : nein).push(+c.dataset.k));
       try {
-        await api("/api/personen/vorschlag", { json: { ziel: g.person.id, ja, nein } });
+        const erg = await api("/api/personen/vorschlag", { json: { ziel: g.person.id, ja, nein } });
+        S.personenGeaendert = true;
+        if (ja.length) personUmgezogen([g.person.id, ...ja], erg.ziel);
         toast(ja.length ? `${ja.length} Gruppe(n) zu ${g.person.name || "dieser Person"} hinzugefügt` : "Gemerkt: andere Personen");
         await ladePersonen();
       } catch (e) { toast(e.message, true); }
@@ -1183,8 +1282,11 @@ $("#pv-spaeter").onclick = () => {
 const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null };
 async function personOeffnen(id, name, scrollen = true) {
   const r = await api(`/api/personen/${id}/gesichter`);
+  // dieselbe Person nur aufgefrischt: markierte Gesichter, die noch da sind, bleiben markiert
+  const bleibt = PD.id === id && !$("#person-detail").hidden ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
   Object.assign(PD, { id, name, gesichter: r.gesichter, letzter: null });
   PD.wahl.clear();
+  bleibt.forEach((g) => PD.wahl.add(g));
   $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${r.gesichter.length} Gesichter`;
   $("#pd-gesichter").innerHTML = r.gesichter.map((g, i) => {
     const s = g.aehnlichkeit;
@@ -1232,6 +1334,8 @@ function pdAuswahlZeigen() {
 async function pdAktion(pfad, daten, meldung) {
   try {
     await api(pfad, { json: { gesichter: [...PD.wahl], ...daten } });
+    S.personenGeaendert = true;
+    PD.wahl.clear();
     toast(meldung);
     await ladePersonen();  // aktualisiert auch die offene Gesichter-Ansicht
   } catch (e) { toast(e.message, true); }
@@ -1267,6 +1371,8 @@ $("#pd-gruppe").onchange = async (e) => {
   if (ok !== true) return;
   try {
     const r = await api("/api/personen/zusammenfuehren", { json: { ziel, quellen: [PD.id] } });
+    S.personenGeaendert = true;
+    personUmgezogen([PD.id, ziel], r.ziel);
     toast(`Zusammengeführt mit ${zielName}`);
     await ladePersonen();
     const neu = personenDaten.find((x) => x.id === r.ziel);
@@ -1277,6 +1383,7 @@ $("#pd-gruppe").onchange = async (e) => {
 $("#personen-gruppieren").onclick = async () => {
   try {
     const r = await api("/api/personen/neu-gruppieren", { method: "POST" });
+    S.personenGeaendert = true;
     toast(`${r.personen} Personen, ${r.zugeordnet} Gesichter zugeordnet`);
     await ladePersonen();
   } catch (e) { toast(e.message, true); }
@@ -1296,7 +1403,10 @@ $("#personen-zusammen").onclick = async () => {
     "Zusammenführen");
   if (ok !== true) return;
   try {
-    await api("/api/personen/zusammenfuehren", { json: { ziel: ziel.id, quellen: uebrige.map((p) => p.id) } });
+    const r = await api("/api/personen/zusammenfuehren", { json: { ziel: ziel.id, quellen: uebrige.map((p) => p.id) } });
+    S.personenGeaendert = true;
+    personUmgezogen(wahl.map((p) => p.id), r.ziel);
+    personenWahl.clear();
     toast(`Zusammengeführt${ziel.name ? ` zu ${ziel.name}` : ""}`);
     await ladePersonen();
   } catch (e) { toast(e.message, true); }
@@ -1305,10 +1415,10 @@ async function personSuchen(datei) {
   toast("Suche nach dieser Person …");
   try {
     const r = await fotoSuche({ pfad: "/api/personensuche", datei, text: `Person aus ${datei.name || "Foto"}` });
-    if (!r.gesichter.length) { toast("Auf dem Foto wurde kein Gesicht gefunden.", true); return; }
+    if (!r.gesichter.length) { fotoSucheGescheitert(); toast("Auf dem Foto wurde kein Gesicht gefunden.", true); return; }
     zeige("suche");
     toast(`${r.gesamt} Bilder mit dieser Person gefunden${r.gesichter.length > 1 ? " (größtes Gesicht auf dem Foto verwendet)" : ""}${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { fotoSucheGescheitert(); toast(e.message, true); }
 }
 $("#person-foto").onchange = (e) => { if (e.target.files[0]) personSuchen(e.target.files[0]); e.target.value = ""; };
 const ablage = $("#ablage");
@@ -1320,7 +1430,7 @@ ablage.addEventListener("drop", (e) => { e.preventDefault(); ablage.classList.re
 
 function sortierEinstellungen() {
   return {
-    modus: $("input[name=modus]:checked").value, ziel: $("#s-ziel").value.trim(), ordner: $("#s-ordner").value,
+    modus: $("input[name=modus]:checked").value, ziel: pfadAus("#s-ziel"), ordner: $("#s-ordner").value,
     umbenennen: $("#s-umbenennen").checked, name: $("#s-name").value, tags: $("#s-tags").value,
     schlagwoerter: $("#s-schlagwoerter").checked, beschreibung: $("#s-beschreibung").value,
     beschreibung_ueberschreiben: $("#s-beschr-ueber").checked,
@@ -1454,14 +1564,19 @@ async function ladeProtokolle() {
         status();
       }
       ladeProtokolle();
-      // eine Suche per Foto nicht verwerfen, sondern mit den zurückgelegten Bildern neu stellen
-      if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
-      else suchen(false, true);
+      ergebnisNeu();
     } catch (e) { b.disabled = false; toast(e.message, true); }
   });
 }
 
 /* ------------------------------------------------------------ Dubletten */
+
+// Dateien wurden verschoben, umbenannt oder zurückgelegt: Suchergebnis neu holen, Auswahl behalten.
+// Eine Suche per Foto nicht verwerfen, sondern neu stellen.
+function ergebnisNeu() {
+  if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
+  else suchen(false, true);
+}
 
 // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
 // Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
@@ -1476,7 +1591,7 @@ function ergebnisOhne(ids) {
 }
 
 // anzeigen: Gruppen erst nach Klick auf „Ergebnis anzeigen“ laden (bei zehntausenden Gruppen dauert das)
-const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false };
+const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false, stand: null };
 
 function gbText(n) {
   return n >= 1073741824 ? `${(n / 1073741824).toLocaleString("de", { maximumFractionDigits: 1 })} GB` : groesseText(n);
@@ -1559,7 +1674,9 @@ function zeigeDublettenStatus(d) {
       + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "")
       + (d.ergebnis.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     D.gruppen = d.ergebnis.gruppen;
-    // Auswahl merken, solange die Gruppe noch da ist
+    // Auswahl merken, solange die Gruppe noch da ist. Ein neues Suchergebnis vergibt die Nummern neu: dann von
+    // vorn. Erst hier leeren, nicht beim Start der Suche: bis dahin sind die alten Gruppen noch bedienbar.
+    if (D.stand !== d.ergebnis.zeit) { D.wahl = new Map(); D.stand = d.ergebnis.zeit; }
     const neu = new Map();
     const ohneWahl = [];
     D.gruppen.forEach((g) => {
@@ -1776,7 +1893,7 @@ async function dubBereinigen(gruppen, teil = false) {
   const n = auftrag.reduce((s, g) => s + g.weg.length, 0);
   if (!n) return;
   const ziel = $("input[name=d-ziel]:checked").value;
-  const quarantaene = $("#d-quarantaene").value.trim();
+  const quarantaene = pfadAus("#d-quarantaene");
   const bytes = gruppen.flatMap(dubWeg).reduce((s, b) => s + b.groesse, 0);
   const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const aehnlich = gruppen.filter((g) => g.art === "aehnlich").length;
@@ -1816,7 +1933,7 @@ $("#d-suchen").onclick = async () => {
   try {
     const d = await api("/api/dubletten");
     if (d.status.laeuft) await api("/api/dubletten/stop", { method: "POST" });
-    else { await api("/api/dubletten/suchen", { method: "POST" }); D.wahl = new Map(); }
+    else { await api("/api/dubletten/suchen", { method: "POST" }); }
     ladeDubletten();
   } catch (e) { toast(e.message, true); }
 };
@@ -1998,7 +2115,7 @@ $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
   if (!ids.length) return;
   const ziel = $("input[name=k-ziel]:checked").value;
-  const quarantaene = $("#k-quarantaene").value.trim();
+  const quarantaene = pfadAus("#k-quarantaene");
   const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
   const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
   const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;  // gerettete zählen nicht
@@ -2026,8 +2143,13 @@ $("#k-starten").onclick = async () => {
     const d = await api("/api/dateipruefung");
     if (d.status.laeuft) await api("/api/dateipruefung/stop", { method: "POST" });
     else {
-      const alles = $("#k-alles").checked;
-      await api("/api/dateipruefung/starten", { json: { modus: $("input[name=k-modus]:checked").value, alles } });
+      const alles = $("#k-alles").checked, modus = $("input[name=k-modus]:checked").value;
+      const u = d.ueberblick;
+      if (!alles && u.gesamt && !u.uebersprungen && (modus === "schnell" ? u.geprueft : u.gruendlich) >= u.gesamt) {
+        toast("Alle Bilder sind schon geprüft und unverändert. Zum Wiederholen „Alles neu prüfen“ einschalten.");
+        return;
+      }
+      await api("/api/dateipruefung/starten", { json: { modus, alles } });
       $("#k-alles").checked = false;
     }
     ladeKaputt();
@@ -2050,9 +2172,20 @@ function einstStand() {
   einstGeaendert = true;
   einstStand();
 }));
+function zeitKategorien(arbeit, freizeit) {
+  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
+  $("#e-az-kat").innerHTML = opt(arbeit);
+  $("#e-fz-kat").innerHTML = opt(freizeit);
+}
 function ladeEinstellungen() {
   modelleZeigen();
-  if (einstGeaendert) { zeichneQuellen(); kartenSpeicher(); return; }
+  if (einstGeaendert) {
+    // Eingaben behalten; die Kategorien können sich unter „Themen“ inzwischen geändert haben
+    zeitKategorien($("#e-az-kat").value, $("#e-fz-kat").value);
+    zeichneQuellen();
+    kartenSpeicher();
+    return;
+  }
   const e = S.einst;
   quellen = [...e.quellen];
   zeichneQuellen();
@@ -2062,9 +2195,7 @@ function ladeEinstellungen() {
   $$("#e-tage button").forEach((b) => b.onclick = () => { b.classList.toggle("an"); einstGeaendert = true; einstStand(); });
   $("#e-von").value = az.von;
   $("#e-bis").value = az.bis;
-  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
-  $("#e-az-kat").innerHTML = opt(az.kategorie);
-  $("#e-fz-kat").innerHTML = opt(az.kategorie_freizeit);
+  zeitKategorien(az.kategorie, az.kategorie_freizeit);
   $("#e-beschreibung").checked = e.beschreibung.aktiv;
   const lang = e.beschreibung.ausfuehrlich || {};
   $("#e-lang").checked = !!lang.aktiv;
@@ -2212,7 +2343,7 @@ async function quellenSpeichern() {
   }
 }
 function quelleHinzufuegen() {
-  const p = $("#e-quelle-neu").value.trim();
+  const p = pfadAus("#e-quelle-neu");
   $("#e-quelle-neu").value = "";
   // derselbe Ordner mit „\“ am Ende oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
   const norm = (x) => x.replace(/[\\/]+$/, "").toLowerCase();

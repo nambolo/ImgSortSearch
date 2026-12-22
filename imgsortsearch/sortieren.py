@@ -311,14 +311,16 @@ class _Exiftool:
         if any(z.startswith("Error") for z in ausgabe.splitlines()) or "weren't updated" in meldung or "updated" not in meldung and "unchanged" not in meldung:
             raise RuntimeError(meldung or "exiftool: keine Rückmeldung")
 
-    def lesen_json(self, args: list[str]) -> dict:
-        """exiftool -json für eine Datei: das Ergebnis als dict (leer, wenn nichts lesbar war)."""
+    def lesen_json(self, args: list[str], zahlen_als_text: bool = False) -> dict:
+        """exiftool -json für eine Datei: das Ergebnis als dict (leer, wenn nichts lesbar war).
+        ``zahlen_als_text``: Werte wie 1.10 unverändert als Text liefern (als Zahl würde daraus 1.1)."""
         text = self.befehl(["-json", "-charset", "filename=utf8"] + args)
         anfang, ende = text.find("["), text.rfind("]")
         if anfang < 0 or ende < anfang:
             return {}
         try:
-            daten = json.loads(text[anfang:ende + 1])
+            daten = json.loads(text[anfang:ende + 1],
+                               **({"parse_float": str, "parse_int": str} if zahlen_als_text else {}))
         except ValueError:
             return {}
         return daten[0] if daten and isinstance(daten[0], dict) else {}
@@ -609,6 +611,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     if modus == "nur_taggen" and not s.get("umbenennen") and not schlagwoerter \
             and s.get("beschreibung", "beste") == "keine":
         raise ValueError("Nichts zu tun: weder umbenennen noch Schlagwörter oder Beschreibung schreiben.")
+    if s.get("umbenennen") and not str(s.get("name") or "").strip():
+        raise ValueError("Bitte ein Namensschema eintragen, z. B. {datum:%Y-%m-%d}_{original}.")  # sonst hießen alle "_"
     if tags_modus == "einbetten" and not shutil.which("exiftool"):
         raise ValueError("Für eingebettete Tags wird exiftool gebraucht. Alternative: XMP-Datei daneben.")
 

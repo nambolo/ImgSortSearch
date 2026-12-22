@@ -72,6 +72,9 @@ def test_ganzer_name_schlaegt_wortanfang(zustand):
     with db.verbindung() as v:
         jan = v.execute("INSERT INTO personen (name) VALUES ('Jan')").lastrowid
         jana = v.execute("INSERT INTO personen (name) VALUES ('Jana Berg')").lastrowid
+        for i, pid in enumerate((jan, jana)):  # Personen ohne Gesichter zählen bei der Suche nicht
+            bild = v.execute("INSERT INTO bilder (pfad) VALUES (?)", (f"/x/{i}.jpg",)).lastrowid
+            v.execute("INSERT INTO gesichter (bild_id, vektor, person_id) VALUES (?, x'00', ?)", (bild, pid))
     assert personen.namen_treffer(db, "jan") == ([jan], "", True)
     assert personen.namen_treffer(db, "Jana") == ([jana], "", True)
     assert personen.namen_treffer(db, "ber strand") == ([jana], "strand", False)
