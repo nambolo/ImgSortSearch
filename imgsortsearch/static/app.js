@@ -10,7 +10,9 @@ async function api(pfad, opt = {}) {
   // Kennung, ohne die der Server ändernde Anfragen ablehnt (Schutz vor fremden Webseiten)
   const o = { ...opt, headers: { "X-ImgSortSearch": "1", ...(opt.headers || {}) } };
   if (o.json !== undefined) { o.body = JSON.stringify(o.json); o.headers["Content-Type"] = "application/json"; o.method = o.method || "POST"; }
-  const r = await fetch(pfad, o);
+  let r;
+  try { r = await fetch(pfad, o); }
+  catch { throw new Error("Das Programm antwortet nicht. Läuft ImgSortSearch noch?"); }  // sonst „Failed to fetch“
   let daten = null;
   try { daten = await r.json(); } catch { /* leer */ }
   if (!r.ok) throw new Error((daten && daten.detail) || `Fehler ${r.status}`);
@@ -76,7 +78,7 @@ function mitteilung(titel, html) { return frage(titel, html, "OK", "", "", true)
 
 const S = {
   einst: null, kategorien: [], zusatz: [], farben: {},
-  bilder: [], gesamt: 0, gewaehlt: new Set(), letzter: null, fokus: null,
+  bilder: [], gesamt: 0, gewaehlt: new Set(), letzter: null, spanne: [], fokus: null,
   modus: localStorage.getItem("modus") || "raster",
   person: null, personName: "", aehnlich: null, bildSuche: null, bereich: null,
   laedt: false, quellenFehlen: [],
@@ -98,7 +100,8 @@ function zeige(ansicht) {
     S.personenGeaendert = false;
     if (!S.bildSuche && (S.person || $("#q").value.trim())) suchen(false, true);
     else if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
-  }
+  } else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
+  if (ansicht === "suche") S.detailVeraltet = false;
   if (laden) Promise.resolve().then(laden).catch((e) => toast(e.message, true));
 }
 $$("nav button").forEach((b) => b.addEventListener("click", () => zeige(b.dataset.ansicht)));
@@ -183,9 +186,16 @@ async function status() {
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
-      ladeFilter().catch(() => {}).then(() => { if (!S.bildSuche) suchen(false, true); });
+      ladeFilter().catch(() => {}).then(() => {
+        if (!S.bildSuche) suchen(false, true);
+        // offene Karte: neue Fotos und Jahre zeigen (nach ladeFilter, von dort kommt die Jahresauswahl)
+        if ($("#ansicht-karte").classList.contains("aktiv")) window.ladeKarte().catch(() => {});
+      });
     }
     S.indexLief = i.laeuft;
+    // Nach geänderten Einstellungen neu eingeordnet (dauert bei vielen Bildern): Kategorien in der Liste nachführen
+    if (S.einordnungen !== undefined && s.einordnungen !== S.einordnungen) trefferAuffrischen();
+    S.einordnungen = s.einordnungen;
     $("#e-status").innerHTML = statusText(s);
     zeigeAusfuehrlich(s.ausfuehrlich);
   } catch (e) { /* Server startet noch */ }
@@ -350,7 +360,12 @@ async function suchen(weiter = false, behalten = false) {
     } else if (!weiter) { S.gewaehlt.clear(); S.fokus = S.bilder[0]?.id ?? null; }
     zeichneErgebnis();
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    if (nr !== suchNr) return;  // inzwischen läuft eine neuere Suche
+    toast(e.message, true);
+    // „Ähnliche“ zu einem noch nicht analysierten Bild: Filter weg, sonst stünde er über den alten Treffern
+    if (!weiter && S.aehnlich) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; suchen(); }
+  }
 }
 
 function zeigeTreffer(gesamt, bilder, text) {
@@ -444,15 +459,19 @@ function waehle(id, ev) {
   const ids = S.bilder.map((b) => b.id);
   // Umschalt: Bereich ab dem zuletzt angeklickten Bild. Liegt das nicht mehr in der Liste (neue Suche),
   // wählte der Klick bisher gar nichts aus: dann wie ein normaler Klick behandeln
-  if (ev.shiftKey && S.letzter != null && ids.includes(S.letzter)) {
+  const bereich = ev.shiftKey && S.letzter != null && ids.includes(S.letzter);
+  if (bereich) {
+    // Der Anfang bleibt fest, wie im Explorer: ein kürzerer Bereich nimmt die zu viel markierten wieder weg
+    S.spanne.forEach((i) => S.gewaehlt.delete(i));
     const [a, b] = [ids.indexOf(S.letzter), ids.indexOf(id)].sort((x, y) => x - y);
-    ids.slice(a, b + 1).forEach((i) => S.gewaehlt.add(i));
+    S.spanne = ids.slice(a, b + 1).filter((i) => !S.gewaehlt.has(i));
+    S.spanne.forEach((i) => S.gewaehlt.add(i));
   } else if (ev.ctrlKey || ev.metaKey) {
     S.gewaehlt.has(id) ? S.gewaehlt.delete(id) : S.gewaehlt.add(id);
   } else {
     S.gewaehlt = new Set([id]);
   }
-  S.letzter = id;
+  if (!bereich) { S.letzter = id; S.spanne = []; }
   S.fokus = id;
   aktualisiereAuswahl();
   if (S.modus === "liste") zeigeDetail(id);
@@ -620,7 +639,10 @@ $("#e-lang-alle").onclick = async () => {
 };
 
 // Umschalt+Klick markiert sonst zusätzlich den Text dazwischen, und Strg+C kopierte dann Text statt der Dateien
-["#raster", "#liste"].forEach((s) => $(s).addEventListener("mousedown", (e) => { if (e.shiftKey && e.target.closest(".kachel, .eintrag")) e.preventDefault(); }));
+["#raster", "#liste"].forEach((s) => $(s).addEventListener("mousedown", (e) => { if (!e.shiftKey || !e.target.closest(".kachel, .eintrag")) return;
+  e.preventDefault();
+  document.activeElement?.blur();  // sonst bliebe der Cursor im Suchfeld, und Strg+C, Esc und Pfeile gälten ihm
+}));
 $("#raster").addEventListener("click", (e) => { const k = e.target.closest(".kachel"); if (k) waehle(+k.dataset.id, e); });
 $("#raster").addEventListener("dblclick", (e) => { const k = e.target.closest(".kachel"); if (k) { setzeModus("liste"); S.fokus = +k.dataset.id; zeichneErgebnis(); zeigeDetail(S.fokus); scrolleZuFokus(); } });
 $("#liste").addEventListener("click", (e) => { const k = e.target.closest(".eintrag"); if (k) waehle(+k.dataset.id, e); });
@@ -657,6 +679,11 @@ async function bilderNachladen(ids) {
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
 }
+// Mit vielen Kategorien wird die Auswahlleiste zweizeilig: so viel Platz unter Raster und Liste freihalten
+new ResizeObserver(() => {
+  const h = $("#auswahl-leiste").offsetHeight;
+  if (h) $("#ergebnis").style.setProperty("--leiste", `${h + 26}px`);
+}).observe($("#auswahl-leiste"));
 $("#auswahl-auto").onclick = () => kategorieSetzen([...S.gewaehlt], null);
 $("#auswahl-weg").onclick = () => { S.gewaehlt.clear(); aktualisiereAuswahl(); };
 $("#auswahl-kopieren").onclick = () => kopieren();
@@ -696,6 +723,7 @@ async function metadatenZeigen(id, bild) {
   $("#meta-titel").textContent = `Metadaten: ${bild.name}`;
   $("#meta-liste").innerHTML = `<div class="hinweis">Wird gelesen …</div>`;
   $("#meta-hinweis").textContent = "";
+  $("#meta-neu-name").value = $("#meta-neu-wert").value = "";  // angefangenes Feld gehört zum vorigen Bild
   $("#meta").hidden = false;
   metaStand();
   try {
@@ -729,7 +757,7 @@ function metaZeichnen() {
     const feld = f.schreibbar
       ? (lang ? `<textarea data-i="${i}" rows="${Math.min(6, zeilen)}">\n${esc(wert)}</textarea>` : `<input data-i="${i}" value="${esc(wert)}">`)
       : `<span class="meta-fest" title="${f.gruppe === "File" || f.gruppe === "Composite" ? "Dateiangabe bzw. berechnet" : "schreibgeschützt"}">${esc(wert)}</span>`;
-    return `<div class="meta-zeile ${M.geaendert.has(f.schluessel) ? "geaendert" : ""}"><label title="${esc(f.schluessel)}${f.liste ? " (Liste, Einträge mit Komma trennen)" : ""}">${esc(f.name)}${f.liste ? " ≡" : ""}</label>${feld}</div>`;
+    return `<div class="meta-zeile ${M.geaendert.has(f.schluessel) ? "geaendert" : ""}"><label title="${esc(f.schluessel)}${f.liste ? " (Liste, Einträge mit Komma trennen; Eintrag mit eigenem Komma in Anführungszeichen)" : ""}">${esc(f.name)}${f.liste ? " ≡" : ""}</label>${feld}</div>`;
   }).join("")).join("") : `<div class="hinweis">Keine passenden Felder.</div>`;
   $$("#meta-liste [data-i]").forEach((el) => el.addEventListener("input", () => {
     const f = alle[+el.dataset.i];
@@ -740,8 +768,17 @@ function metaZeichnen() {
   }));
 }
 
+// Einträge einer Liste; "Berlin, Mitte" in Anführungszeichen ist einer (wie _liste_teile im Server)
+function metaListe(text) {
+  return [...text.matchAll(/\s*(?:"((?:[^"]|"")*)"\s*(?=,|$)|([^,]*))(?:,|$)/g)]
+    .map((m) => (m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2]).trim()).filter(Boolean);
+}
+
+// Unten eingetragenes Feld, das noch nicht mit „Hinzufügen“ übernommen ist
+function metaAngefangen() { return !!($("#meta-neu-name").value.trim() && $("#meta-neu-wert").value.trim()); }
+
 function metaStand() {
-  const n = M.geaendert.size;
+  const n = M.geaendert.size + (metaAngefangen() ? 1 : 0);
   $("#meta-speichern").disabled = !n;
   $("#meta-speichern").textContent = n ? `Speichern (${n})` : "Speichern";
 }
@@ -777,19 +814,22 @@ $("#meta-beschreibung").onclick = () => {
   toast("Eingetragen. Mit „Speichern“ in die Datei schreiben.");
 };
 
-$("#meta-neu-dazu").onclick = () => {
+function metaNeuDazu() {
   const name = $("#meta-neu-name").value.trim(), wert = $("#meta-neu-wert").value;
-  if (!/^[A-Za-z0-9-]+:[A-Za-z0-9_-]+$/.test(name)) { toast("Feldname bitte als Bereich:Name, z. B. XMP-dc:Title", true); return; }
+  if (!/^[A-Za-z0-9-]+:[A-Za-z0-9_-]+$/.test(name)) { toast("Feldname bitte als Bereich:Name, z. B. XMP-dc:Title", true); return false; }
   const da = [...M.neu, ...M.felder].some((x) => x.schluessel.toLowerCase() === name.toLowerCase());
-  if (!da && !wert.trim()) { toast("Bitte auch einen Wert eintragen.", true); return; }
+  if (!da && !wert.trim()) { toast("Bitte auch einen Wert eintragen.", true); return false; }
   $("#meta-filter").value = "";  // sonst bliebe das neue Feld ausgeblendet
   metaFeldSetzen(name, wert);
   $("#meta-neu-name").value = $("#meta-neu-wert").value = "";
   metaZeichnen();
   metaStand();
-};
+  return true;
+}
+$("#meta-neu-dazu").onclick = metaNeuDazu;
 
 $("#meta-speichern").onclick = async () => {
+  if (metaAngefangen() && !metaNeuDazu()) return;  // ausgefüllt, aber „Hinzufügen“ vergessen: mitspeichern
   const alle = [...M.neu, ...M.felder];
   const aenderungen = [...M.geaendert].map(([schluessel, wert]) => ({ schluessel, wert, liste: !!(alle.find((f) => f.schluessel === schluessel) || {}).liste }));
   const loeschen = aenderungen.filter((a) => !a.wert.trim()).length;
@@ -812,7 +852,7 @@ $("#meta-speichern").onclick = async () => {
       // exiftool hat (einige) Werte abgelehnt, z. B. ein ungültiges Datum: diese Eingaben stehen lassen,
       // damit man sie korrigieren kann, statt dass sie still verschwinden
       const norm = (w, liste) => { const t = String(w ?? "").split(/\r?\n/).join(" ").trim();
-        return liste ? t.split(",").map((x) => x.trim()).filter(Boolean).join(", ") : t; };
+        return liste ? JSON.stringify(metaListe(t)) : t; };
       const ist = new Map(r.felder.map((f) => [f.schluessel.toLowerCase(), f.wert]));
       aenderungen.forEach((a) => { if (norm(ist.get(a.schluessel.toLowerCase()), a.liste) === norm(a.wert, a.liste)) fertig(a); });
     }
@@ -830,14 +870,15 @@ $("#meta-speichern").onclick = async () => {
 
 async function metaSchliessen() {
   // was gerade gespeichert wird, geht beim Schließen nicht verloren: danach nicht fragen
-  const offen = [...M.geaendert].some(([k, w]) => !M.speichert || M.speichert.get(k) !== w);
+  const offen = metaAngefangen() || [...M.geaendert].some(([k, w]) => !M.speichert || M.speichert.get(k) !== w);
   if (offen && !(await frage("Änderungen verwerfen?", "Die geänderten Felder sind noch nicht gespeichert.", "Verwerfen"))) return;
   M.id = null;
   $("#meta").hidden = true;
 }
 ["#meta-neu-name", "#meta-neu-wert"].forEach((s) => $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#meta-neu-dazu").click(); }));
+["#meta-neu-name", "#meta-neu-wert"].forEach((s) => $(s).addEventListener("input", metaStand));
 $("#meta-zu").onclick = metaSchliessen;
-$("#meta-verwerfen").onclick = () => { M.geaendert.clear(); M.neu = []; metaZeichnen(); metaStand(); };
+$("#meta-verwerfen").onclick = () => { M.geaendert.clear(); M.neu = []; $("#meta-neu-name").value = $("#meta-neu-wert").value = ""; metaZeichnen(); metaStand(); };
 $("#meta-filter").addEventListener("input", metaZeichnen);
 $("#meta-nur-schreibbar").addEventListener("change", metaZeichnen);
 
@@ -890,6 +931,13 @@ async function zeigeDetail(id) {
     if (window.miniKarteZeigen) window.miniKarteZeigen($("#mini-karte"), b.gps_lat, b.gps_lon, id);
     if ($("#d-karte")) $("#d-karte").onclick = () => window.karteZeigen(b.gps_lat, b.gps_lon, id);
     if ($("#d-ort")) $("#d-ort").onclick = () => ortFilter("ort:" + b.ort_stadt);
+    $("#detail-img").onerror = (ev) => {  // Datei gelöscht, umbenannt oder Laufwerk ab: gespeicherte Vorschau zeigen
+      const img = ev.target;
+      img.onerror = img.onclick = null;
+      img.style.cursor = "default";
+      img.src = `/api/vorschau/${id}`;
+      $(".detail-info", d).insertAdjacentHTML("afterbegin", `<div class="detail-fehlt">Die Datei ist nicht mehr da oder nicht lesbar. Zu sehen ist nur die gespeicherte Vorschau.</div>`);
+    };
     $("#detail-img").onclick = () => { $("#vollbild-img").src = `/api/ansicht/${id}?kante=3000`; $("#vollbild").hidden = false; };
     $("#d-aehnlich").onclick = () => aehnlicheZeigen(id, b.name);
     $("#d-meta").onclick = () => metadatenZeigen(id, b);
@@ -897,7 +945,7 @@ async function zeigeDetail(id) {
     $("#d-kopieren").onclick = () => kopieren([id]);  // nur dieses Bild, die Auswahl in der Liste bleibt
     $$(".detail-info .kat-knopf[data-kat]").forEach((k) => k.onclick = () => kategorieSetzen([id], k.dataset.kat || null));
     $$(".detail-info .kat-knopf[data-zusatz]").forEach((k) => k.onclick = () => zusatzSetzen([id], k.dataset.zusatz, k.dataset.an === "1"));
-  } catch (e) { d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
+  } catch (e) { if (S.fokus === id) d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
 }
 
 function aehnlicheZeigen(id, name) {
@@ -960,12 +1008,23 @@ function personChip(name) {
 }
 
 function setzeModus(m) {
+  if (m === "liste" && S.modus !== "liste") S.fokusRaster = S.fokus;  // beim Zurückwechseln: weitergeblättert?
   S.modus = m;
   localStorage.setItem("modus", m);
   $("#ergebnis").className = "ergebnis " + m;
   $$("#ansicht-umschalter button").forEach((b) => b.classList.toggle("aktiv", b.dataset.modus === m));
 }
-$$("#ansicht-umschalter button").forEach((b) => b.onclick = () => { setzeModus(b.dataset.modus); zeichneErgebnis(); if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus); });
+$$("#ansicht-umschalter button").forEach((b) => b.onclick = () => {
+  if (S.modus === b.dataset.modus) return;
+  setzeModus(b.dataset.modus);
+  zeichneErgebnis();
+  if (S.modus === "liste") {
+    if (S.fokus) zeigeDetail(S.fokus);
+    scrolleZuFokus();
+  } else if (S.fokus !== S.fokusRaster) {  // in der Liste weitergeblättert: das Bild auch hier zeigen
+    $(`.kachel[data-id="${S.fokus}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+});
 
 // Wer bei „Ähnlich wie …“ etwas eintippt, will danach suchen: der Ähnlich-Filter würde den Text sonst still übergehen
 function aehnlichBeiText() { if (S.aehnlich && $("#q").value.trim()) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; } }
@@ -1000,7 +1059,7 @@ document.addEventListener("keydown", (e) => {
   // markierten Text (Pfad, erkannter Text ...) normal kopieren statt der Bilddateien
   const textMarkiert = String(window.getSelection() || "").trim() !== "";
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !textMarkiert) { e.preventDefault(); kopieren(); }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); S.bilder.forEach((b) => S.gewaehlt.add(b.id)); aktualisiereAuswahl(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); S.bilder.forEach((b) => S.gewaehlt.add(b.id)); S.spanne = []; aktualisiereAuswahl(); }
   if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key) && S.bilder.length) {
     e.preventDefault();
     const ids = S.bilder.map((b) => b.id);
@@ -1576,6 +1635,11 @@ async function ladeProtokolle() {
 function ergebnisNeu() {
   if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
   else suchen(false, true);
+}
+
+// Bestand oder Einordnung hat sich geändert: Filterauswahl und Suchergebnis nachführen
+async function trefferAuffrischen() {
+  if (await ladeFilter().catch(() => false)) filterGeaendert(); else ergebnisNeu();
 }
 
 // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
@@ -2161,6 +2225,8 @@ $("#k-starten").onclick = async () => {
 const TAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 let quellen = [];
 let einstGeaendert = false;  // ungespeicherte Eingaben beim Wechsel der Ansicht nicht verwerfen
+let einstNr = 0;             // zählt Änderungen: was während des Speicherns dazukommt, ist noch nicht gespeichert
+function einstAenderung() { einstGeaendert = true; einstNr++; einstStand(); }
 function einstStand() {
   $("#e-verwerfen").hidden = !einstGeaendert;
   $("#e-speichern").textContent = einstGeaendert ? "● Speichern" : "Speichern";
@@ -2169,8 +2235,7 @@ function einstStand() {
 // Bilder-Ordner, ausführliche Beschreibungen und „Rechner schonen“ werden sofort gespeichert, alles andere mit „Speichern“
 ["input", "change"].forEach((art) => $("#ansicht-einstellungen").addEventListener(art, (ev) => {
   if (ev.target.closest(".quellen, #e-quelle-neu, #e-lang, #e-lang-box, #e-modelle, #e-drossel, #e-drossel-box")) return;
-  einstGeaendert = true;
-  einstStand();
+  einstAenderung();
 }));
 function zeitKategorien(arbeit, freizeit) {
   const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
@@ -2192,7 +2257,7 @@ function ladeEinstellungen() {
   const az = e.arbeitszeit;
   $("#e-az-aktiv").checked = az.aktiv;
   $("#e-tage").innerHTML = TAGE.map((t, i) => `<button data-t="${i + 1}" class="${az.wochentage.includes(i + 1) ? "an" : ""}">${t}</button>`).join("");
-  $$("#e-tage button").forEach((b) => b.onclick = () => { b.classList.toggle("an"); einstGeaendert = true; einstStand(); });
+  $$("#e-tage button").forEach((b) => b.onclick = () => { b.classList.toggle("an"); einstAenderung(); });
   $("#e-von").value = az.von;
   $("#e-bis").value = az.bis;
   zeitKategorien(az.kategorie, az.kategorie_freizeit);
@@ -2223,7 +2288,12 @@ async function kartenSpeicher() {
   } catch { /* egal */ }
 }
 $("#e-karte-leeren").onclick = async () => {
-  try { await api("/api/karte/leeren", { method: "POST" }); toast("Gespeicherte Kartenbilder gelöscht"); kartenSpeicher(); }
+  try {
+    await api("/api/karte/leeren", { method: "POST" });
+    window.kartenbilderNeu();  // die schon geöffnete Karte zeigte die gelöschten Bilder sonst weiter
+    toast("Gespeicherte Kartenbilder gelöscht");
+    kartenSpeicher();
+  }
   catch (e) { toast(e.message, true); }
 };
 $("#e-index-zuruecksetzen").onclick = async () => {
@@ -2232,7 +2302,8 @@ $("#e-index-zuruecksetzen").onclick = async () => {
     "von Hand gesetzte Kategorien und Vorschaubilder. Das lässt sich nicht rückgängig machen.<br><br>" +
     "Deine Bilddateien, die Einstellungen, heruntergeladene Modelle und die Protokolle für „Rückgängig“ bleiben. " +
     "Danach baust du den Index links unten mit „Index erstellen“ neu auf, das dauert je nach Anzahl der Bilder einige Zeit.<br><br>" +
-    (einstGeaendert ? "<b>Achtung:</b> Deine ungespeicherten Änderungen in den Einstellungen gehen dabei verloren. Vorher „Speichern“, wenn du sie behalten willst.<br><br>" : "") +
+    (einstGeaendert || themenGeaendert ? `<b>Achtung:</b> Deine ungespeicherten Änderungen ${[einstGeaendert && "in den Einstellungen",
+      themenGeaendert && "unter „Themen &amp; Kategorien“"].filter(Boolean).join(" und ")} gehen dabei verloren. Vorher „Speichern“, wenn du sie behalten willst.<br><br>` : "") +
     "Zum Bestätigen bitte <b>LÖSCHEN</b> eintippen:<br><input id=\"zurueck-wort\" autocomplete=\"off\">",
     "Index löschen");
   if (!ok) return;
@@ -2241,18 +2312,19 @@ $("#e-index-zuruecksetzen").onclick = async () => {
     const r = await api("/api/index/zuruecksetzen", { json: { bestaetigt: true } });
     // nach dem Neuladen zeigen, sonst ist die Meldung sofort weg
     try { sessionStorage.setItem("nachLaden", `Index zurückgesetzt (${r.entfernt.toLocaleString("de")} Bilder entfernt).`); } catch { /* egal */ }
-    einstGeaendert = false;
+    einstGeaendert = themenGeaendert = false;
     location.reload();
   } catch (e) { toast(e.message, true); }
 };
 // Heruntergeladene Modelle: Größe und ob sie gebraucht werden (nach den gespeicherten Einstellungen)
 let modellListe = null;
+const modelleBehalten = new Set();  // von Hand abgewählt: bleibt es auch, wenn die Liste neu gezeichnet wird
 async function modelleZeigen() {
   try { modellListe = await api("/api/modelle"); } catch { $("#e-modelle").innerHTML = ""; return; }
   const m = [...modellListe.modelle].sort((a, b) => a.gebraucht - b.gebraucht);  // ungenutzte oben
   const frei = m.filter((x) => !x.gebraucht);
   const zeile = (x) => `<label class="modell ${x.gebraucht ? "" : "ungenutzt"}">
-      ${x.gebraucht ? `<span class="modell-punkt" title="wird gebraucht">✓</span>` : `<input type="checkbox" data-id="${esc(x.id)}" checked>`}
+      ${x.gebraucht ? `<span class="modell-punkt" title="wird gebraucht">✓</span>` : `<input type="checkbox" data-id="${esc(x.id)}" ${modelleBehalten.has(x.id) ? "" : "checked"}>`}
       <span class="modell-name"><b>${esc(x.name)}</b><small>${esc(x.grund)}</small></span>
       <span class="modell-groesse">${groesseText(x.groesse)}</span></label>`;
   $("#e-modelle").innerHTML = !m.length ? `<div class="hinweis">Noch keine Modelle heruntergeladen.</div>` :
@@ -2261,7 +2333,10 @@ async function modelleZeigen() {
     (frei.length ? `, davon <b>${groesseText(modellListe.frei)}</b> ungenutzt.` : `. Alle Modelle werden gebraucht.`) +
     (einstGeaendert ? ` Die Liste richtet sich nach den gespeicherten Einstellungen: bitte erst speichern.` : "") + `</div>`;
   $("#e-modelle-entfernen").hidden = !frei.length;
-  $$("#e-modelle input").forEach((i) => i.onchange = modelleKnopf);
+  $$("#e-modelle input").forEach((i) => i.onchange = () => {
+    modelleBehalten[i.checked ? "delete" : "add"](i.dataset.id);
+    modelleKnopf();
+  });
   modelleKnopf();
 }
 function modelleAuswahl() {
@@ -2276,7 +2351,9 @@ function modelleKnopf() {
 }
 $("#e-modelle-entfernen").onclick = async () => {
   if (einstGeaendert) { toast("Bitte erst die Einstellungen speichern, danach wird angezeigt, welche Modelle ungenutzt sind.", true); return; }
-  if (modellListe && modellListe.gesperrt) { toast(modellListe.gesperrt, true); return; }
+  // Stand jetzt holen: seit dem Öffnen der Ansicht kann ein Indexlauf begonnen haben oder fertig geworden sein
+  try { modellListe.gesperrt = (await api("/api/modelle")).gesperrt; } catch (e) { toast(e.message, true); return; }
+  if (modellListe.gesperrt) { toast(modellListe.gesperrt, true); return; }
   const w = modelleAuswahl();
   if (!w.length) return;
   const summe = w.reduce((s, x) => s + x.groesse, 0);
@@ -2295,8 +2372,8 @@ $("#e-modelle-entfernen").onclick = async () => {
 };
 $("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = (+ev.target.value).toLocaleString("de"); };
 $("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); ladeEinstellungen(); toast("Änderungen verworfen"); };
-// Neuladen oder Schließen mit ungespeicherten Einstellungen: der Browser fragt nach
-window.addEventListener("beforeunload", (ev) => { if (einstGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
+// Neuladen oder Schließen mit ungespeicherten Einstellungen oder Themen: der Browser fragt nach
+window.addEventListener("beforeunload", (ev) => { if (einstGeaendert || themenGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
 function zeichneQuellen() {
   $("#e-quellen").innerHTML = quellen.length ? quellen.map((q, i) => `<div class="quelle ${(S.quellenFehlen || []).includes(q) ? "fehlt" : ""}"><span>${esc(q)}</span>${(S.quellenFehlen || []).includes(q) ? `<small>nicht gefunden</small>` : ""}<button data-i="${i}" title="Entfernen">✕</button></div>`).join("")
     : `<div class="hinweis">Noch kein Ordner. Füge den Ordner deines Bilder-Backups hinzu.</div>`;
@@ -2322,6 +2399,7 @@ async function quelleEntfernen(pfad) {
     quellen = [...S.einst.quellen];
     await status();
     zeichneQuellen();
+    if (ausIndex) trefferAuffrischen();
     toast(ausIndex ? `Ordner entfernt, ${erg.entfernt.toLocaleString("de-DE")} Bilder aus dem Index genommen` : "Ordner entfernt");
   } catch (e) { toast(e.message, true); }
 }
@@ -2374,9 +2452,11 @@ $("#e-speichern").onclick = async () => {
     schwelle: +$("#e-schwelle").value,
     karte: { detail: $("#e-karte-detail").checked, online: $("#e-karte-online").checked },
   };
+  const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
     S.einst = await api("/api/einstellungen", { json: neu });
-    einstGeaendert = false;
+    if (nr === einstNr) einstGeaendert = false;
+    if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
     modelleZeigen();
     toast("Gespeichert");
