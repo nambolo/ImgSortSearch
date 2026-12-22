@@ -62,6 +62,8 @@ class Zustand:
         self.dubletten_datei = daten_ordner() / "dubletten-ergebnis.json"
         self.dubletten_ergebnis = None
         self.dubletten_geladen = False
+        self.dubletten_lade_lock = threading.Lock()
+        self.pfad_umzug: list[tuple[int, str, str]] = []  # (Bild, alter, neuer Pfad) seit dem letzten Abgleich
         self.pruef_stop = threading.Event()
         self.pruefung = dateipruefung.Pruefung(self.db, self.pruef_stop)
         self.pruefung.drossel = Drossel(self.e)
@@ -1177,11 +1179,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         def lauf():
             st = z.sortier_status
             try:
+                dubletten_auffrischen()  # vor dem Verschieben laden: danach passten die Pfade nicht mehr
                 erg = sortieren.ausfuehren(auftraege, s, daten_ordner() / "protokolle", echt=True,
                                            fortschritt=lambda n, g: st.update(fertig=n, gesamt=g),
                                            protokoll_angelegt=angelegt, pfade_melden=_pfade_aktualisieren,
                                            abbrechen=z.sortier_stop.is_set)
                 _pfade_aktualisieren(erg.pop("pfad_aenderungen"))
+                erg["pfade_geaendert"] = bool(z.pfad_umzug)  # Oberfläche: Suchergebnis neu holen
                 if prot_id:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
@@ -1190,8 +1194,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 st["ergebnis"] = erg
             except Exception as ex:
                 log.exception("Sortieren fehlgeschlagen")
-                st["ergebnis"] = {"fehler": [str(ex)]}
+                st["ergebnis"] = {"fehler": [str(ex)], "pfade_geaendert": bool(z.pfad_umzug)}
             finally:
+                try:
+                    _dubletten_umziehen()
+                except Exception:
+                    log.exception("Dubletten-Ergebnis nicht an die neuen Pfade angepasst")
                 st["laeuft"] = False
                 # ein Modell für ausführliche Beschreibungen kam während des Sortierens: jetzt loslegen
                 try:
@@ -1250,6 +1258,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
                           (pfad, st.st_mtime, st.st_size, r[0]))
                 geaendert.append(r[0])
+                if pfad != alt:
+                    z.pfad_umzug.append((r[0], alt, pfad))
         if veraltet:
             bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
@@ -1309,12 +1319,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = z.db.eins("SELECT * FROM protokolle WHERE id=?", (pid,))
         if not r:
             raise HTTPException(404)
+        if echt:
+            dubletten_auffrischen()  # vor dem Zurücklegen, siehe sortieren_start
         try:
             erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt)
         except FileNotFoundError as ex:
             raise HTTPException(404, str(ex))
         if echt:
             _pfade_aktualisieren(erg["pfad_aenderungen"])
+            _dubletten_umziehen()
             # zurückgeholte Bilder, die nicht (mehr) im Index stehen (z. B. Index inzwischen zurückgesetzt):
             # die Oberfläche startet dann einen Indexlauf
             erg["nicht_im_index"] = sum(1 for _i, alt, pfad in erg["pfad_aenderungen"] if alt != pfad
@@ -1358,10 +1371,32 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def dubletten_auffrischen():
         """Gespeichertes Ergebnis einmal laden (beim ersten Öffnen der Ansicht nach dem Start)."""
-        if not z.dubletten_geladen and not z.dubletten.status["laeuft"]:
-            z.dubletten_geladen = True
-            if z.dubletten_ergebnis is None:
-                z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+        with z.dubletten_lade_lock:
+            if not z.dubletten_geladen and not z.dubletten.status["laeuft"]:
+                if z.dubletten_ergebnis is None:
+                    z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+                z.dubletten_geladen = True
+
+    def _dubletten_umziehen():
+        """Sortieren und Rückgängig ändern Pfade: im Dublettenergebnis nachführen, sonst hieße es beim
+        Bereinigen „Das Bild zum Behalten ist nicht mehr da“. Die Größe bleibt die von der Suche: daran
+        erkennt das Bereinigen Dateien, die sich seitdem verändert haben."""
+        umzug, z.pfad_umzug = z.pfad_umzug, []
+        if not umzug or not z.dubletten_ergebnis:
+            return
+        eintraege: dict[int, list[dict]] = {}
+        for g in z.dubletten_ergebnis["gruppen"]:
+            for b in g["bilder"]:
+                eintraege.setdefault(b["id"], []).append(b)
+        geaendert = False
+        for bild_id, alt, neu in umzug:
+            for b in eintraege.get(bild_id, []):
+                if b["pfad"] == alt:
+                    p = Path(neu)
+                    b.update(pfad=neu, name=p.name, ordner=str(p.parent))
+                    geaendert = True
+        if geaendert:
+            dubletten_merken()
 
     @app.get("/api/dubletten")
     def dubletten_lesen(gruppen: bool = False):

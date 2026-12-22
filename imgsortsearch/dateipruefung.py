@@ -686,7 +686,9 @@ def liste(db: Datenbank) -> list[dict]:
         p = Path(z["pfad"])
         schwere, text = BEFUNDE[z["befund"]]
         erg.append({"id": z["bild_id"], "pfad": z["pfad"], "name": p.name, "ordner": str(p.parent),
-                    "groesse": z["b_groesse"] or 0, "befund": z["befund"], "schwere": schwere, "text": text,
+                    # leer: im Index steht noch die Größe von früher
+                    "groesse": 0 if z["befund"] == "leer" else z["b_groesse"] or 0,
+                    "befund": z["befund"], "schwere": schwere, "text": text,
                     "detail": z["detail"] or "", "modus": z["modus"], "zeit": z["zeit"],
                     "rettung": json.loads(z["rettung"]) if z["rettung"] else None,
                     "datum": z["datum"], "kamera": z["kamera"] or "",
