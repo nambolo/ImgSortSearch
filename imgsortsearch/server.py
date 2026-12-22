@@ -221,6 +221,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             _quellen_pruefen(quellen_neu)
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
+        alt_zusatz = set(zusatz_kategorien(z.e.werte))
         try:
             werte = z.e.aktualisieren(neu)
         except ValueError as ex:
@@ -243,6 +244,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE bilder SET kategorie_manuell=NULL WHERE kategorie_manuell=?", (k,))
                     z.db.zusatz_setzen(ids, k, True, zusatz)
+            # Umgekehrt: wird eine Zusatzkategorie (wieder) Hauptkategorie, gilt die Zuordnung von Hand dort weiter,
+            # außer das Bild liegt schon von Hand in einer anderen Hauptkategorie
+            for k in haupt_kategorien(werte):
+                if k in alt_zusatz:
+                    with z.db.verbindung() as v:
+                        ids = [r[0] for r in v.execute(
+                            "SELECT b.id FROM bilder b JOIN bild_zusatz x ON x.bild_id=b.id AND x.kategorie=? AND x.an=1 "
+                            "WHERE b.kategorie_manuell IS NULL", (k,)).fetchall()]
+                        v.executemany("UPDATE bilder SET kategorie_manuell=? WHERE id=?", [(k, i) for i in ids])
+                        v.executemany("DELETE FROM bild_zusatz WHERE bild_id=? AND kategorie=?", [(i, k) for i in ids])
             # Entfernte Kategorie: von Hand dorthin gelegte Bilder blieben sonst in einer Kategorie, die es nicht
             # mehr gibt (links gezählt, im Filter nicht wählbar, beim Sortieren ein eigener Ordner)
             weg = alt_namen - {k["name"] for k in werte["kategorien"]} - {UNKLAR}
@@ -1040,7 +1051,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/personen/{person_id}/gesichter")
     def person_gesichter(person_id: int):
-        return {"gesichter": personen.person_gesichter(z.db, person_id)}
+        n = z.db.eins("SELECT COUNT(*) AS n FROM gesichter WHERE person_id=? AND ignoriert=0", (person_id,))["n"]
+        return {"gesichter": personen.person_gesichter(z.db, person_id), "gesamt": n}
 
     @app.get("/api/personen/{person_id}/typisch")
     def person_typisch(person_id: int, anzahl: int = 8):
