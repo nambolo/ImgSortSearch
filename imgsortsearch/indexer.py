@@ -1246,6 +1246,7 @@ class Indexer:
                 abgelehnt.setdefault(r["gesicht_id"], []).append(r["person_id"])
         boxen = [(g["x"] / bw, g["y"] / bh, g["w"] / bw, g["h"] / bh) for g in gef]
         vorgaenger = personen.uebernahme_finden(alte, boxen)
+        neue = []
         with self.db.verbindung() as v:
             v.execute("DELETE FROM gesichter WHERE bild_id=?", (bild_id,))
             for g, box, alt in zip(gef, boxen, vorgaenger):
@@ -1259,12 +1260,15 @@ class Indexer:
                                 "person_id, person_fest, ignoriert) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (bild_id, *box, g["score"], g.get("qualitaet", g["score"]), kennung,
                                  vektor_zu_blob(g["vektor"]), person_id, fest, ignoriert)).lastrowid
+                neue.append(gid)
                 if alt:
                     v.executemany("INSERT OR IGNORE INTO gesicht_abgelehnt VALUES (?,?)",
                                   [(gid, pid) for pid in abgelehnt.get(alt["id"], [])])
             v.execute("UPDATE bilder SET schritt_gesichter=1, anzahl_gesichter=? WHERE id=?",
                       (sum(1 for g, a in zip(gef, vorgaenger) if not (a and a["ignoriert"])), bild_id))
-        caches_entfernen(gesicht_ids=[a["id"] for a in alte])
+        # auch unter den neuen Nummern: SQLite vergibt sie neu, und ein liegen gebliebener Ausschnitt (Datei war
+        # beim Löschen gerade offen) zeigte sonst dauerhaft ein fremdes Gesicht
+        caches_entfernen(gesicht_ids=[a["id"] for a in alte] + neue)
 
     def _fehler(self, text):
         log.warning(text)

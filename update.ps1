@@ -38,6 +38,48 @@ function Ende($code) {
     exit $code
 }
 
+# Programmordner auf den neuesten Stand von GitHub setzen
+function StandHolen {
+    if (-not (Test-Path (Join-Path $Root ".git"))) {
+        # Ordner stammt aus dem ZIP-Download: einmalig in ein git-Verzeichnis verwandeln
+        Write-Host "Ordner ist noch nicht mit GitHub verbunden, richte das einmalig ein."
+        & $git init -q
+        if ($LASTEXITCODE -ne 0) { throw "git init fehlgeschlagen" }
+    }
+    # auch wenn ein frueheres Update zwischen "init" und "remote add" abgebrochen wurde
+    if (@(& $git remote) -notcontains "origin") { & $git remote add origin $RepoUrl }
+    # Rest eines abgebrochenen Updates (Fenster geschlossen, Stromausfall): mit dieser Sperrdatei verweigert
+    # git jede Aenderung, und jedes weitere Update scheiterte. Laeuft gerade ein anderes git, bleibt sie.
+    if (-not (Get-Process git -ErrorAction SilentlyContinue)) {
+        foreach ($name in "index.lock", "HEAD.lock", "config.lock", "shallow.lock") {
+            $sperre = Join-Path (Join-Path $Root ".git") $name
+            if (Test-Path $sperre) { Remove-Item $sperre -Force }
+        }
+    }
+    & $git config core.autocrlf false     # Dateien genau so wie auf GitHub (.bat mit Windows-Zeilenenden)
+    & $git remote set-url origin $RepoUrl
+    $vorher = Text (& $git rev-parse --verify -q HEAD)   # leer, wenn frisch eingerichtet
+    & $git fetch -q origin $Branch
+    if ($LASTEXITCODE -ne 0) { throw "Download von GitHub fehlgeschlagen (Internet?)" }
+    $neu = Text (& $git rev-parse FETCH_HEAD)
+    if (-not $neu) { throw "GitHub hat keinen Stand geliefert" }
+    $sauber = -not (Text (& $git status --porcelain --untracked-files=no))
+    if ($LASTEXITCODE -ne 0) { $sauber = $false }   # nicht pruefbar: lieber neu setzen
+    if ($vorher -eq $neu -and $sauber) {
+        Write-Host "Schon auf dem neuesten Stand:" -ForegroundColor Green
+        & $git log -1 --format="  %h  %cd  %s" --date=format:"%d.%m.%Y %H:%M"
+    } else {
+        # Programmdateien auf den GitHub-Stand setzen (wie git pull, aber ohne Konflikte).
+        # "umgebung" und "daten" stehen in .gitignore und bleiben unberuehrt.
+        & $git reset -q --hard FETCH_HEAD
+        if ($LASTEXITCODE -ne 0) { throw "Aktualisieren fehlgeschlagen" }
+        & $git branch -M $Branch
+        & $git branch -q --set-upstream-to "origin/$Branch" $Branch
+        Write-Host "Aktualisiert auf:" -ForegroundColor Green
+        & $git log -1 --format="  %h  %cd  %s" --date=format:"%d.%m.%Y %H:%M"
+    }
+}
+
 Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-22)" -ForegroundColor DarkGray
 try {
     # Laeuft das Programm noch? Dann koennen Dateien nicht sauber ersetzt werden.
@@ -78,42 +120,29 @@ try {
     Schritt "2/3  Neuesten Stand holen"
     Push-Location $Root
     try {
-        if (-not (Test-Path (Join-Path $Root ".git"))) {
-            # Ordner stammt aus dem ZIP-Download: einmalig in ein git-Verzeichnis verwandeln
-            Write-Host "Ordner ist noch nicht mit GitHub verbunden, richte das einmalig ein."
-            & $git init -q
-            if ($LASTEXITCODE -ne 0) { throw "git init fehlgeschlagen" }
-        }
-        # auch wenn ein frueheres Update zwischen "init" und "remote add" abgebrochen wurde
-        if (@(& $git remote) -notcontains "origin") { & $git remote add origin $RepoUrl }
-        # Rest eines abgebrochenen Updates (Fenster geschlossen, Stromausfall): mit dieser Sperrdatei verweigert
-        # git jede Aenderung, und jedes weitere Update scheiterte. Laeuft gerade ein anderes git, bleibt sie.
-        if (-not (Get-Process git -ErrorAction SilentlyContinue)) {
-            foreach ($name in "index.lock", "HEAD.lock", "config.lock", "shallow.lock") {
-                $sperre = Join-Path (Join-Path $Root ".git") $name
-                if (Test-Path $sperre) { Remove-Item $sperre -Force }
+        $gitOrdner = Join-Path $Root ".git"
+        # Immer genau diesen Ordner nehmen: ist .git beschaedigt, suchte git sonst in den Ordnern darueber weiter und
+        # setzte dort womoeglich ein fremdes Projekt zurueck
+        $env:GIT_DIR = $gitOrdner
+        $env:GIT_WORK_TREE = $Root
+        $verbunden = Test-Path $gitOrdner
+        try { StandHolen }
+        catch {
+            # .git beschaedigt (Stromausfall, Platte zu frueh abgezogen)? Dann scheiterte jedes weitere Update. Ist
+            # GitHub erreichbar, liegt es daran: beiseitelegen und neu verbinden. Sonst ist es das Internet.
+            $grund = $_
+            if (-not $verbunden) { throw }
+            & $git ls-remote -q $RepoUrl "refs/heads/$Branch" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw $grund }
+            Write-Host "Das hat nicht geklappt ($grund). Verbinde den Ordner neu mit GitHub ..." -ForegroundColor Yellow
+            $defekt = Join-Path $Root (".git-defekt-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+            Move-Item -LiteralPath $gitOrdner -Destination $defekt
+            try { StandHolen }
+            catch {   # daran lag es nicht: alles wieder wie vorher
+                if (Test-Path $gitOrdner) { Remove-Item $gitOrdner -Recurse -Force }
+                Move-Item -LiteralPath $defekt -Destination $gitOrdner
+                throw
             }
-        }
-        & $git config core.autocrlf false     # Dateien genau so wie auf GitHub (.bat mit Windows-Zeilenenden)
-        & $git remote set-url origin $RepoUrl
-        $vorher = Text (& $git rev-parse --verify -q HEAD)   # leer, wenn frisch eingerichtet
-        & $git fetch -q origin $Branch
-        if ($LASTEXITCODE -ne 0) { throw "Download von GitHub fehlgeschlagen (Internet?)" }
-        $neu = Text (& $git rev-parse FETCH_HEAD)
-        if (-not $neu) { throw "GitHub hat keinen Stand geliefert" }
-        $sauber = -not (Text (& $git status --porcelain --untracked-files=no))
-        if ($vorher -eq $neu -and $sauber) {
-            Write-Host "Schon auf dem neuesten Stand:" -ForegroundColor Green
-            & $git log -1 --format="  %h  %cd  %s" --date=format:"%d.%m.%Y %H:%M"
-        } else {
-            # Programmdateien auf den GitHub-Stand setzen (wie git pull, aber ohne Konflikte).
-            # "umgebung" und "daten" stehen in .gitignore und bleiben unberuehrt.
-            & $git reset -q --hard FETCH_HEAD
-            if ($LASTEXITCODE -ne 0) { throw "Aktualisieren fehlgeschlagen" }
-            & $git branch -M $Branch
-            & $git branch -q --set-upstream-to "origin/$Branch" $Branch
-            Write-Host "Aktualisiert auf:" -ForegroundColor Green
-            & $git log -1 --format="  %h  %cd  %s" --date=format:"%d.%m.%Y %H:%M"
         }
     } finally { Pop-Location }
 
