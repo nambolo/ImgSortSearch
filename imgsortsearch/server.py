@@ -44,6 +44,7 @@ class Zustand:
         if personen.modellwechsel_pruefen(self.db):
             log.info("Gesichtsmodell gewechselt, Gesichter werden beim nächsten Indexlauf neu erkannt")
         self.fenster = None           # pywebview-Fenster, falls vorhanden
+        self.einordnungen = 0         # fertige Neu-Einordnungen nach geänderten Einstellungen (für die Oberfläche)
         self.sortier_status = {"laeuft": False, "fertig": 0, "gesamt": 0, "ergebnis": None}
         # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
         self.sortier_lock = threading.Lock()
@@ -186,6 +187,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
         return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
+                "einordnungen": z.einordnungen,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
 
@@ -286,6 +288,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     "SELECT 1 FROM bilder WHERE clip IS NOT NULL LIMIT 1"):
                 lade_themen(z.db, z.e, z.m, laden=True)  # neue Themen brauchen das Modell
             alle_neu_einordnen(z.db, z.e, z.m)
+            z.einordnungen += 1
         except Exception:
             log.exception("Neu einordnen fehlgeschlagen")
 
@@ -904,7 +907,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if daten is None:
             return Response(status_code=404)
         art = "image/jpeg" if daten.startswith(b"\xff\xd8") else "image/png"
-        return Response(daten, media_type=art, headers={"Cache-Control": "max-age=86400"})
+        # nicht im Browser aufheben: sonst blieben Kartenbilder nach „Gespeicherte Kartenbilder löschen“ noch
+        # einen Tag lang sichtbar. Sie liegen ohnehin im Datenordner auf diesem Rechner.
+        return Response(daten, media_type=art, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/karte/leeren")
     def karte_leeren():
