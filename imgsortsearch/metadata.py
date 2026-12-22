@@ -94,7 +94,12 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
                     continue
                 if name.startswith("._") or os.path.splitext(name)[1].lower() not in endungen:
                     continue
+                d.path.encode("utf-8")  # abgeschnittenes Emoji im Namen: weder exiftool noch die Datenbank können das
                 st = d.stat()
+            except UnicodeEncodeError:
+                if unlesbar is not None:
+                    unlesbar.append(d.path.encode("utf-8", "replace").decode("utf-8"))
+                continue
             except OSError:
                 if unlesbar is not None:
                     unlesbar.append(d.path)
@@ -108,7 +113,10 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
 
 # ---------------------------------------------------------------- Datum
 
-_EXIF_DATUM = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+_EXIF_DATUM = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?")
+# Kameras ohne gestellte Uhr schreiben den Nullpunkt ihrer Zeitrechnung (mit Zeitzone auch den Tag davor)
+_NULLDATEN = {(1900, 1, 1), (1903, 12, 31), (1904, 1, 1), (1969, 12, 31), (1970, 1, 1), (1979, 12, 31)}
+FRUEHESTES_JAHR = 1839  # erstes Foto
 _NAME_MUSTER = [
     # IMG_20230514_123456, PXL_20230514_123456789, 20230514_123456
     re.compile(r"(?<!\d)(20\d{2}|19\d{2})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})"),
@@ -129,10 +137,12 @@ def parse_exif_datum(wert) -> datetime | None:
     if not m:
         return None
     try:
-        dt = datetime(*map(int, m.groups()))
+        dt = datetime(*(int(g or 0) for g in m.groups()))
     except ValueError:
         return None
-    if dt.year < 1980:  # 0000:00:00 oder Kamera ohne gestellte Uhr
+    # Früher galt alles vor 1980 als falsch: eingescannte alte Fotos mit eingetragenem Datum bekamen dann das
+    # Dateidatum (den Tag des Scannens), auch wenn man es hier im Programm eingetragen hatte
+    if dt.year < FRUEHESTES_JAHR or (dt.year, dt.month, dt.day) in _NULLDATEN:
         return None
     return dt
 
@@ -173,7 +183,8 @@ class ExiftoolLeser:
     ZEITLIMIT = 60.0     # Sekunden ohne jede Meldung von exiftool, bis eine Datei als hängend gilt
     MAX_HAENGER = 20     # je Stapel; danach den Rest ohne exiftool lesen
 
-    def __init__(self, exe: str | None = None, creationflags: int = 0):
+    def __init__(self, exe: str | None = None, creationflags: int = 0, stop=None):
+        self.stop = stop  # threading.Event: Anhalten wartet nicht, bis eine hängende Datei ihr Zeitlimit erreicht
         self.exe = exe or shutil.which("exiftool") or "exiftool"
         self.proc = None
         self.creationflags = creationflags  # z. B. niedrige Priorität (Rechner schonen)
@@ -217,6 +228,21 @@ class ExiftoolLeser:
             if proc.poll() is None:
                 proc.kill()
 
+    def _naechste_zeile(self):
+        """Nächste Meldung von exiftool; queue.Empty nach dem Zeitlimit oder, angehalten, nach 3 Sekunden Stille."""
+        import queue
+        import time
+        beginn = time.monotonic()
+        while True:
+            still = time.monotonic() - beginn
+            rest = (3.0 if self.stop is not None and self.stop.is_set() else self.ZEITLIMIT) - still
+            if rest <= 0:
+                raise queue.Empty
+            try:
+                return self.zeilen.get(timeout=min(rest, 1.0))
+            except queue.Empty:
+                continue
+
     def _befehl(self, pfade: list[Path]) -> tuple[list | None, int]:
         """Ein Durchgang. Liefert (Einträge, -1) oder bei Hänger/Absturz (None, Index der hängenden Datei)."""
         import queue
@@ -237,9 +263,11 @@ class ExiftoolLeser:
         aktuell, gestartet = -1, False
         while True:
             try:
-                art, zeile = self.zeilen.get(timeout=self.ZEITLIMIT)
+                art, zeile = self._naechste_zeile()
             except queue.Empty:
                 self.schliessen(hart=True)
+                if self.stop is not None and self.stop.is_set():
+                    raise InterruptedError from None
                 return None, aktuell
             if zeile is None:  # exiftool ist abgestürzt
                 self.schliessen(hart=True)
@@ -288,6 +316,8 @@ def lies_mit_exiftool(pfade: list[Path], stapel: int = 500,
         for i in range(0, len(pfade), stapel):
             try:
                 erg, h = leser.lesen(pfade[i:i + stapel])
+            except InterruptedError:  # angehalten (auch ein OSError)
+                raise
             except OSError:
                 continue  # exiftool lässt sich nicht starten: Rest wird über Pillow gelesen
             ergebnis.update(erg)
@@ -296,6 +326,22 @@ def lies_mit_exiftool(pfade: list[Path], stapel: int = 500,
         if eigener:
             leser.schliessen()
     return ergebnis, haenger
+
+
+def gedrehte_bilder(pfade: list[Path]) -> set[Path] | None:
+    """Bilder, deren Metadaten eine Drehung angeben (Orientation ungleich 1). None: exiftool lief nicht."""
+    erg: set[Path] = set()
+    for i in range(0, len(pfade), 500):
+        try:
+            aus = subprocess.run([shutil.which("exiftool") or "exiftool", "-@", "-"], capture_output=True, timeout=600,
+                                 input="\n".join(["-json", "-n", "-fast", "-charset", "filename=utf8", "-Orientation",
+                                                  *(str(p) for p in pfade[i:i + 500])]).encode("utf-8"),
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            eintraege = json.loads(aus.decode("utf-8", "replace")) if aus.strip() else []
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        erg |= {Path(e.get("SourceFile", "")) for e in eintraege if e.get("Orientation", 1) not in (0, 1)}
+    return erg
 
 
 def _als_liste(wert) -> list[str]:

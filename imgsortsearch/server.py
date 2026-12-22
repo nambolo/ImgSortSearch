@@ -23,7 +23,7 @@ from .version import programm_version
 from .datenbank import Datenbank
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
-from .indexer import Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
+from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
     SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
@@ -187,7 +187,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
-                "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
+                "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
 
     @app.get("/api/version")
     def version():
@@ -775,7 +775,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _nicht_beim_sortieren()
         with z.db.verbindung() as v:
             v.executemany("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, "
-                          "schritt_beschreibung=0, schritt_lang=0, fehler=NULL WHERE id=?", [(i,) for i in ids])
+                          "schritt_beschreibung=0, schritt_lang=0, fehler=NULL, "
+                          # hängen gebliebene Dateien: auch die Metadaten wurden nie gelesen
+                          "mtime=CASE WHEN fehler=? THEN 0 ELSE mtime END WHERE id=?", [(HAENGT, i) for i in ids])
         gestartet = z.indexer.starten()
         return {"vorgemerkt": len(ids), "gestartet": gestartet}
 
