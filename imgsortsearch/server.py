@@ -184,7 +184,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # "fertig", aber noch die (während des Laufs nur alle paar Sekunden gezählten) alten Zahlen
         index = dict(z.indexer.status)
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
-        return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
+        return {"index": index, "einordnet": bool(einordnen_offen), "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not Path(q).is_dir()]}
@@ -209,6 +209,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             _quellen_pruefen(quellen_neu)
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
+        alt_zusatz = set(zusatz_kategorien(z.e.werte))
         werte = z.e.aktualisieren(neu)
         # zuletzt benutzte Art merken, auch wenn die Texterkennung zwischendurch aus war
         ocr_zuletzt = alt_ocr if alt_ocr != "aus" else z.db.meta("ocr_modus") or "text_bilder"
@@ -228,6 +229,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     with z.db.verbindung() as v:
                         v.execute("UPDATE bilder SET kategorie_manuell=NULL WHERE kategorie_manuell=?", (k,))
                     z.db.zusatz_setzen(ids, k, True, zusatz)
+            # Umgekehrt: wird eine Zusatzkategorie (wieder) Hauptkategorie, gilt die Zuordnung von Hand dort weiter,
+            # außer das Bild liegt schon von Hand in einer anderen Hauptkategorie
+            for k in haupt_kategorien(werte):
+                if k in alt_zusatz:
+                    with z.db.verbindung() as v:
+                        ids = [r[0] for r in v.execute(
+                            "SELECT b.id FROM bilder b JOIN bild_zusatz x ON x.bild_id=b.id AND x.kategorie=? AND x.an=1 "
+                            "WHERE b.kategorie_manuell IS NULL", (k,)).fetchall()]
+                        v.executemany("UPDATE bilder SET kategorie_manuell=? WHERE id=?", [(k, i) for i in ids])
+                        v.executemany("DELETE FROM bild_zusatz WHERE bild_id=? AND kategorie=?", [(i, k) for i in ids])
             # Entfernte Kategorie: von Hand dorthin gelegte Bilder blieben sonst in einer Kategorie, die es nicht
             # mehr gibt (links gezählt, im Filter nicht wählbar, beim Sortieren ein eigener Ordner)
             weg = alt_namen - {k["name"] for k in werte["kategorien"]} - {UNKLAR}
@@ -246,7 +257,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not z.m.download.starten(a["modell"]) and modelle.ausfuehrlich_vorhanden(a["modell"]):
                 z._nach_download(a["modell"])
         if any(k in neu for k in ("kategorien", "arbeitszeit", "inhalt", "schwelle", "regeln", "themen")):
-            threading.Thread(target=_einordnen, daemon=True).start()
+            _einordnen_starten()
         return werte
 
     def _namen_pruefen(neu: dict):
@@ -279,6 +290,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             entfernt = bilder_entfernen(z.db, ids)
             _dubletten_ohne(set(ids))
         return {"einstellungen": werte, "entfernt": entfernt}
+
+    einordnen_offen: list[int] = []  # laufende Durchgänge im Hintergrund (die Oberfläche wartet darauf)
+
+    def _einordnen_starten():
+        einordnen_offen.append(1)  # vor der Antwort: gleich danach fragt die Oberfläche den Stand ab
+
+        def lauf():
+            try:
+                _einordnen()
+            finally:
+                einordnen_offen.pop()
+        threading.Thread(target=lauf, daemon=True).start()
 
     def _einordnen():
         try:
@@ -1010,7 +1033,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/personen/{person_id}/gesichter")
     def person_gesichter(person_id: int):
-        return {"gesichter": personen.person_gesichter(z.db, person_id)}
+        n = z.db.eins("SELECT COUNT(*) AS n FROM gesichter WHERE person_id=? AND ignoriert=0", (person_id,))["n"]
+        return {"gesichter": personen.person_gesichter(z.db, person_id), "gesamt": n}
 
     @app.get("/api/personen/{person_id}/typisch")
     def person_typisch(person_id: int, anzahl: int = 8):
@@ -1031,7 +1055,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _regeln_mit_gesichtern_anwenden():
         """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
         if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
-            threading.Thread(target=_einordnen, daemon=True).start()
+            _einordnen_starten()
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):

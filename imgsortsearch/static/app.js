@@ -186,11 +186,19 @@ async function status() {
       ladeFilter().catch(() => {}).then(() => { if (!S.bildSuche) suchen(false, true); });
     }
     S.indexLief = i.laeuft;
+    if (S.einordnetLief && !s.einordnet) {
+      // Neu einordnen fertig (bei vielen Bildern oder neuen Themen dauert das länger): Zahlen und Treffer nachführen
+      if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
+      ladeFilter().catch(() => false).then((weg) => {
+        if (S.bildSuche || weg) filterGeaendert(); else suchen(false, true);  // Auswahl und Nachgeladenes behalten
+      });
+    }
+    S.einordnetLief = !!s.einordnet;
     $("#e-status").innerHTML = statusText(s);
     zeigeAusfuehrlich(s.ausfuehrlich);
   } catch (e) { /* Server startet noch */ }
   // Fenster im Hintergrund oder minimiert: seltener fragen, beim Zurückkommen sofort
-  statusTimer = setTimeout(status, S.indexLief ? 1000 : (document.hidden ? 15000 : 2500));
+  statusTimer = setTimeout(status, S.indexLief || S.einordnetLief ? 1000 : (document.hidden ? 15000 : 2500));
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) status(); });
 
@@ -1043,15 +1051,31 @@ function zeigeThemenStand() {
   const k = $("#themen-speichern");
   k.textContent = themenGeaendert ? "● Speichern & neu einordnen" : "Speichern & neu einordnen";
   k.title = themenGeaendert ? "Es gibt ungespeicherte Änderungen" : "";
+  $("#themen-verwerfen").hidden = !themenGeaendert;
 }
+
+// Versehentlich gelöschtes Thema oder Kategorie zurückholen: zurück zum gespeicherten Stand
+$("#themen-verwerfen").onclick = async () => {
+  try {
+    themenDaten = await api("/api/themen");
+    themenStand++;
+    themenGeaendert = false;
+    zeichneThemen();
+    toast("Änderungen verworfen");
+  } catch (e) { toast(e.message, true); }
+};
 
 function zeichneThemen() {
   const kats = themenDaten.kategorien;
+  // Auswahlfeld oder Haken mit der Tastatur bedient: der Fokus bleibt dort, obwohl alles neu gezeichnet wird
+  const f = document.activeElement, art = f?.closest("#themen-gitter, #kat-liste") && ["kat", "zusatz"].find((a) => a in f.dataset);
+  const fokus = art && `#ansicht-themen [data-${art}="${f.dataset[art]}"]`;
   $("#kat-liste").innerHTML = kats.map((k, i) =>
     `<div class="kat-eintrag ${k.zusatz ? "zusatz" : ""}"><input type="color" value="${esc(k.farbe || FARBEN[i % FARBEN.length])}" data-i="${i}"><span>${esc(k.name)}</span>
       <label class="kat-art" title="Zusatzkategorie: schließt andere Kategorien nicht aus, ein Bild kann mehrere davon haben"><input type="checkbox" data-zusatz="${i}" ${k.zusatz ? "checked" : ""}>zusätzlich</label>
       <button data-weg="${i}" title="Kategorie entfernen">✕</button></div>`).join("");
   $$("#kat-liste input[type=color]").forEach((c) => c.oninput = () => { kats[c.dataset.i].farbe = c.value; themenAenderung(); });
+  $$("#kat-liste input[type=color]").forEach((c) => c.onchange = zeichneThemen);  // Farbränder der Themen unten
   $$("#kat-liste [data-zusatz]").forEach((c) => c.onchange = () => { kats[c.dataset.zusatz].zusatz = c.checked; themenAenderung(); zeichneThemen(); });
   $$("#kat-liste [data-weg]").forEach((b) => b.onclick = async () => {
     const k = kats[+b.dataset.weg], n = (S.katZahlen || {})[k.name] || 0;
@@ -1059,7 +1083,7 @@ function zeichneThemen() {
       const ok = await frage("Kategorie entfernen?",
         `${n.toLocaleString("de")} Bilder sind gerade in <b>${esc(k.name)}</b>. Nach dem Speichern werden sie neu eingeordnet, `
         + `auch die, die du von Hand hierher gelegt hast.`, "Entfernen");
-      if (ok !== true || kats[+b.dataset.weg] !== k) return;
+      if (ok !== true || themenDaten.kategorien !== kats || kats[+b.dataset.weg] !== k) return;
     }
     const [weg] = kats.splice(+b.dataset.weg, 1);
     // Themen, die auf die entfernte Kategorie zeigten, werden wieder reine Schlagwörter (sonst bliebe sie gespeichert)
@@ -1082,6 +1106,7 @@ function zeichneThemen() {
   $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { themenDaten.themen[el.dataset.kat].kategorie = el.value; themenAenderung(); zeichneThemen(); });
   $$(".thema [data-weg]").forEach((el) => el.onclick = () => { themenDaten.themen.splice(+el.dataset.weg, 1); themenAenderung(); zeichneThemen(); });
   zeigeThemenStand();
+  if (fokus) $(fokus)?.focus({ preventScroll: true });
   $$("[data-zeige]").forEach((el) => el.onclick = async () => {
     const t = themenDaten.themen[el.dataset.zeige];
     await ladeFilter().catch(() => {});
@@ -1130,11 +1155,8 @@ $("#themen-speichern").onclick = async () => {
     zeigeThemenStand();
     await ladeGrundlagen();
     toast("Gespeichert. Bilder werden neu eingeordnet …");
-    setTimeout(async () => {
-      if (!themenGeaendert) ladeThemen().catch(() => {});
-      const weg = await ladeFilter().catch(() => false);
-      if (S.bildSuche || weg) filterGeaendert(); else suchen(false, true);  // Auswahl und Nachgeladenes behalten
-    }, 1500);
+    S.einordnetLief = true;  // status() frischt Zahlen und Treffer auf, sobald das Einordnen fertig ist
+    status();
   } catch (e) { toast(e.message, true); }
 };
 
@@ -1146,14 +1168,31 @@ let personenNr = 0;
 let personenZeichnen = false;  // beim Neuzeichnen meldet der Browser halb getippte Namen als „geändert“
 // Person ist in einer anderen aufgegangen: ein Personenfilter in der Suche zieht mit um
 function personUmgezogen(quellen, ziel) { if (quellen.includes(S.person)) S.person = ziel; }
+// Nach dem Tippen eines Namens gleich woandershin geklickt: das Speichern zeichnet die Ansicht neu. Passierte das
+// zwischen Drücken und Loslassen der Maus, ging der Klick verloren. Also mit dem Zeichnen bis zum Loslassen warten.
+let mausGedrueckt = null;
+document.addEventListener("pointerdown", () => {
+  let los;
+  const p = mausGedrueckt = new Promise((ok) => { los = ok; });
+  const ende = () => setTimeout(() => { if (mausGedrueckt === p) mausGedrueckt = null; los(); });  // erst nach dem click
+  ["pointerup", "pointercancel"].forEach((a) => document.addEventListener(a, ende, { once: true }));
+  setTimeout(ende, 2000);  // außerhalb des Fensters losgelassen
+}, true);
 async function ladePersonen() {
   const nr = ++personenNr;
   const r = await api("/api/personen");
+  await mausGedrueckt;
   if (nr !== personenNr) return;
   personenDaten = r.personen;
   ladeVorschlaege().catch(() => {});
   const gefiltert = personenDaten.find((x) => x.id === S.person);
   if (gefiltert) personChip(gefiltert.name);
+  else if (S.person) {
+    // gefilterte Gruppe aufgelöst (alle Gesichter korrigiert, neu gruppiert): sonst bliebe die Suche ohne Grund leer
+    S.person = null;
+    $("#f-person-chip").hidden = true;
+    suchen();
+  }
   // Haken und ein Name, der gerade getippt wird, überstehen das Neuzeichnen
   [...personenWahl].forEach((id) => { if (!personenDaten.some((x) => x.id === id)) personenWahl.delete(id); });
   $("#personen-zusammen").disabled = personenWahl.size < 2;
@@ -1182,12 +1221,14 @@ async function ladePersonen() {
       // Gleicher Name wie eine andere Person: der Server führt beide zusammen. Nicht still tun, erst fragen.
       const norm = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ").toLocaleLowerCase("de");
       const neu = norm(name.value);
+      const bisher = personenDaten.find((x) => x.id === id)?.name || "";
+      if (name.value.trim() === bisher) { name.value = bisher; return; }  // nichts geändert
       const andere = neu && personenDaten.find((x) => x.id !== id && norm(x.name) === neu);
       if (andere) {
         const ok = await frage("Personen zusammenführen?",
           `Es gibt schon eine Person <b>${esc(andere.name)}</b> (${andere.bilder.toLocaleString("de")} Bilder). `
           + `Mit diesem Namen werden beide Gruppen zu einer Person zusammengeführt.`, "Zusammenführen");
-        if (ok !== true) { name.value = personenDaten.find((x) => x.id === id)?.name || ""; return; }
+        if (ok !== true) { name.value = bisher; return; }
       }
       try {
         const r = await api(`/api/personen/${id}/name`, { json: { name: name.value } });
@@ -1199,7 +1240,10 @@ async function ladePersonen() {
     };
     // Wiederhergestellter Entwurf: der Browser kennt ihn nicht als Änderung, also beim Verlassen selbst speichern
     name.onblur = () => { if (name.dataset.entwurf && !personenZeichnen) name.onchange(); };
-    name.onkeydown = (e) => { if (e.key === "Enter" && name.dataset.entwurf) name.onchange(); };
+    name.onkeydown = (e) => {
+      if (e.key === "Enter" && name.dataset.entwurf) name.onchange();
+      if (e.key === "Escape") { name.value = personenDaten.find((x) => x.id === id)?.name || ""; delete name.dataset.entwurf; }
+    };
     if (tippt && tippt.id === id) {
       if (name.value !== tippt.wert) { name.value = tippt.wert; name.dataset.entwurf = "1"; }
       name.focus({ preventScroll: true });
@@ -1224,9 +1268,14 @@ async function ladePersonen() {
 /* Vorschläge: Gruppen, die zu einer Person gehören könnten (je Person auf einmal entscheiden) */
 let vorschlaegeAus = false;
 try { vorschlaegeAus = sessionStorage.getItem("vorschlaegeAus") === "1"; } catch { /* egal */ }
+const pvAb = new Set();  // weggenommene Häkchen („Person:Gruppe“), überstehen das Neuzeichnen nach anderen Änderungen
+const PV = { nr: 0, vergleichNr: 0, a: null, b: null };
 async function ladeVorschlaege() {
+  const nr = ++PV.nr;
   if (vorschlaegeAus) { $("#personen-vorschlaege").hidden = true; return; }
   const r = await api("/api/personen/vorschlaege");
+  await mausGedrueckt;
+  if (nr !== PV.nr || vorschlaegeAus) return;
   $("#personen-vorschlaege").hidden = !r.gruppen.length;
   $("#pv-anzahl").textContent = r.offen ? `noch ${r.offen} Gruppen offen` : "";
   const name = (p) => p.name ? esc(p.name) : "unbenannt";
@@ -1234,11 +1283,15 @@ async function ladeVorschlaege() {
     <div class="pv-person pv-anker"><img src="/api/gesicht/${g.person.titel_gesicht}" alt="" data-p="${g.person.id}">
       <span>${name(g.person)}</span><small>${g.person.bilder} Bilder</small></div>
     <div class="pv-kandidaten">${g.kandidaten.map((k) => `<label class="pv-person pv-kandidat" title="Ähnlichkeit ${Math.round(k.aehnlichkeit * 100)} %">
-      <img src="/api/gesicht/${k.titel_gesicht}" alt="" data-p="${k.id}"><input type="checkbox" checked data-k="${k.id}">
+      <img src="/api/gesicht/${k.titel_gesicht}" alt="" data-p="${k.id}"><input type="checkbox" ${pvAb.has(`${g.person.id}:${k.id}`) ? "" : "checked"} data-k="${k.id}">
       <small>${k.bilder} Bilder</small></label>`).join("")}</div>
     <div class="pv-knoepfe"><button class="knopf" data-ok>Übernehmen</button><button class="knopf leicht" data-keine>Keine davon</button></div></div>`).join("");
   $$("#pv-liste .vorschlag").forEach((el) => {
     const g = r.gruppen[+el.dataset.i];
+    $$("input[data-k]", el).forEach((c) => c.onchange = () => {
+      const paar = `${g.person.id}:${c.dataset.k}`;
+      if (c.checked) pvAb.delete(paar); else pvAb.add(paar);
+    });
     const senden = async (alleNein) => {
       const ja = [], nein = [];
       $$("input[data-k]", el).forEach((c) => ((c.checked && !alleNein) ? ja : nein).push(+c.dataset.k));
@@ -1261,10 +1314,17 @@ async function ladeVorschlaege() {
       };
     });
   });
-  if (r.gruppen.length) vergleichZeigen(r.gruppen[0].person, r.gruppen[0].kandidaten[0]).catch(() => {});
+  if (r.gruppen.length) {  // der gerade gezeigte Vergleich bleibt stehen, solange es ihn noch gibt
+    const g = r.gruppen.find((x) => x.person.id === PV.a && x.kandidaten.some((k) => k.id === PV.b)) || r.gruppen[0];
+    vergleichZeigen(g.person, g.kandidaten.find((k) => k.id === PV.b) || g.kandidaten[0]).catch(() => {});
+  }
 }
 async function vergleichZeigen(a, b) {
+  const nr = ++PV.vergleichNr;
+  PV.a = a.id;
+  PV.b = b.id;
   const [ga, gb] = await Promise.all([api(`/api/personen/${a.id}/typisch`), api(`/api/personen/${b.id}/typisch`)]);
+  if (nr !== PV.vergleichNr) return;  // inzwischen ein anderes Gesicht angeklickt
   const reihe = (liste) => liste.gesichter.map((id) => `<img src="/api/gesicht/${id}" alt="" loading="lazy">`).join("");
   $("#pv-v-a").textContent = `${a.name || "Gruppe"} (${a.bilder} Bilder)`;
   $("#pv-v-b").textContent = `Vorschlag (${b.bilder} Bilder, ${Math.round(b.aehnlichkeit * 100)} % ähnlich)`;
@@ -1280,14 +1340,18 @@ $("#pv-spaeter").onclick = () => {
 
 /* Gesichter einer Person: Fehler finden und korrigieren */
 const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null };
+let personNr = 0;
 async function personOeffnen(id, name, scrollen = true) {
+  const nr = ++personNr;
   const r = await api(`/api/personen/${id}/gesichter`);
+  if (nr !== personNr) return;  // inzwischen eine andere Person geöffnet oder geschlossen
   // dieselbe Person nur aufgefrischt: markierte Gesichter, die noch da sind, bleiben markiert
   const bleibt = PD.id === id && !$("#person-detail").hidden ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
-  Object.assign(PD, { id, name, gesichter: r.gesichter, letzter: null });
+  Object.assign(PD, { id, name, gesichter: r.gesichter, gesamt: r.gesamt, letzter: null });
   PD.wahl.clear();
   bleibt.forEach((g) => PD.wahl.add(g));
-  $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${r.gesichter.length} Gesichter`;
+  $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${r.gesamt.toLocaleString("de")} Gesichter`
+    + (r.gesamt > r.gesichter.length ? ` (die ${r.gesichter.length} unsichersten)` : "");
   $("#pd-gesichter").innerHTML = r.gesichter.map((g, i) => {
     const s = g.aehnlichkeit;
     const klasse = g.fest ? "fest" : s == null ? "" : s < 0.45 ? "unsicher" : "";
@@ -1357,7 +1421,7 @@ $("#pd-ziel").onchange = async (e) => {
   const p = personenDaten.find((x) => x.id === +wert);
   return pdAktion("/api/gesichter/zuweisen", { person: +wert }, `${PD.wahl.size} Gesicht(er) zu ${p ? p.name : "Person"} verschoben`);
 };
-$("#pd-schliessen").onclick = () => { $("#person-detail").hidden = true; };
+$("#pd-schliessen").onclick = () => { personNr++; $("#person-detail").hidden = true; };
 $("#pd-bilder").onclick = () => personFilter(PD.id, PD.name);
 $("#pd-gruppe").onchange = async (e) => {
   const ziel = +e.target.value;
@@ -1366,7 +1430,7 @@ $("#pd-gruppe").onchange = async (e) => {
   const p = personenDaten.find((x) => x.id === ziel);
   const zielName = p && p.name ? p.name : "die andere Gruppe";
   const ok = await frage("Gruppen zusammenführen",
-    `Alle ${PD.gesichter.length} Gesichter von <b>${esc(PD.name || "dieser Gruppe")}</b> kommen zu <b>${esc(zielName)}</b>. Hat nur eine der beiden Gruppen einen Namen, bleibt dieser Name.`,
+    `Alle ${PD.gesamt.toLocaleString("de")} Gesichter von <b>${esc(PD.name || "dieser Gruppe")}</b> kommen zu <b>${esc(zielName)}</b>. Hat nur eine der beiden Gruppen einen Namen, bleibt dieser Name.`,
     "Zusammenführen");
   if (ok !== true) return;
   try {
@@ -2296,7 +2360,7 @@ $("#e-modelle-entfernen").onclick = async () => {
 $("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = (+ev.target.value).toLocaleString("de"); };
 $("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); ladeEinstellungen(); toast("Änderungen verworfen"); };
 // Neuladen oder Schließen mit ungespeicherten Einstellungen: der Browser fragt nach
-window.addEventListener("beforeunload", (ev) => { if (einstGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
+window.addEventListener("beforeunload", (ev) => { if (einstGeaendert || themenGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
 function zeichneQuellen() {
   $("#e-quellen").innerHTML = quellen.length ? quellen.map((q, i) => `<div class="quelle ${(S.quellenFehlen || []).includes(q) ? "fehlt" : ""}"><span>${esc(q)}</span>${(S.quellenFehlen || []).includes(q) ? `<small>nicht gefunden</small>` : ""}<button data-i="${i}" title="Entfernen">✕</button></div>`).join("")
     : `<div class="hinweis">Noch kein Ordner. Füge den Ordner deines Bilder-Backups hinzu.</div>`;
