@@ -24,7 +24,7 @@ from .datenbank import Datenbank
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -203,7 +203,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _namen_pruefen(neu)
         alt_namen = {k["name"] for k in z.e["kategorien"]}
         werte = z.e.aktualisieren(neu)
-        if alt_ocr == "text_bilder" and werte["ocr"]["modus"] == "alle":
+        # zuletzt benutzte Art merken, auch wenn die Texterkennung zwischendurch aus war
+        ocr_zuletzt = alt_ocr if alt_ocr != "aus" else z.db.meta("ocr_modus") or "text_bilder"
+        if werte["ocr"]["modus"] != alt_ocr:
+            z.db.meta_setzen("ocr_modus", ocr_zuletzt)
+        if alt_ocr != "alle" and ocr_zuletzt == "text_bilder" and werte["ocr"]["modus"] == "alle":
             # Bisher wurde nur bei Bildern mit Text gelesen. Die übrigen sind schon "erledigt" und kämen
             # sonst nie dran: Texterkennung für Bilder ohne erkannten Text neu einplanen.
             with z.db.verbindung() as v:
@@ -526,7 +530,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         from .datenbank import normalisiere
         uebrig = rest.split()
         name_woerter = []
-        for w in normalisiere(q).split():
+        # Satzzeichen wie in namen_treffer abtrennen: sonst galt bei "Anna, Strand!" der Rest als Teil des Namens
+        for w in filter(None, (w.strip(SATZZEICHEN) for w in normalisiere(q).split())):
             if w in uebrig:
                 uebrig.remove(w)
             else:
@@ -565,10 +570,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ordnung = np.argsort(-sims)
         return {int(ids[i]): float(sims[i]) for i in ordnung if sims[i] >= schwelle}
 
+    # Suchen mit Bild ohne "async": sie laufen dann in einem eigenen Thread. In der Ereignisschleife stand während
+    # des Rechnens (beim ersten Mal: Laden des Modells) die ganze Oberfläche.
     @app.post("/api/suche-mit-bild")
-    async def suche_mit_bild(datei: UploadFile = File(...), kategorie: str = "", jahr: str = "", kamera: str = "",
+    def suche_mit_bild(datei: UploadFile = File(...), kategorie: str = "", jahr: str = "", kamera: str = "",
                              thema: str = "", ort: str = "", bereich: str = "", sortierung: str = "relevanz"):
-        img = _upload_bild(await datei.read())
+        img = _upload_bild(datei.file.read())
         clip = z.m.clip()
         if clip is None:
             raise HTTPException(503, "Bildmodell nicht verfügbar")
@@ -714,15 +721,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(404)
         cache = daten_ordner() / "gesichter" / f"{gesicht_id}.jpg"
         if not cache.exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
+            try:
+                img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
+            except Exception:
+                raise HTTPException(404, "Bild nicht lesbar")
             w, h = img.size
             rand = 0.25
             x0, y0 = (g["x"] - g["w"] * rand) * w, (g["y"] - g["h"] * rand) * h
             x1, y1 = (g["x"] + g["w"] * (1 + rand)) * w, (g["y"] + g["h"] * (1 + rand)) * h
             ausschnitt = img.crop((max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))))
             ausschnitt.thumbnail((200, 200))
-            ausschnitt.save(cache, "JPEG", quality=85)
+            jpeg_speichern(cache, ausschnitt, quality=85)
         return _bild_antwort(cache, request)
 
     @app.post("/api/bilder/zusatz")
@@ -1026,10 +1035,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/personensuche")
-    async def personensuche(datei: UploadFile = File(...), gesicht: int = 0, kategorie: str = "", jahr: str = "",
-                            kamera: str = "", thema: str = "", ort: str = "", bereich: str = "",
-                            sortierung: str = "relevanz"):
-        img = _upload_bild(await datei.read())
+    def personensuche(datei: UploadFile = File(...), gesicht: int = 0, kategorie: str = "", jahr: str = "",
+                      kamera: str = "", thema: str = "", ort: str = "", bereich: str = "",
+                      sortierung: str = "relevanz"):
+        img = _upload_bild(datei.file.read())
         modell = z.m.gesichter()
         if modell is None:
             raise HTTPException(503, f"Gesichtserkennung nicht verfügbar: {z.m.fehler.get('gesichter')}")
@@ -1070,10 +1079,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return sorted(zeilen, key=lambda r: -rang[r["id"]])
 
     def _upload_bild(daten: bytes) -> Image.Image:
-        from PIL import ImageOps
         try:
             img = Image.open(io.BytesIO(daten))
-            img = ImageOps.exif_transpose(img).convert("RGB")
+            img = modelle.richtig_drehen(img).convert("RGB")
             img.thumbnail((2000, 2000))
             return img
         except Exception:
