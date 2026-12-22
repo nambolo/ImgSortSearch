@@ -121,6 +121,13 @@ def _als_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
+def voruebergehend(ex: BaseException) -> bool:
+    """Liegt der Fehler nicht am Bild? Datei gesperrt, Arbeitsspeicher voll oder ein Fehler des Laufwerks
+    (Netzwerk weg, OneDrive nicht bereit: solche Fehler haben eine Nummer). Meldungen von Pillow über
+    abgeschnittene oder unbekannte Bilder sind auch OSError, aber ohne Nummer."""
+    return isinstance(ex, (PermissionError, MemoryError)) or (isinstance(ex, OSError) and ex.errno is not None)
+
+
 def richtig_drehen(img: Image.Image) -> Image.Image:
     """Nach der EXIF-Angabe drehen. Unlesbare EXIF-Daten (kommen bei PNG und WebP vor) machen das Bild selbst
     nicht kaputt: dann bleibt es, wie es ist."""
@@ -130,6 +137,26 @@ def richtig_drehen(img: Image.Image) -> Image.Image:
         raise
     except Exception as e:
         log.info("EXIF-Drehung nicht lesbar: %s", e)
+        return img
+
+
+def _vorschau_drehen(img: Image.Image, pfad: Path, exiftool: str) -> Image.Image:
+    """Eingebettete Vorschauen (RAW) haben meist keine eigene Angabe zur Drehung, sie steht nur in der Datei selbst.
+    Ohne sie lagen hochkant aufgenommene Bilder quer, und die Gesichtserkennung fand darin nichts."""
+    try:
+        if img.getexif().get(274):
+            return img  # eigene Angabe: die wertet richtig_drehen aus
+        wert = subprocess.run([exiftool, "-s3", "-n", "-Orientation", str(pfad)], capture_output=True, timeout=60,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.split()
+        drehung = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+                   4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+                   6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
+                   8: Image.Transpose.ROTATE_90}.get(int(wert[0]) if wert else 1)
+        return img.transpose(drehung) if drehung is not None else img
+    except MemoryError:
+        raise
+    except Exception as e:
+        log.info("Drehung von %s nicht lesbar: %s", pfad.name, e)
         return img
 
 
@@ -149,11 +176,11 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                 if f < 1:
                     img.draft("RGB", (max(1, int(w * f)), max(1, int(h * f))))
             img.load()
-        except (PermissionError, MemoryError):
-            # Datei gerade gesperrt oder Arbeitsspeicher voll: das Bild ist nicht kaputt. Nicht auf das winzige
-            # eingebettete Vorschaubild ausweichen, der Aufrufer versucht es später noch einmal
-            raise
-        except Exception:
+        except Exception as ex:
+            if voruebergehend(ex):
+                # Datei gerade gesperrt, Laufwerk hakt oder Arbeitsspeicher voll: das Bild ist nicht kaputt. Nicht
+                # auf das winzige eingebettete Vorschaubild ausweichen, der Aufrufer versucht es später noch einmal
+                raise
             img = None
     if img is None:
         exiftool = shutil.which("exiftool")
@@ -166,11 +193,18 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
             except subprocess.TimeoutExpired:
                 daten = b""  # hängende Datei darf den Indexlauf nicht blockieren
             if daten:
-                img = Image.open(io.BytesIO(daten))
-                img.load()
+                try:
+                    img = Image.open(io.BytesIO(daten))
+                    img.load()
+                except MemoryError:
+                    raise
+                except Exception:  # diese Vorschau ist unbrauchbar: die nächste versuchen
+                    img = None
+                    continue
                 break
         else:
             raise ValueError(f"Keine Vorschau in {pfad.name}")
+        img = _vorschau_drehen(img, pfad, exiftool)
     img = richtig_drehen(img)
     if img.mode != "RGB":
         img = _als_rgb(img)
@@ -540,7 +574,14 @@ class ClipModell(_GeraetMitRueckfall):
 
     def bilder(self, bilder: list) -> np.ndarray:
         """Bildvektoren. Statt PIL-Bildern gehen auch schon vorbereitete Tensoren (siehe ``vorbereiten``)."""
-        return self._mit_rueckfall(lambda: self._bilder(bilder))
+        return self._mit_rueckfall(lambda: self._geprueft(self._bilder(bilder)))
+
+    def _geprueft(self, vek: np.ndarray) -> np.ndarray:
+        """Manche Grafiktreiber rechnen still falsch (NaN). Solche Vektoren landeten im Index und machten das Bild
+        für Suche und Einordnen unsichtbar. Als Fehler melden, dann rechnet der Prozessor weiter."""
+        if str(self.geraet) != "cpu" and not np.isfinite(vek).all():
+            raise RuntimeError("ungültige Ergebnisse (NaN)")
+        return vek
 
     def vorbereiten(self, bild: Image.Image):
         """Bild auf 224x224 bringen und normieren (Prozessor). Läuft beim Indexlauf schon in den Lade-Threads,
@@ -1142,8 +1183,8 @@ class ModellDownload:
             raise ValueError(f"Unbekanntes Modell: {modell}")
         with self._lock:
             if self._thread and self._thread.is_alive():
-                if self.status.get("modell") == modell:
-                    return False
+                if self.status.get("modell") == modell and not self._stop.is_set():
+                    return False  # läuft schon (und wurde nicht gerade abgebrochen)
                 # anderes Modell gewählt: den laufenden Download anhalten (der Teil bleibt und wird
                 # später fortgesetzt) und das neu gewählte laden, sonst käme es nie an
                 self._stop.set()
