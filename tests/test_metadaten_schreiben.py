@@ -248,12 +248,13 @@ def test_server_metadaten_schutz(client, zustand, heim):
     w = client.post(f"/api/bild/{r['id']}/metadaten", json={"aenderungen": [{"schluessel": "IFD0:Model", "wert": "Y"}]})
     assert w.status_code == 400 and "Sicherung" in w.json()["detail"]
     assert fremd.read_bytes() == b"fremd" and sha(p) == vorher
-    # Werte mit Zeilenumbruch landen in einer Zeile (keine eingeschleusten Argumente)
+    # Werte mit Zeilenumbruch bleiben ein einziger Wert (keine eingeschleusten Argumente)
     fremd.unlink()
     w = client.post(f"/api/bild/{r['id']}/metadaten",
                     json={"aenderungen": [{"schluessel": "XMP-dc:Title", "wert": "a\n-o\nb"}]})
     assert w.status_code == 200
-    assert {f["schluessel"]: f["wert"] for f in w.json()["felder"]}["XMP-dc:Title"] == "a -o b"
+    assert {f["schluessel"]: f["wert"] for f in w.json()["felder"]}["XMP-dc:Title"] == "a\n-o\nb"
+    assert not (p.parent / "b").exists()
 
 
 @braucht_exiftool
