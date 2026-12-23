@@ -437,14 +437,16 @@ class Datenbank:
             with self.verbindung() as v:
                 v.executemany("UPDATE bilder SET suchtext=? WHERE id=?", updates)
 
-    def zuruecksetzen(self) -> int:
-        """Alle Bilder, Gesichter und Personen löschen. Protokolle (für Rückgängig) bleiben."""
+    def zuruecksetzen(self, merken: dict[str, str] | None = None) -> int:
+        """Alle Bilder, Gesichter und Personen löschen. Protokolle (für Rückgängig) bleiben.
+        ``merken``: Werte für meta, die im selben Zug gespeichert werden."""
         n = self.eins("SELECT COUNT(*) FROM bilder")[0]
         with self.verbindung() as v:
             for tabelle in ("personen_verschieden", "gesicht_abgelehnt", "bild_zusatz", "gesichter", "personen", "bilder"):
                 v.execute(f"DELETE FROM {tabelle}")
             v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand', 'daten_ordner', "
                       "'nummer_personen', 'nummer_gesichter', 'nummer_bilder')")
+            v.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", (merken or {}).items())
         self.clip_vergessen()
         with self.schreib_lock:
             con = self._con()

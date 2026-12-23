@@ -29,7 +29,7 @@ from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
     bekannte_themen, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, \
     vorschau_pfad, vorschau_stand
-from .sicherung import WIEDERHERGESTELLT, index_oeffnen
+from .sicherung import OFFEN, WIEDERHERGESTELLT, einsortierte_merken, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -1641,7 +1641,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 raise HTTPException(409, z.dateien_sperre() or "Bitte kurz warten.")
             try:
                 with z.db.einordnen_lock:
-                    n = z.db.zuruecksetzen()
+                    n = z.db.zuruecksetzen({OFFEN: einsortierte_merken(z.db, daten_ordner(), z.e)})
                 for ordner in ("vorschau", "gesichter"):
                     shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
                 vorschau_stand.weiter()

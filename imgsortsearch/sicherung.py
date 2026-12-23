@@ -108,7 +108,7 @@ class Sicherung:
                 con.execute("CREATE TABLE gesicht_abgelehnt AS SELECT * FROM q.gesicht_abgelehnt")
                 con.execute("CREATE TABLE protokolle AS SELECT * FROM q.protokolle")
                 con.execute("CREATE TABLE meta AS SELECT * FROM q.meta WHERE schluessel IN "
-                            "('daten_ordner', 'nummer_personen', 'nummer_gesichter', 'nummer_bilder')")
+                            "('daten_ordner', 'nummer_personen', 'nummer_gesichter', 'nummer_bilder', 'einsortiert_offen')")
                 if con.execute("SELECT 1 FROM q.sqlite_master WHERE name='dateipruefung'").fetchone():
                     con.execute("CREATE TABLE dateipruefung AS SELECT * FROM q.dateipruefung WHERE befund='ok_manuell'")
                 else:
@@ -340,14 +340,11 @@ def _laeufe_nachtragen(db: Datenbank, ordner: Path, seit: str) -> None:
         log.info("%d Läufe seit der letzten Sicherung aus den Protokollen nachgetragen", len(neu))
 
 
-def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
-    """Bilder, die seit der Sicherung sortiert (verschoben) oder zurückgeholt wurden, stehen in ihr noch unter dem alten
-    Pfad. Der nächste Indexlauf hielt sie für gelöscht: Kategorien von Hand und Personen gingen verloren. Fehlt ein
-    verschobenes Bild ganz (Sicherung von einer früheren Programmversion oder von davor), eintragen: im Zielordner nähme es
-    kein Indexlauf auf."""
-    from .metadata import BILD_ENDUNGEN
+def _bewegungen(ordner: Path) -> list[tuple]:
+    """Was das Sortieren laut Protokollen verschoben und kopiert hat, der Reihe nach: (Zeit, Datei, Zeile, Art, schon
+    zurückgenommen, von, nach). Der Merker für Zurückgenommenes fehlt, wenn ein Lauf ganz zurückgenommen ist."""
     from .sortieren import _schon_zurueck, protokoll_zeilen  # erst hier: lädt vieles nach
-    vor, zurueck = [], []  # (Zeit, Reihenfolge, von, nach)
+    erg = []
     for datei in ordner.glob("*.jsonl"):
         if datei.name.startswith(("dubletten-", "kaputt-", "gerettet-")):  # Aussortiertes gehört nicht in den Index
             continue
@@ -357,37 +354,108 @@ def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
             continue
         erledigt = _schon_zurueck(datei)
         for n, zeile in enumerate(zeilen):
-            if '"verschoben"' not in zeile:
+            if '"verschoben"' not in zeile and '"kopie"' not in zeile:
                 continue
             try:
                 e = json.loads(zeile)
             except ValueError:
                 continue
-            if e.get("op") != "verschoben" or not e.get("quelle") or not e.get("ziel"):
-                continue
-            zeit = str(e.get("zeit") or "")
-            vor.append((zeit, datei.name, n, e["quelle"], e["ziel"]))
-            if n in erledigt:
-                zurueck.append((zeit, datei.name, n, e["ziel"], e["quelle"]))
-    if not vor and not zurueck:
+            if e.get("op") in ("verschoben", "kopie") and e.get("quelle") and e.get("ziel"):
+                erg.append((str(e.get("zeit") or ""), datei.name, n, e["op"], n in erledigt, e["quelle"], e["ziel"]))
+    return sorted(erg)
+
+
+def _einsortiert(bewegungen: list[tuple]) -> dict[str, str]:
+    """Bild, das das Sortieren an seinen Platz verschoben hat -> wo es ursprünglich lag. Es zählt, was zuletzt an den Platz
+    kam: nach Verschieben, Rückgängig und Kopieren liegt dort eine Kopie, und das Original steht schon im Index. Ob die
+    Datei noch da ist, muss der Aufrufer prüfen."""
+    from .metadata import BILD_ENDUNGEN
+    herkunft: dict[str, str] = {}
+    for *_, op, zurueck, von, nach in bewegungen:
+        if op == "verschoben" and not zurueck and os.path.splitext(nach)[1].lower() in BILD_ENDUNGEN:
+            herkunft[nach] = herkunft.get(von, von)
+        else:
+            herkunft.pop(nach, None)
+    return herkunft
+
+
+OFFEN = "einsortiert_offen"  # Schlüssel in meta: einsortierte Bilder, die nach "Index zurücksetzen" noch einzutragen sind
+
+
+def _unter(pfad: str, ordner: list[str]) -> bool:
+    return os.path.normcase(pfad).startswith(tuple(os.path.normcase(o).rstrip("\\/") + t for o in ordner for t in (os.sep, "/")))
+
+
+def einsortierte_merken(db: Datenbank, ordner: Path, einstellungen) -> str:
+    """Vor "Index zurücksetzen": Im Zielordner nimmt der Indexlauf nichts Unbekanntes auf. Die dorthin verschobenen Bilder
+    fehlten danach für immer in der Suche. Liefert den Wert für ``OFFEN``."""
+    ziel = Sicherung(ordner, einstellungen)._ordner()[1]
+    offen = json.loads(db.meta(OFFEN) or "{}")  # zweimal zurückgesetzt, ohne Indexlauf dazwischen
+    offen.update(_einsortiert(_bewegungen(Path(ordner) / "protokolle")))
+    if ziel:  # auch, was im Zielordner von Hand umbenannt wurde
+        for r in db.abfrage("SELECT pfad FROM bilder"):
+            if _unter(r["pfad"], [ziel]):
+                offen.setdefault(r["pfad"], "")
+    return json.dumps(offen, ensure_ascii=False)
+
+
+def einsortierte_eintragen(db: Datenbank, einstellungen) -> None:
+    """Beim ersten Indexlauf nach "Index zurücksetzen": die gemerkten Bilder eintragen, eingelesen werden sie im selben Lauf.
+    Nur, was im jetzigen Zielordner liegt oder aus einem der jetzigen Bilder-Ordner stammt: wer mit anderen Ordnern neu
+    anfängt, will die alten Bilder nicht sehen. Nicht Erreichbares (Platte nicht angeschlossen) bleibt gemerkt."""
+    offen = json.loads(db.meta(OFFEN) or "{}")
+    if not offen:
         return
+    quellen, ziel = Sicherung(Path(), einstellungen)._ordner()
+    da = [pfad for pfad, von in offen.items()
+          if (_unter(pfad, [ziel] if ziel else []) or _unter(von, quellen)) and os.path.isfile(pfad)]
+    if not da:
+        return
+    bekannt = {os.path.normcase(r["pfad"]) for r in db.abfrage("SELECT pfad FROM bilder")}
+    neu = list({k: p for p in da if (k := os.path.normcase(p)) not in bekannt}.values())
+    for p in da:
+        del offen[p]
+    with db.verbindung() as v:
+        nummer = neue_nummern(v, "bilder", len(neu))
+        v.executemany("INSERT OR IGNORE INTO bilder (id, pfad, fehler) VALUES (?,?,?)",
+                      [(i, pfad, WIEDERHERGESTELLT) for i, pfad in enumerate(neu, nummer)])
+        v.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (OFFEN, json.dumps(offen, ensure_ascii=False)))
+    log.info("%d einsortierte Bilder nach dem Zurücksetzen wieder eingetragen", len(neu))
+
+
+def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
+    """Bilder, die seit der Sicherung sortiert (verschoben) oder zurückgeholt wurden, stehen in ihr noch unter dem alten
+    Pfad. Der nächste Indexlauf hielt sie für gelöscht: Kategorien von Hand und Personen gingen verloren. Fehlt ein
+    verschobenes Bild ganz (Sicherung von einer früheren Programmversion oder von davor), eintragen: im Zielordner nähme es
+    kein Indexlauf auf."""
+    bewegungen = _bewegungen(ordner)
+    if not bewegungen:
+        return
+    verschoben = [b for b in bewegungen if b[3] == "verschoben"]
     alt = {r["id"]: r["pfad"] for r in db.abfrage("SELECT id, pfad FROM bilder")}
     wo = {pfad: i for i, pfad in alt.items()}
-    vor.sort()
-    ziele = {nach for *_, nach in vor if os.path.splitext(nach)[1].lower() in BILD_ENDUNGEN}
-    einsortiert: set[str] = set()
-    for zeit, *_, von, nach in vor:
-        if zeit >= seit and von in wo and nach not in wo:
-            wo[nach] = wo.pop(von)
-        einsortiert.discard(von)
-        einsortiert.add(nach)
-    for *_, von, nach in sorted(zurueck, reverse=True):
-        if von in wo and nach not in wo:
-            wo[nach] = wo.pop(von)
-        if von in einsortiert:
-            einsortiert.discard(von)
-            einsortiert.add(nach)
-    neu = [(pfad, i) for pfad, i in wo.items() if pfad != alt[i] and os.path.isfile(pfad) and not os.path.isfile(alt[i])]
+    # vor der Sicherung verschoben und seither zurückgenommen: wieder am alten Platz, bevor es danach weiterging
+    for zeit, _, _, _, zurueck, von, nach in reversed(verschoben):
+        if zurueck and zeit <= seit and nach in wo and von not in wo:
+            wo[von] = wo.pop(nach)
+    platz = {i: pfad for pfad, i in wo.items()}
+    vorher: dict[str, int] = {}  # Platz -> welches Bild dort zuletzt lag
+    for zeit, _, _, _, zurueck, von, nach in verschoben:
+        if zeit < seit or zurueck or nach in wo:
+            continue
+        # Nicht (mehr) dort, aber von dort verschoben und am neuen Platz nicht zu finden: der Lauf wurde ganz
+        # zurückgenommen, dann merkt sich das niemand
+        i = wo.get(von, vorher.get(von))
+        if i is None or (platz[i] != von and os.path.isfile(platz[i])):
+            continue
+        del wo[platz[i]]
+        wo[nach] = vorher[von] = i
+        platz[i] = nach
+    # Liegt auch am alten Platz (wieder) eine Datei, zählt das Protokoll: wurde das Bild wirklich hierher verschoben, ist
+    # die andere eine Kopie
+    einsortiert = _einsortiert(bewegungen)
+    neu = [(pfad, i) for pfad, i in wo.items() if pfad != alt[i] and os.path.isfile(pfad)
+           and (pfad in einsortiert or not os.path.isfile(alt[i]))]
     if neu:
         belegt = set(alt.values()) - {alt[i] for _, i in neu}
         neu = [(pfad, i) for pfad, i in neu if pfad not in belegt]
@@ -395,7 +463,7 @@ def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
             v.executemany("UPDATE bilder SET pfad=? WHERE id=?", neu)
         log.info("%d seit der Sicherung verschobene Bilder unter ihrem neuen Pfad eingetragen", len(neu))
     # nur, was noch an einem Platz liegt, an den das Programm es gelegt hat: den Rest findet der Indexlauf selbst
-    fehlend = sorted(p for p in (einsortiert & ziele) - set(wo) if os.path.isfile(p))
+    fehlend = sorted(p for p in set(einsortiert) - set(wo) if os.path.isfile(p))
     if fehlend:
         with db.verbindung() as v:
             nummer = neue_nummern(v, "bilder", len(fehlend))

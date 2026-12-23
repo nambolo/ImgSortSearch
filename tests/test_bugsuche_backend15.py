@@ -12,9 +12,9 @@ from imgsortsearch.server import Zustand, erstelle_app
 KOPF = {"x-imgsortsearch": "1"}
 
 
-def _sortieren(z, ziel, modus="verschieben"):
+def _sortieren(z, ziel, modus="verschieben", tags="keine"):
     c = TestClient(erstelle_app(z), headers=KOPF)
-    r = c.post("/api/sortieren/ausfuehren", json={"einstellungen": {"ziel": str(ziel), "modus": modus, "tags": "keine"}})
+    r = c.post("/api/sortieren/ausfuehren", json={"einstellungen": {"ziel": str(ziel), "modus": modus, "tags": tags}})
     assert r.status_code == 200, r.text
     for _ in range(400):
         if not z.sortier_status["laeuft"]:
