@@ -866,6 +866,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         Indexlauf merkt davon nichts."""
         alt = vorschau_pfad(bild_id)
         if not alt.exists():
+            z.indexer.gedreht(bild_id)  # wird womöglich gerade zum ersten Mal analysiert
             return
         img = modelle.bild_laden(p, max_kante=800)
         with Image.open(alt) as v:
@@ -877,6 +878,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         with z.db.verbindung() as v:
             v.execute("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, schritt_beschreibung=0, "
                       "schritt_lang=0 WHERE id=?", (bild_id,))
+        z.indexer.gedreht(bild_id)
 
     def _bild_antwort(p: Path, request: Request):
         """Zwischengespeichertes Bild mit ETag; der Browser fragt jedes Mal kurz nach (no-cache)."""

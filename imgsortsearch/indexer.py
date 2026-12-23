@@ -478,6 +478,8 @@ class Indexer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
+        self._gedreht: set[int] = set()  # siehe gedreht()
+        self._gedreht_lock = threading.Lock()
         self._zuletzt_aktiv: set[str] = set()
         self._gesicht_fehler, self._besch_fehler, self._ocr_fehler = FehlerFolge(5), FehlerFolge(3), FehlerFolge(5)
         self._fehlt: set[int] = set()
@@ -512,6 +514,21 @@ class Indexer:
 
     def stoppen(self) -> None:
         self._stop.set()
+
+    def gedreht(self, bild_id: int) -> None:
+        """Ausrichtung im Metadaten-Editor geändert, während ein Lauf arbeitet: hatte er das Bild schon geladen, schrieb
+        er danach Gesichter, Vorschau und Text der alten Ausrichtung und hakte es ab. Nach dem Durchgang noch einmal."""
+        if self.status["laeuft"]:
+            with self._gedreht_lock:
+                self._gedreht.add(bild_id)
+
+    def _gedrehte_zuruecksetzen(self) -> None:
+        with self._gedreht_lock:
+            ids, self._gedreht = self._gedreht, set()
+        if ids:
+            with self.db.verbindung() as v:
+                v.executemany("UPDATE bilder SET schritt_clip=0, schritt_gesichter=0, schritt_ocr=0, "
+                              "schritt_beschreibung=0, schritt_lang=0 WHERE id=?", [(i,) for i in ids])
 
     def _setze(self, **kw):
         self.status.update(kw)
@@ -558,6 +575,10 @@ class Indexer:
             self.status["fehler"].append(traceback.format_exc(limit=3))
         finally:
             self._setze(laeuft=False)
+            try:
+                self._gedrehte_zuruecksetzen()  # abgebrochen: beim nächsten Lauf
+            except Exception:
+                log.exception("Gedrehte Bilder nicht vorgemerkt")
 
     def _durchgaenge(self, schritte, einlesen: bool) -> None:
         for runde in range(5):
@@ -586,16 +607,19 @@ class Indexer:
     def _durchgang(self, schritte):
         if not self._stop.is_set():
             self.analysieren(schritte)
+            self._gedrehte_zuruecksetzen()
         # währenddessen zum Neu-Analysieren vorgemerkte Bilder noch vor den langsamen Beschreibungen
         for _ in range(3):
             if self._stop.is_set() or not self._offen_ohne_fehlende(self._zuletzt_aktiv or None):
                 break
             self.analysieren(schritte)
+            self._gedrehte_zuruecksetzen()
         self._rest = self._offen_ids()  # daran scheitert ein Modell: nicht in jedem Durchgang wieder versuchen
         if not self._stop.is_set():
             self.satzvektoren_nachtragen()
         if not self._stop.is_set() and self.e["beschreibung"]["ausfuehrlich"]["aktiv"]:
             self.ausfuehrlich_beschreiben()
+            self._gedrehte_zuruecksetzen()
 
     def _offen_ids(self) -> set[int]:
         return {z["id"] for z in self._offen_ohne_fehlende(self._zuletzt_aktiv or None)}
@@ -790,22 +814,23 @@ class Indexer:
         """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit
         demselben Namen, derselben Größe und Änderungszeit. Den Pfad im Index anpassen, statt das Bild auszutragen
         (Personen und von Hand gesetzte Kategorien gingen verloren, und alles würde neu analysiert).
-        Nur eindeutige Paare: zuerst mit gleichem Namen des Ordners, dann allein nach der Datei.
+        Nur eindeutige Paare: zuerst mit gleichem Namen des Ordners, dann allein nach der Datei, zuletzt mit bis zu
+        2 Sekunden Abstand (USB-Platten und Speicherkarten mit FAT32 runden die Änderungszeit beim Verschieben dorthin).
         ``bekannt`` wird angepasst; liefert die Bildnummern."""
-        def schluessel(pfad: str, groesse, mtime, mit_ordner: bool):
+        def schluessel(pfad: str, groesse, mtime, mit_ordner: bool, genau: bool):
             p = Path(pfad)
-            return (p.name.lower(), p.parent.name.lower() if mit_ordner else "", groesse, int(mtime))
+            return (p.name.lower(), p.parent.name.lower() if mit_ordner else "", groesse, int(mtime) if genau else 0)
 
         alt = {pfad: (g, m) for pfad, (i, g, m) in bekannt.items() if i in weg and g and m}
         neu = {str(p): (g, m) for p, g, m in gefunden if str(p) not in bekannt} if alt else {}
         paare: list[tuple[str, str]] = []
-        for mit_ordner in (True, False):
+        for mit_ordner, genau in ((True, True), (False, True), (True, False), (False, False)):
             gruppen: dict[tuple, tuple[list, list]] = {}
             for seite, dateien in enumerate((alt, neu)):
                 for pfad, (g, m) in dateien.items():
-                    gruppen.setdefault(schluessel(pfad, g, m, mit_ordner), ([], []))[seite].append(pfad)
+                    gruppen.setdefault(schluessel(pfad, g, m, mit_ordner, genau), ([], []))[seite].append(pfad)
             for a, n in gruppen.values():
-                if len(a) == 1 and len(n) == 1:
+                if len(a) == 1 and len(n) == 1 and (genau or abs(alt[a[0]][1] - neu[n[0]][1]) <= 2.01):
                     paare.append((a[0], n[0]))
                     del alt[a[0]], neu[n[0]]
         if not paare:

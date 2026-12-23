@@ -515,7 +515,8 @@ def _aus_exiftool(info: BildInfo, d: dict) -> None:
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and _gps_gueltig(lat, lon):
         info.gps_lat, info.gps_lon = float(lat), float(lon)
     info.breite, info.hoehe = _pixel(d.get("ImageWidth")), _pixel(d.get("ImageHeight"))
-    info.schlagwoerter = sorted({umlaute_retten(w) for w in _als_liste(d.get("Subject")) + _als_liste(d.get("Keywords"))})
+    info.schlagwoerter = sorted({umlaute_retten(w.strip()) for w in _als_liste(d.get("Subject")) + _als_liste(d.get("Keywords"))
+                                  if w.strip()})
 
 
 # ---------------------------------------------------------------- Pillow
