@@ -83,6 +83,9 @@ function karteAnlegen() {
   const beiEingabe = (fn) => (e) => { if (e.originalEvent.key === "Enter") fn(e); };
   K.gruppe.on("clusterclick", gruppeZeigen).on("clusterkeypress", beiEingabe(gruppeZeigen));
   K.gruppe.on("click", fotoZeigen).on("keypress", beiEingabe(fotoZeigen));
+  // Während die Gruppen beim Zoomen gleiten, übergeht markercluster jedes „moveend“. Springt die Karte genau dann über
+  // die Datumsgrenze zurück (zurueckZurMitte), blieben die Fotos bis zur nächsten Bewegung unsichtbar.
+  K.gruppe.on("animationend", () => { if (!K.gruppe._inZoomAnimation) K.gruppe._moveEnd(); });
   K.gruppe.addTo(K.karte);
   K.karte.on("moveend", () => { if (!zurueckZurMitte()) kopienWechseln(); });
   // Die Fläche ändert sich auch ohne Fenstergröße (Hinweisleiste über den Ansichten geht auf oder zu):
@@ -244,9 +247,18 @@ async function ladePunkte(anpassen) {
     const h = $("#k-hinweis");
     const oben = h.hidden ? 40 : h.offsetTop + h.offsetHeight + 30;
     // nicht K.gruppe.getBounds(): viele Fotos kommen nach und nach in die Gruppe, sie ist hier noch leer
-    K.karte.fitBounds(L.latLngBounds(neu.map((m) => m.getLatLng())), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
+    K.karte.fitBounds(fotoGrenzen(neu), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
   }
   return true;
+}
+
+// Fotos beiderseits der Datumsgrenze (Fidschi, Neuseeland und Samoa): das kleinste Rechteck reicht über sie hinweg.
+// Sonst war die ganze Welt zu sehen, mit den Fotos ganz links und ganz rechts am Rand.
+function fotoGrenzen(marker) {
+  const orte = marker.map((m) => m.getLatLng()), grenzen = L.latLngBounds(orte);
+  if (grenzen.getEast() - grenzen.getWest() <= 180) return grenzen;
+  const ueber = L.latLngBounds(orte.map((p) => L.latLng(p.lat, p.lng < 0 ? p.lng + 360 : p.lng)));
+  return ueber.getEast() - ueber.getWest() <= 180 ? ueber : grenzen;
 }
 
 // Inzwischen aussortierte Fotos aus der offenen Leiste nehmen (und neue im gewählten Rechteck zeigen)
@@ -415,6 +427,8 @@ function bereichAuswahl() {
     $("#k-bereich").classList.remove("aktiv");
     $("#landkarte").classList.remove("auswahl");
     K.karte.dragging.enable();
+    // erst nach dem zweiten Klick eines Doppelklicks: der erste beendet den Modus, der zweite zoomte sonst die Karte
+    setTimeout(() => { if (!K.auswahlModus) K.karte.doubleClickZoom.enable(); }, 600);
     setTimeout(zurueckZurMitte);  // im Bereichsmodus aufgeschoben
   };
   K.auswahlEnde = ende;
@@ -424,6 +438,7 @@ function bereichAuswahl() {
     $("#k-bereich").classList.add("aktiv");
     $("#landkarte").classList.add("auswahl");
     K.karte.dragging.disable();
+    K.karte.doubleClickZoom.disable();
     toast("Mit gedrückter Maustaste ein Rechteck aufziehen");
   };
   const abschliessen = (e) => {
@@ -464,13 +479,17 @@ function bereichAuswahl() {
 /* ------------------------------------------------------------ kleine Karte beim Bild */
 
 let miniKarte = null, miniKacheln = null;
+let miniSicht = null;  // Ausschnitt der kleinen Karte: bleibt, wenn dasselbe Bild neu gezeichnet wird (z. B. neue Kategorie)
 window.miniKarteZeigen = (el, lat, lon, id) => {
   if (miniKarte) { miniKarte.remove(); miniKarte = miniKacheln = null; }
   if (!el) return;
   const online = !!(S.einst.karte && S.einst.karte.online);
   miniKarte = L.map(el, { zoomControl: false, scrollWheelZoom: false, attributionControl: true });
   zoomKnoepfe(miniKarte);
-  miniKarte.setView([lat, lon], online ? 14 : 5);
+  const art = [id, lat, lon, online].join();  // anderes Bild, anderer Standort, online statt offline: von vorn
+  if (!miniSicht || miniSicht.art !== art) miniSicht = { art, mitte: [lat, lon], zoom: online ? 14 : 5 };
+  miniKarte.setView(miniSicht.mitte, miniSicht.zoom);
+  miniKarte.on("moveend", (e) => { miniSicht = { art, mitte: e.target.getCenter(), zoom: e.target.getZoom() }; });
   miniKacheln = grundkarte(miniKarte);
   L.circleMarker([lat, lon], { radius: 7, color: "#fff", weight: 2, fillColor: "#8b5cf6", fillOpacity: 1 })
     .addTo(miniKarte).bindTooltip("Auf der großen Karte zeigen").on("click", () => window.karteZeigen(lat, lon, id));

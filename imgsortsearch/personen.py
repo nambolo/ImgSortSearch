@@ -15,6 +15,7 @@ Vom Nutzer bestätigte Zuordnungen (``person_fest``) werden nie verändert.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 import numpy as np
 
@@ -621,9 +622,13 @@ def _festhalten(con, person_id: int) -> None:
 def _person_mit_namen(db: Datenbank, name: str, ausser: int = 0):
     """Vorhandene Person mit diesem Namen, Groß-/Kleinschreibung und Leerzeichen egal
     ("marlena " = "Marlena"): sonst entstehen zwei Personen, die die Suche nicht unterscheidet."""
-    ziel = " ".join(name.split()).casefold()
+    def einheitlich(n: str) -> str:
+        # "ü" kann ein Zeichen sein oder "u" mit Punkten dahinter (aus Dateinamen vom Mac kopiert)
+        return " ".join(unicodedata.normalize("NFC", n).split()).casefold()
+
+    ziel = einheitlich(name)
     for z in db.abfrage("SELECT id, name FROM personen WHERE name IS NOT NULL AND id<>? ORDER BY id", (ausser,)):
-        if " ".join(z["name"].split()).casefold() == ziel:
+        if einheitlich(z["name"]) == ziel:
             return (z["id"],)
     return None
 
@@ -776,6 +781,13 @@ FUELLWOERTER = {"und", "mit", "am", "im", "in", "an", "auf", "bei", "beim"}
 _NAMEN_TRENNER = re.compile(r"[-+&/]")
 
 
+def _wortrand(wort: str) -> str:
+    """Satzzeichen am Wortrand gehören nicht zum Namen, auch kein Punkt: "Anna K." heißt auch, wer "Anna K" tippt. Sonst
+    galt das "K" als Suchbegriff, und "Thomas M" fand jeden Thomas."""
+    from .indexer import SATZZEICHEN
+    return wort.strip(SATZZEICHEN + ".")
+
+
 def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
     """Personen, deren Name in der Suchanfrage steckt, und der Rest der Anfrage.
 
@@ -788,18 +800,15 @@ def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
 def rest_wie_getippt(anfrage: str, rest: str) -> str:
     """Der Rest aus ``namen_treffer`` in der eingetippten Schreibweise. Das Bildmodell kennt "Frühstück", aber nicht
     das für die Textsuche vereinfachte "fruhstuck"."""
-    from .indexer import SATZZEICHEN
     woerter = set(rest.split())
-    return " ".join(w for w in anfrage.split() if normalisiere(w).strip(SATZZEICHEN) in woerter) or rest
+    return " ".join(w for w in anfrage.split() if _wortrand(normalisiere(w)) in woerter) or rest
 
 
 def _namen_woerter(db: Datenbank, anfrage: str):
-    from .datenbank import normalisiere
-    from .indexer import SATZZEICHEN
     # Satzzeichen am Wortrand ("Anna," / „Anna“) gehören nicht zum Namen, wie bei der Textsuche
-    woerter = [w for w in (w.strip(SATZZEICHEN) for w in normalisiere(anfrage).split()) if w]
+    woerter = [w for w in (_wortrand(w) for w in normalisiere(anfrage).split()) if w]
     # auch im Namen selbst: "Oma (Inge)" ist mit "Inge" zu finden
-    personen = [(z["id"], [n for n in (n.strip(SATZZEICHEN) for n in normalisiere(z["name"]).split()) if n])
+    personen = [(z["id"], [n for n in (_wortrand(n) for n in normalisiere(z["name"]).split()) if n])
                 # ohne Gesichter (alle herausgenommen) gibt es nichts zu finden, der Name soll dann nicht die
                 # Textsuche verdecken
                 for z in db.abfrage("SELECT id, name FROM personen p WHERE name IS NOT NULL AND EXISTS "

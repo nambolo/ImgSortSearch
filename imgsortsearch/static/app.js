@@ -179,6 +179,7 @@ function zeige(ansicht) {
   if (ansicht === "suche" && S.personenGeaendert) personenAuffrischen();
   else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   if (ansicht === "suche") S.detailVeraltet = false;
+  if (ansicht === "suche" && S.nachOben) { S.nachOben = false; nachOben(); }
   // gleich nach dem Start sind die Einstellungen noch unterwegs: darauf warten, sonst blieb die Karte bis zum
   // Neuladen kaputt und das Formular der Einstellungen leer
   if (laden) (S.einst ? Promise.resolve() : grundlagenDa).then(() => {
@@ -210,6 +211,9 @@ async function status() {
     $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : bilderText(s.gesamt);
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
     if (i.laeuft) S.nachholen = 0;
+    // Lauf zwischen zwei Abfragen begonnen und schon fertig (wenige Bilder): Treffer trotzdem auffrischen
+    if (S.indexStart !== undefined && i.start !== S.indexStart) S.indexLief = true;
+    S.indexStart = i.start ?? null;
     const meldung = !i.laeuft && s.neu_einlesen ? "Bilder müssen neu eingelesen werden."
       : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
       : i.phase === "angehalten" && s.offen ? `Angehalten. ${bilderText(s.offen)} noch nicht analysiert.`
@@ -305,6 +309,12 @@ async function status() {
       if ($("#ansicht-themen").classList.contains("aktiv")) (themenGeaendert ? themenZahlen() : ladeThemen()).catch(() => {});
     }
     S.einordnungen = s.einordnungen;
+    // Aussortiert, gerettet oder zurückgenommen, auch in einem zweiten Fenster: offene Ansicht nachführen
+    if (S.laeufe !== undefined && s.laeufe !== S.laeufe) {
+      if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle().catch(() => {});
+      aussortierAnsichtNeu();
+    }
+    S.laeufe = s.laeufe;
     // Einstellungen offen: Zeit und Zahlen der letzten Sicherung nachführen
     if (s.sicherungen !== S.sicherungen && $("#ansicht-einstellungen").classList.contains("aktiv")) sicherungZeigen();
     S.sicherungen = s.sicherungen;
@@ -449,6 +459,14 @@ function filterParameter() {
 let handNr = 0;
 const handSeit = new Map();
 function handMerken(id, werte) { handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
+// Schnell hintereinander geklickt (erst Arbeit, dann Privat): erst die eine Änderung fertig, dann die nächste. Sonst
+// überholten sich die Antworten, und angezeigt blieb die erste Kategorie.
+let handReihe = Promise.resolve();
+function handNacheinander(senden) {
+  const antwort = handReihe.then(senden);
+  handReihe = antwort.catch(() => {});
+  return antwort;
+}
 // seit: handNr beim Absenden der Suche. Spätere Suchen kennen den Stand schon, ältere Antworten zählen nicht mehr.
 function handNachtragen(bilder, seit) {
   if (!handSeit.size) return;
@@ -565,8 +583,10 @@ function neueTreffer() {
   S.letzter = null; S.spanne = [];  // Umschalt+Klick nicht ab einem Bild aus der vorigen Suche
   S.fokus = S.bilder[0]?.id ?? null;
   S.fokusRaster = null;
-  $("#raster").scrollTop = $("#liste").scrollTop = $("#detail").scrollTop = 0;
+  // Treffer kamen, während eine andere Ansicht offen war: verborgen lässt sich nicht scrollen, zeige() holt es nach
+  if ($("#ansicht-suche").classList.contains("aktiv")) nachOben(); else S.nachOben = true;
 }
+function nachOben() { $("#raster").scrollTop = $("#liste").scrollTop = $("#detail").scrollTop = 0; }
 
 // Hinweis-Schild eines Filters mit ✕; lange Dateinamen werden gekürzt, damit das ✕ erreichbar bleibt
 function chip(feld, text, titel, weg) {
@@ -663,6 +683,12 @@ function datumText(d) {
   return isNaN(x) ? d : x.toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" });
 }
 
+// „Canon“ + „Canon EOS 80D“: der Hersteller steht bei vielen Kameras schon im Modell
+function kameraText(b) {
+  const h = (b.hersteller || "").trim(), m = (b.modell || "").trim();
+  return h && m.toLowerCase().startsWith(h.split(/\s+/)[0].toLowerCase()) ? m : [h, m].filter(Boolean).join(" ") || "unbekannt";
+}
+
 function waehle(id, ev) {
   const ids = S.bilder.map((b) => b.id);
   // Umschalt ohne Markierung: in der Liste ist das gezeigte Bild der Anfang (wie im Explorer)
@@ -719,7 +745,7 @@ function auswahlLeiste() {
 
 async function zusatzSetzen(ids, kat, an) {
   try {
-    await api("/api/bilder/zusatz", { json: { ids, kategorie: kat, an } });
+    await handNacheinander(() => api("/api/bilder/zusatz", { json: { ids, kategorie: kat, an } }));
     sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => {
       if (!ids.includes(b.id)) return;
@@ -738,7 +764,7 @@ async function zusatzSetzen(ids, kat, an) {
 // von Hand gesetzte oder entfernte Zusatzkategorien eines Bildes zurücknehmen
 async function zusatzAutomatisch(id, namen) {
   try {
-    for (const kategorie of namen) await api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } });
+    for (const kategorie of namen) await handNacheinander(() => api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } }));
     sortierVorschauVeraltet(namen.length, NEU_EINGEORDNET);
     await bilderNachladen([id]);
     status();
@@ -874,7 +900,7 @@ function scrolleZuFokus() { const el = $(`.eintrag[data-id="${S.fokus}"]`); if (
 
 async function kategorieSetzen(ids, kat) {
   try {
-    await api("/api/bilder/kategorie", { json: { ids, kategorie: kat } });
+    await handNacheinander(() => api("/api/bilder/kategorie", { json: { ids, kategorie: kat } }));
     sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => { if (ids.includes(b.id)) { b.kategorie = kat || b.kategorie; b.manuell = !!kat; } });
     ids.forEach((id) => (kat ? handMerken(id, { kategorie: kat, manuell: true }) : handSeit.delete(id)));
@@ -894,9 +920,11 @@ async function kategorieSetzen(ids, kat) {
 async function bilderNachladen(ids) {
   for (const id of ids) {
     if (!S.bilder.some((y) => y.id === id)) continue;
-    const b = await api(`/api/bild/${id}`);
+    const hand = handNr, b = await api(`/api/bild/${id}`);
     const werte = { kategorie: b.kategorie_manuell || b.kategorie_auto || "Unklar", manuell: !!b.kategorie_manuell,
       datum: b.datum, stand: b.stand, tags: b.tags || "", ...(b.zusatz ? { zusatz: b.zusatz } : {}) };
+    const h = handSeit.get(id);
+    if (h && h.nr > hand) Object.assign(werte, h.werte);  // während des Abrufs schon wieder von Hand geändert
     handMerken(id, werte);
     // erst jetzt nachsehen: während des Abrufs kann eine Suche die Liste ersetzt haben
     const x = S.bilder.find((y) => y.id === id);
@@ -1073,7 +1101,7 @@ $("#meta-speichern").onclick = async () => {
     const r = await api(`/api/bild/${id}/metadaten`, { json: { aenderungen } });
     if (M.id !== id) {  // inzwischen geschlossen oder ein anderes Bild offen: dessen Felder nicht überschreiben
       toast(r.gespeichert && !r.warnungen.length ? "Metadaten gespeichert." : r.warnungen.join("; "), !!r.warnungen.length);
-      if (S.fokus === id && S.modus === "liste") zeigeDetail(id);
+      if (r.gespeichert) { ladeFilter().catch(() => {}); await bilderNachladen([id]); }
       return;
     }
     M.speichert = null;
@@ -1166,7 +1194,7 @@ async function zeigeDetail(id) {
         ${b.tags ? `<div class="tags">${b.tags.split(",").map((t) => `<span class="tag">${esc(t.trim())}</span>`).join("")}</div>` : ""}
         <dl class="meta">
           <dt>Aufgenommen</dt><dd>${esc(datumText(b.datum))} <span class="hinweis">${datumQuelle(b.datum_quelle)}</span></dd>
-          <dt>Kamera</dt><dd>${esc([b.hersteller, b.modell].filter(Boolean).join(" ") || "unbekannt")}</dd>
+          <dt>Kamera</dt><dd>${esc(kameraText(b))}</dd>
           ${b.gps_lat != null ? `<dt>Ort</dt><dd>${b.ort_stadt ? `<span class="ort-link" id="d-ort" title="Alle Fotos aus ${esc(b.ort_stadt)}">${esc(b.ort || b.ort_stadt)}</span><br>` : (b.ort ? esc(b.ort) + "<br>" : "")}<span class="hinweis">${b.gps_lat.toFixed(5)}, ${b.gps_lon.toFixed(5)}</span> · <span class="ort-link" id="d-karte">auf der Karte</span></dd>` : ""}
           <dt>Größe</dt><dd>${b.breite || "?"} × ${b.hoehe || "?"} · ${groesseText(b.groesse)}</dd>
           <dt>Personen</dt><dd>${(b.gesichter || []).length ? b.gesichter.map((g) => esc(g.name || "unbenannt")).join(", ") : "keine erkannt"}</dd>
@@ -1418,12 +1446,20 @@ $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 
 let themenDaten = null;
 let themenGeaendert = false;  // ungespeicherte Änderungen bleiben beim Wechsel der Ansicht erhalten
+const themenInhalt = (d) => JSON.stringify([d.kategorien.map((k) => [k.name, k.farbe || "", !!k.zusatz]),
+  d.themen.map((t) => [t.name, t.prompt || "", t.kategorie || ""])]);
 async function ladeThemen() {
   if (!themenGeaendert || !themenDaten) {
+    const stand = themenStand;
     const neu = await api("/api/themen");
     vorschauStandSetzen(neu.vorschau_stand);
+    // Nur die Zahlen sind neu (Einordnen fertig): nicht neu zeichnen, sonst klappte ein gerade geöffnetes
+    // Auswahlfeld oder die Farbauswahl wieder zu
+    if (themenDaten && stand === themenStand && themenInhalt(neu) === themenInhalt(themenDaten)) { themenZahlenZeigen(neu); return; }
     await mausGedrueckt;  // sonst ginge ein Klick verloren, der gerade in ein Feld führt
     if (themenGeaendert && themenDaten) return;  // inzwischen etwas geändert: Eingabe nicht überschreiben
+    // inzwischen geändert und schon gespeichert: die Antwort ist von davor, das nächste Speichern machte sonst alles rückgängig
+    if (stand !== themenStand) return ladeThemen();
     themenDaten = neu;
   }
   zeichneThemen();
@@ -1434,6 +1470,9 @@ async function ladeThemen() {
 async function themenZahlen() {
   const neu = await api("/api/themen");
   vorschauStandSetzen(neu.vorschau_stand);
+  themenZahlenZeigen(neu);
+}
+function themenZahlenZeigen(neu) {
   themenDaten.themen.forEach((t, i) => {
     const da = neu.themen.find((x) => x.name === t.name && (x.prompt || "") === (t.prompt || ""));
     if (!da) return;
@@ -1502,9 +1541,12 @@ function zeichneThemen() {
       const ok = await frage("Kategorie entfernen?",
         `${n.toLocaleString("de")} Bilder sind gerade in <b>${esc(k.name)}</b>. Nach dem Speichern werden sie neu eingeordnet, `
         + `auch die, die du von Hand hierher gelegt hast.`, "Entfernen");
-      if (ok !== true || themenDaten.kategorien !== kats || kats[+b.dataset.weg] !== k) return;
+      if (ok !== true) return;
     }
-    const [weg] = kats.splice(+b.dataset.weg, 1);
+    // während der Rückfrage können die Themen neu geladen worden sein: dann die Kategorie dort entfernen
+    const nr = themenDaten.kategorien.findIndex((x) => x.name === k.name);
+    if (nr < 0) return;
+    const [weg] = themenDaten.kategorien.splice(nr, 1);
     // Themen, die auf die entfernte Kategorie zeigten, werden wieder reine Schlagwörter (sonst bliebe sie gespeichert)
     // und gemerkt, falls die Kategorie vor dem Speichern wieder angelegt wird
     themenDaten.themen.forEach((t) => { if (t.kategorie === weg.name) { t.kategorie = ""; t.warIn = weg.name; } });
@@ -2183,11 +2225,16 @@ $("#s-ausfuehren").onclick = async () => {
 };
 
 $("#s-anhalten").onclick = async () => {
+  // vor der Antwort: kam sie erst nach dem Ende des Laufs, war „Anhalten“ beim nächsten Lauf gesperrt
+  $("#s-anhalten").disabled = true;
+  $("#s-anhalten").textContent = "Wird angehalten …";
   try {
     await api("/api/sortieren/stop", { method: "POST" });
-    $("#s-anhalten").disabled = true;
-    $("#s-anhalten").textContent = "Wird angehalten …";
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    $("#s-anhalten").disabled = false;
+    $("#s-anhalten").textContent = "Anhalten";
+    toast(e.message, true);
+  }
 };
 
 let protokollNr = 0, protokollTimer = null, protokollHtml = null;
@@ -2231,6 +2278,9 @@ async function ladeProtokolle() {
       if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
       // kein doppelter Klick während des Laufs, auch nicht nach einem Wechsel der Ansicht (dann neu gezeichnet)
       S.zurueckLaeuft = +b.dataset.p;
+      // danach immer neu zeichnen: blieb der Lauf offen, sah die Liste unverändert aus, und der Knopf stand für immer
+      // gesperrt auf „Wird zurückgenommen …“
+      protokollHtml = null;
       b.disabled = true;
       b.textContent = "Wird zurückgenommen …";
       const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" })
@@ -2618,6 +2668,12 @@ function dubSperren() {
   if (D.arbeitet || D.fremd) $("#d-meldung").textContent = D.fremd || "Dateien werden aussortiert …";
 }
 
+// „Ist in Ordnung“: der Server schlägt für Gruppen mit diesen Bildern neu vor, was bleibt. Die alte Auswahl beruhte
+// noch auf „beschädigt“
+function dubOhneWarnung(ids) {
+  D.gruppen.filter((g) => g.bilder.some((b) => b.beschaedigt && ids.includes(b.id))).forEach((g) => D.wahl.delete(g.nr));
+}
+
 $("#d-filter").onchange = zeichneDubletten;
 $("#d-ordner-suche").oninput = () => { zeichneOrdner(); dubSperren(); };
 $("#d-ordner").addEventListener("click", (ev) => {
@@ -2968,7 +3024,7 @@ $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
   const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
-  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); kaputtOhne(ids); await ladeKaputt(); } catch (e) { toast(e.message, true); }
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); kaputtOhne(ids); dubOhneWarnung(ids); await ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
 $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
@@ -3096,6 +3152,36 @@ async function einstellungenOeffnen() {
   S.detailVeraltet = true;  // kleine Karte beim Bild
   if ($("#ansicht-einstellungen").classList.contains("aktiv")) ladeEinstellungen();
 }
+// Was mit „Speichern“ gespeichert wird (der Rest wird sofort gespeichert)
+function einstWerte() {
+  return {
+    arbeitszeit: {
+      aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
+      von: $("#e-von").value, bis: $("#e-bis").value,
+      kategorie: $("#e-az-kat").value, kategorie_freizeit: $("#e-fz-kat").value,
+    },
+    beschreibung: { aktiv: $("#e-beschreibung").checked },
+    gesichter: { aktiv: $("#e-gesichter").checked },
+    ocr: { modus: $("#e-ocr").value },
+    beschleunigung: $("#e-beschl").value,
+    schwelle: +$("#e-schwelle").value,
+    karte: { detail: $("#e-karte-detail").checked, online: $("#e-karte-online").checked },
+  };
+}
+// Nur das hier Geänderte speichern: was im anderen Fenster inzwischen gespeichert wurde, steht im Formular noch mit
+// dem alten Wert und würde sonst zurückgestellt
+let einstSpeichert = -1;  // einstNr des laufenden Speicherns
+let einstBasis = null;  // Formular, wie es zuletzt gefüllt oder gespeichert wurde
+function einstUnterschied(neu, alt) {
+  const erg = {};
+  for (const [k, v] of Object.entries(neu)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const teil = einstUnterschied(v, alt[k]);
+      if (Object.keys(teil).length) erg[k] = teil;
+    } else if (JSON.stringify(v) !== JSON.stringify(alt[k])) erg[k] = v;
+  }
+  return erg;
+}
 function ladeEinstellungen() {
   modelleZeigen();
   sicherungZeigen();
@@ -3128,6 +3214,7 @@ function ladeEinstellungen() {
   $("#e-schwelle-wert").textContent = (+e.schwelle).toLocaleString("de");
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
   $("#e-karte-online").checked = !!(e.karte && e.karte.online);
+  einstBasis = einstWerte();
   kartenSpeicher();
 }
 async function kartenSpeicher() {
@@ -3178,6 +3265,7 @@ async function modelleZeigen() {
     if (nr !== modelleNr) return;  // überholt: ein Modell stünde sonst als ungenutzt da, obwohl es gerade gewählt wurde
     modellListe = liste;
   } catch {
+    if (nr !== modelleNr) return;
     $("#e-modelle").innerHTML = `<div class="hinweis">Die Liste der Modelle konnte nicht geladen werden.</div>`;
     $("#e-modelle-entfernen").hidden = true;
     return;
@@ -3335,32 +3423,23 @@ $("#e-speichern").onclick = async () => {
   }
   // Pfad eingetippt, aber nicht auf „Hinzufügen“ geklickt: gehört dazu, sonst hieße es „Gespeichert“ ohne den Ordner
   if (!await quelleHinzufuegen()) return;
-  const neu = {
-    arbeitszeit: {
-      aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
-      von: $("#e-von").value, bis: $("#e-bis").value,
-      kategorie: $("#e-az-kat").value, kategorie_freizeit: $("#e-fz-kat").value,
-    },
-    beschreibung: { aktiv: $("#e-beschreibung").checked, ausfuehrlich: { aktiv: $("#e-lang").checked,
-      modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } },
-    gesichter: { aktiv: $("#e-gesichter").checked },
-    ocr: { modus: $("#e-ocr").value },
-    beschleunigung: $("#e-beschl").value,
-    drosselung: { aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value },
-    schwelle: +$("#e-schwelle").value,
-    karte: { detail: $("#e-karte-detail").checked, online: $("#e-karte-online").checked },
-  };
-  const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
+  if (einstSpeichert === einstNr) return;  // Doppelklick: genau das wird gerade gespeichert
+  const werte = einstWerte();
+  const nr = einstSpeichert = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
     const alt = S.einst;
-    S.einst = await einstSenden(neu);  // ohne die Bilder-Ordner: die sind schon gespeichert
+    // ohne die Bilder-Ordner: die sind schon gespeichert. Der Unterschied wird erst beim Senden bestimmt: bis dahin
+    // kann ein vorheriges Speichern fertig geworden sein
+    S.einst = await einstSenden(() => (einstBasis ? einstUnterschied(werte, einstBasis) : werte));
+    einstBasis = werte;
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
-    modelleZeigen();
+    ladeEinstellungen();  // zeigt auch, was im anderen Fenster gespeichert wurde
     toast("Gespeichert");
     await nachholenPruefen(alt, S.einst).catch(() => {});  // gespeichert ist trotzdem
   } catch (e) { toast(e.message, true); }
+  finally { if (einstSpeichert === nr) einstSpeichert = -1; }
 };
 
 // Gesichter, Beschreibungen oder Texterkennung neu eingeschaltet: die schon eingelesenen Bilder haben das noch nicht.

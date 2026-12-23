@@ -1594,6 +1594,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     letzter = eintraege[-1] if eintraege else None
     sicherungs_orte: set[Path] = set()
     fehlgeschlagen = 0
+    vom_spaeteren = 0  # Metadaten, die das Rückgängig eines späteren Laufs schon mit zurückgesetzt hat
     verloren = 0  # nicht mehr im Papierkorb (geleert): das zeigt sich erst beim Zurückholen
     uebersprungen: set[str] = set()  # Dateien, die nicht im Zustand dieses Laufs sind (siehe haengt_an)
     # Stand (Größe, Zeit) neu angelegter Dateien nach dem Lauf: nur unveränderte werden gelöscht
@@ -1825,6 +1826,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                             # die Sicherung lag noch dort, wohin ein früherer, schon zurückgenommener Lauf das Bild
                             # gebracht hatte, und hielt dessen Ordner fest
                             sicherungs_orte.add(sicherung.parent)
+                elif e.get("sicherung_stand") and _stand(ziel) == e["sicherung_stand"]:
+                    # Zweimal getaggt teilen sich beide Läufe eine Sicherung: der spätere hat das Bild schon ganz
+                    # zurückgesetzt. Ohne das Mitzählen blieb dieser Lauf für immer offen ("hat keine Dateien verändert")
+                    vom_spaeteren += 1
         except OSError as ex:
             if op in ("eingebettet", "xmp_ergaenzt", "einbetten_beginn"):
                 festgehalten.add(_bild_von(e["ziel"]))
@@ -1868,8 +1873,9 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
             "probleme_anzahl": probleme_anzahl,
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen,
-            "schon_zurueck": len(schon_zurueck),
-            "leer": bool(eintraege) and all(e.get("op") in ("start", "ordner") for e in eintraege), "verloren": verloren, "uebersprungen": uebersprungen,
+            "schon_zurueck": len(schon_zurueck) + vom_spaeteren,
+            "leer": bool(eintraege) and all(e.get("op") in ("start", "ordner") for e in eintraege),
+            "verloren": verloren, "uebersprungen": uebersprungen,
             "spaeter": {p: len(b) for p, b in spaeter.items()}}
 
 

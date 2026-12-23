@@ -193,10 +193,10 @@ def test_kein_indexlauf_waehrend_des_zuruecksetzens(zustand, monkeypatch):
     mitten, weiter, gestartet = threading.Event(), threading.Event(), []
     echt = zustand.db.zuruecksetzen
 
-    def langsam():
+    def langsam(merken=None):
         mitten.set()
         weiter.wait(10)
-        return echt()
+        return echt(merken)
     monkeypatch.setattr(zustand.db, "zuruecksetzen", langsam)
     t = threading.Thread(target=lambda: c.post("/api/index/zuruecksetzen", json={"bestaetigt": True}))
     t.start()
