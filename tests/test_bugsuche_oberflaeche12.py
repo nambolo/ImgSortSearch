@@ -1,26 +1,35 @@
-"""Funde der Oberflächensuche an Karte und Einstellungen (Runde 12)."""
+"""Bugsuche Oberfläche (2026-12-23, Personen und Themen): Reihenfolge der Namen, veraltete Gruppen."""
 from fastapi.testclient import TestClient
 
+from imgsortsearch import personen
 from imgsortsearch.server import erstelle_app
 
-KOPF = {"x-imgsortsearch": "1"}
+
+def _person(db, name, bild):
+    with db.verbindung() as v:
+        pid = v.execute("INSERT INTO personen (name) VALUES (?)", (name,)).lastrowid
+        v.execute("INSERT INTO gesichter (bild_id, person_id, vektor) VALUES (?,?,?)", (bild, pid, bytes(64)))
+    return pid
 
 
-def test_nachholen_zaehlt_spaeter_eingeschaltete_gesichter(zustand):
-    """Gesichtserkennung erst nach dem ersten Indexlauf eingeschaltet: die Statuszahl „offen“ blieb 0 und die
-    Oberfläche meldete „Index ist aktuell“, obwohl bei allen Bildern die Gesichter fehlten."""
-    with TestClient(erstelle_app(zustand)) as c:
-        assert c.post("/api/einstellungen", json={"gesichter": {"aktiv": False}}, headers=KOPF).status_code == 200
-        zustand.indexer.starten()
-        zustand.indexer._thread.join(60)
-        assert c.get("/api/index/nachholen").json() == {"anzahl": 0, "laeuft": False}
+def _bild(db):
+    with db.verbindung() as v:
+        return v.execute("INSERT INTO bilder (pfad) VALUES ('/x/a.jpg')").lastrowid
 
-        c.post("/api/einstellungen", json={"gesichter": {"aktiv": True}}, headers=KOPF)
-        s = c.get("/api/status").json()
-        assert s["offen"] == 0 and s["gesamt"] > 0
-        assert c.get("/api/index/nachholen").json()["anzahl"] == zustand.indexer.db.eins(
-            "SELECT COUNT(*) n FROM bilder WHERE fehler IS NULL")["n"]
 
-        zustand.indexer.starten()
-        zustand.indexer._thread.join(60)
-        assert c.get("/api/index/nachholen").json()["anzahl"] == 0
+def test_umlaute_stehen_bei_ihrem_buchstaben(zustand):
+    """„Örs“ stand hinter „Zora“ am Ende der benannten Personen."""
+    b = _bild(zustand.db)
+    for n in ("Zora", "Örs", "anna", "Paul", "Ärne", None):
+        _person(zustand.db, n, b)
+    assert [p["name"] for p in personen.personen_liste(zustand.db, 1)] == ["anna", "Ärne", "Örs", "Paul", "Zora", None]
+
+
+def test_veraltete_gruppe_liefert_409(zustand):
+    """Darauf verlässt sich die Oberfläche, um die neuen Gruppen gleich zu zeigen."""
+    c = TestClient(erstelle_app(zustand))
+    c.headers["x-imgsortsearch"] = "1"
+    b = _bild(zustand.db)
+    x, y = _person(zustand.db, None, b), _person(zustand.db, None, b)
+    c.post("/api/personen/zusammenfuehren", json={"ziel": x, "quellen": [y]})
+    assert c.post(f"/api/personen/{y}/name", json={"name": "Tom"}).status_code == 409

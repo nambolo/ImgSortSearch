@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .datenbank import Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern
+from .datenbank import (Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
+                        normalisiere)
 from .modelle import GESICHT_KENNUNG
 
 # Kosinus-Ähnlichkeit für ArcFace (w600k_r50). Gemessen: gleiche Person meist 0,55–0,9,
@@ -556,7 +557,8 @@ def personen_liste(db: Datenbank, min_anzahl: int = 2) -> list[dict]:
         FROM personen p JOIN gesichter g ON g.person_id = p.id AND g.ignoriert = 0
         GROUP BY p.id HAVING bilder >= ? OR p.name IS NOT NULL
         ORDER BY (p.name IS NULL), p.name COLLATE NOCASE, bilder DESC""", (min_anzahl,))
-    return [dict(z) for z in zeilen]
+    # SQLite stellt Umlaute hinter z: "Özlem" gehört zu O, nicht ans Ende
+    return sorted((dict(z) for z in zeilen), key=lambda p: (p["name"] is None, normalisiere(p["name"] or "")))
 
 
 def person_gesichter(db: Datenbank, person_id: int, limit: int = 600) -> list[dict]:
