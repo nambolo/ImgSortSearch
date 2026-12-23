@@ -67,7 +67,7 @@ def test_kopieren_zurueck_erst_nach_spaeterem_verschieben(client, zustand, heim)
 def test_geleerter_papierkorb_gilt_nicht_als_zurueckgeholt(client, zustand, heim, monkeypatch):  # noqa: F811
     monkeypatch.setattr(papierkorb, "verfuegbar", lambda: True)
     monkeypatch.setattr(papierkorb, "hineinlegen", lambda p: Path(p).rename(heim / "im-korb.jpg"))
-    monkeypatch.setattr(papierkorb, "herausholen", lambda p: False)
+    monkeypatch.setattr(papierkorb, "herausholen", lambda p, **_: False)
     g = gruppe_mit_a(client)
     r = client.post("/api/dubletten/bereinigen", json={"ziel": "papierkorb", "gruppen": [
         {"nr": g["nr"], "behalten": [b["id"] for b in g["bilder"] if b["behalten"]],

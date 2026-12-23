@@ -87,9 +87,30 @@ def lies_info(datei: Path) -> tuple[str, float]:
     return pfad.rstrip("\0"), zeit / 1e7
 
 
-def herausholen(pfad: Path, ordner: list[Path] | None = None) -> bool:
+ZEITFENSTER = 2 * 3600  # so weit darf die Löschzeit vom Protokoll abweichen (große Dateien, Zeitumstellung)
+_FILETIME_1970 = 11644473600  # Sekunden zwischen 1601 (Windows) und 1970
+
+
+def _einlesen(ordner: Path) -> dict[str, list[tuple[float, Path]]]:
+    """Alle Einträge eines Papierkorb-Ordners: ursprünglicher Pfad -> [(Löschzeit, $I-Datei)]."""
+    erg: dict[str, list[tuple[float, Path]]] = {}
+    for info in ordner.glob("$I*"):
+        try:
+            orig, zeit = lies_info(info)
+        except (OSError, struct.error, UnicodeDecodeError):
+            continue
+        erg.setdefault(os.path.normcase(orig), []).append((zeit, info))
+    return erg
+
+
+def herausholen(pfad: Path, ordner: list[Path] | None = None, zeit: float | None = None,
+                merker: dict | None = None) -> bool:
     """Die zuletzt gelöschte Datei mit diesem ursprünglichen Pfad zurücklegen.
-    Liefert False, wenn sie nicht (mehr) im Papierkorb liegt oder der Platz belegt ist."""
+    Liefert False, wenn sie nicht (mehr) im Papierkorb liegt oder der Platz belegt ist.
+    ``zeit``: wann sie hineingelegt wurde (Sekunden seit 1970). Dann kommt nur die Datei von damals zurück, nicht
+    eine andere, die später unter demselben Namen gelöscht wurde.
+    ``merker``: Zwischenspeicher für einen Lauf. Ohne ihn wird für jede Datei der ganze Papierkorb gelesen, bei
+    tausenden aussortierten Bildern dauerte das Rückgängigmachen Stunden."""
     pfad = Path(pfad)
     if pfad.exists():
         return False
@@ -100,24 +121,30 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None) -> bool:
         pfade.append(pfad.resolve())
     except OSError:
         pass
+    merker = {} if merker is None else merker
     if ordner is None:
-        ordner = [o for lw in dict.fromkeys(os.path.splitdrive(str(p))[0].upper() for p in pfade)
-                  for o in _ordner(lw)]
+        ordner = []
+        for lw in dict.fromkeys(os.path.splitdrive(str(p))[0].upper() for p in pfade):
+            if lw not in merker:
+                merker[lw] = _ordner(lw)
+            ordner += merker[lw]
     ziele = {os.path.normcase(str(p)) for p in pfade}
-    beste = None
+    kandidaten = []
     for o in ordner:
-        for info in o.glob("$I*"):
-            try:
-                orig, zeit = lies_info(info)
-            except (OSError, struct.error, UnicodeDecodeError):
-                continue
-            if os.path.normcase(orig) in ziele and (beste is None or zeit > beste[1]):
-                beste = (info, zeit)
-    if beste is None:
-        return False
-    info = beste[0]
-    inhalt = info.with_name("$R" + info.name[2:])
-    if not inhalt.exists():
+        if o not in merker:
+            merker[o] = _einlesen(o)
+        for z in ziele:
+            kandidaten += merker[o].get(z, [])
+    if zeit is not None:
+        abstand = {info: abs(t - _FILETIME_1970 - zeit) for t, info in kandidaten}
+        kandidaten = sorted((k for k in kandidaten if abstand[k[1]] <= ZEITFENSTER), key=lambda k: abstand[k[1]])
+    else:
+        kandidaten.sort(key=lambda k: -k[0])
+    for _zeit, info in kandidaten:
+        inhalt = info.with_name("$R" + info.name[2:])
+        if inhalt.exists():
+            break
+    else:
         return False
     pfad.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(inhalt), str(pfad))
