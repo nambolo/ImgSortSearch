@@ -27,7 +27,7 @@ from .datenbank import SCHADEN_TEXT, fehler_text
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    SATZZEICHEN, bekannte_themen, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, \
+    bekannte_themen, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, \
     vorschau_pfad, vorschau_stand
 from .sicherung import WIEDERHERGESTELLT, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
@@ -49,6 +49,7 @@ class Zustand:
             log.exception("Pfade nach dem Verschieben des Programmordners nicht angepasst")
         self.m = Modelle(self.e)
         self.indexer = Indexer(self.db, self.e, self.m)
+        self.regeln_nachholen = threading.Event()  # am Ende des laufenden Indexlaufs noch einmal einordnen
         self.indexer.nach_lauf.append(self._personen_zuordnen)
         self.indexer.nach_umzug.append(lambda umzug: self.pfad_umzug.extend(umzug))  # für das Dubletten-Ergebnis
         self.m.download.nach_download.append(self._nach_download)
@@ -193,6 +194,10 @@ class Zustand:
         # Eingeordnet wurde vor dem Gruppieren: eine Regel "beschreibung_enthaelt: Anna" kannte die neuen Bilder von
         # Anna da noch nicht und griff erst beim nächsten Indexlauf
         if erg.get("geaendert") and self.regeln_mit("beschreibung_enthaelt"):
+            self.regeln_nachholen.set()
+        # auch für Korrekturen von Hand, die nach dem Einordnen dieses Laufs kamen (siehe _regeln_anwenden)
+        while self.regeln_nachholen.is_set():
+            self.regeln_nachholen.clear()
             alle_neu_einordnen(self.db, self.e, self.m)
 
     def regeln_mit(self, *bedingungen: str) -> bool:
@@ -276,9 +281,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "vorschau_stand": str(vorschau_stand), "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
-                "neu_einlesen": bool(z.db.meta("wiederhergestellt")),
+                "neu_einlesen": bool(z.db.meta("wiederhergestellt")), "laeufe": _laeufe_stand(),
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
+
+    def _laeufe_stand() -> str:
+        """Ändert sich, sobald unter „Bisherige Läufe“ etwas dazukommt, zurückgenommen wird oder gerade läuft."""
+        r = z.db.eins("SELECT COUNT(*) AS n, MAX(id) AS letzter, SUM(COALESCE(rueckgaengig,0)) AS zurueck FROM protokolle")
+        lauf = z.dateien_lauf_stand
+        return f"{r['n']}-{r['letzter'] or 0}-{r['zurueck'] or 0}-{lauf['text'] if lauf else ''}"
 
     @app.get("/api/index/nachholen")
     def index_nachholen():
@@ -672,7 +683,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         uebrig = rest.split()
         name_woerter = []
         # Satzzeichen wie in namen_treffer abtrennen: sonst galt bei "Anna, Strand!" der Rest als Teil des Namens
-        for w in filter(None, (w.strip(SATZZEICHEN) for w in normalisiere(q).split())):
+        for w in filter(None, (personen._wortrand(w) for w in normalisiere(q).split())):
             if w in uebrig:
                 uebrig.remove(w)
             else:
@@ -944,6 +955,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(400, f"„{kat}“ ist keine Zusatzkategorie")
         an = daten.get("an")
         z.db.zusatz_setzen(ids, kat, None if an is None else bool(an), gueltig)
+        _regeln_anwenden("beschreibung_enthaelt")  # Zusatzkategorien stehen im Suchtext
         return {"geaendert": len(ids)}
 
     @app.post("/api/bilder/neu-analysieren")
@@ -1026,6 +1038,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         kat = daten.get("kategorie") or None  # None = wieder automatisch
         if kat in zusatz_kategorien(z.e.werte):  # Zusatzkategorie: hinzufügen statt ersetzen
             z.db.zusatz_setzen(ids, kat, True, zusatz_kategorien(z.e.werte))
+            _regeln_anwenden("beschreibung_enthaelt")
             return {"geaendert": len(ids)}
         if kat and kat != UNKLAR and kat not in haupt_kategorien(z.e.werte):
             # inzwischen gelöscht: die Bilder lägen sonst in einer Kategorie, die es im Filter nicht gibt
@@ -1165,12 +1178,20 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def _regeln_anwenden(*bedingungen: str):
         """Personen oder Gesichtszahlen haben sich geändert: Regeln, die davon abhängen (Name im Suchtext, "mit/ohne
-        Gesichter"), gleich neu anwenden. Ein laufender Indexlauf ordnet am Ende selbst neu ein."""
+        Gesichter"), gleich neu anwenden. Ein laufender Indexlauf ordnet am Ende neu ein, auch wenn er die Bilder
+        gerade schon eingeordnet hat und nur noch Gesichter gruppiert."""
         def lauf():
             with z.db.einordnen_lock:
                 regeln_wartet.clear()  # ab hier Geändertes braucht einen weiteren Durchgang
                 z.neu_einordnen()
-        if z.regeln_mit(*bedingungen) and not z.indexer.status["laeuft"] and not regeln_wartet.is_set():
+        if not z.regeln_mit(*bedingungen):
+            return
+        if z.indexer.status["laeuft"]:
+            z.regeln_nachholen.set()
+            if z.indexer.status["laeuft"]:
+                return
+            z.regeln_nachholen.clear()  # der Lauf ist gerade zu Ende gegangen: selbst einordnen
+        if not regeln_wartet.is_set():
             regeln_wartet.set()  # viele Korrekturen nacheinander: nicht für jede alle Bilder durchgehen
             threading.Thread(target=lauf, daemon=True).start()
 
@@ -2453,7 +2474,30 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.post("/api/dateipruefung/in-ordnung")
     def pruefung_in_ordnung(daten: dict = Body(...)):
         """Fehlalarm: Datei nicht mehr melden, bis sie sich ändert."""
-        return {"geaendert": dateipruefung.als_ok_markieren(z.db, _auffaellig(daten.get("ids", [])))}
+        ids = _auffaellig(daten.get("ids", []))
+        n = dateipruefung.als_ok_markieren(z.db, ids)
+        _dubletten_ohne_warnung(set(ids))
+        return {"geaendert": n}
+
+    def _dubletten_ohne_warnung(ids: set[int]) -> None:
+        """„Ist in Ordnung“: im Dublettenergebnis galten die Bilder sonst bis zur nächsten Suche weiter als beschädigt,
+        und der Vorschlag sortierte sie deshalb aus."""
+        dubletten_auffrischen()
+        if not z.dubletten_ergebnis or z.dubletten.status["laeuft"]:
+            return
+        geaendert = False
+        for g in z.dubletten_ergebnis["gruppen"]:
+            if not any(b.get("beschaedigt") and b["id"] in ids for b in g["bilder"]):
+                continue
+            neu = dubletten.gruppe_bauen(z.db, [b["id"] for b in g["bilder"]], g["art"])
+            if neu is not None:
+                groesse = {b["id"]: b["groesse"] for b in g["bilder"]}
+                for b in neu["bilder"]:  # die von der Suche: daran erkennt das Bereinigen seitdem veränderte Dateien
+                    b["groesse"] = groesse[b["id"]]
+                g.update(neu)
+                geaendert = True
+        if geaendert:
+            dubletten_merken()
 
     # ------------------------------------------------------------ Oberfläche
 

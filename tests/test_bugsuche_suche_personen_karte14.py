@@ -23,7 +23,7 @@ def _warten(bedingung):
 @pytest.mark.parametrize("lat, lon, stadt, nicht", [
     (48.573, 7.815, "Offenburg", "Straßburg"),  # Kehl
     (46.505, 13.578, "Tarvisio", "Villach"),
-    (43.7384, 7.4246, "Monte-Carlo", "Nizza")])
+    (43.7384, 7.4246, "Monaco", "Nizza")])
 def test_stadt_nicht_aus_dem_nachbarland(liste, lat, lon, stadt, nicht):
     """Fotos aus Kehl standen im Ortsfilter unter "Straßburg", die aus Monaco unter "Nizza"."""
     o = liste.ort(lat, lon)

@@ -473,13 +473,13 @@ class Datenbank:
 
     # ---------------------------------------------------------- Zusatzkategorien
 
-    def zusatz_aktualisieren(self, gueltig, bild_ids=None) -> None:
+    def zusatz_aktualisieren(self, gueltig, bild_ids=None) -> list[int]:
         """Wirksame Zusatzkategorien neu bilden: automatische plus von Hand gesetzte, minus von Hand
-        entfernte, nur solche, die es (noch) als Zusatzkategorie gibt. Ohne ``bild_ids``: alle Bilder."""
+        entfernte, nur solche, die es (noch) als Zusatzkategorie gibt. Ohne ``bild_ids``: alle Bilder. Liefert die geänderten."""
         with self.schreib_lock:  # sonst ginge eine Zuordnung von Hand zwischen Lesen und Schreiben verloren
-            self._zusatz_aktualisieren(list(dict.fromkeys(gueltig)), bild_ids)
+            return self._zusatz_aktualisieren(list(dict.fromkeys(gueltig)), bild_ids)
 
-    def _zusatz_aktualisieren(self, gueltig: list[str], bild_ids) -> None:
+    def _zusatz_aktualisieren(self, gueltig: list[str], bild_ids) -> list[int]:
         if bild_ids is None:
             zeilen = self.abfrage("SELECT id, zusatz_auto, zusatz FROM bilder")
             hand_zeilen = self.abfrage("SELECT bild_id, kategorie, an FROM bild_zusatz")
@@ -507,6 +507,7 @@ class Datenbank:
             with self.verbindung() as v:
                 v.executemany("UPDATE bilder SET zusatz=? WHERE id=?", updates)
             self.suchtext_aktualisieren_viele(i for _, i in updates)
+        return [i for _, i in updates]
 
     def zusatz_setzen(self, bild_ids, kategorie: str, an: bool | None, gueltig) -> None:
         """Von Hand: an=True hinzufügen, False entfernen, None wieder automatisch."""
