@@ -38,7 +38,7 @@ def test_volle_platte_zerstoert_die_xmp_beim_rueckgaengig_nicht(tmp_path, ohne_e
     assert getaggt != vorher
     with monkeypatch.context() as m:
         _voll(m)
-        m.setattr(sortieren.Path, "replace", lambda s, z: (_ for _ in ()).throw(OSError(errno.EXDEV, "Laufwerk")))
+        m.setattr(sortieren.os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EXDEV, "Laufwerk")))
         assert sortieren.rueckgaengig(prot, echt=True)["fehlgeschlagen"] == 1
     assert xmp.read_bytes() == getaggt
     e = sortieren.rueckgaengig(prot, echt=True)
