@@ -23,7 +23,7 @@ from PIL import Image
 
 from . import ausgetragen, dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
 from .version import programm_version
-from .datenbank import SCHADEN_TEXT, ist_beschaedigt
+from .datenbank import SCHADEN_TEXT, fehler_text
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
@@ -40,7 +40,7 @@ KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 class Zustand:
     def __init__(self):
         self.e = Einstellungen()
-        self.db, self.sicherung = index_oeffnen(daten_ordner())
+        self.db, self.sicherung = index_oeffnen(daten_ordner(), self.e)
         if self.db.meta("wiederhergestellt"):  # Personen und Kategorien gleich zeigen und finden
             self.db.zusatz_aktualisieren(zusatz_kategorien(self.e.werte))
         try:
@@ -2449,7 +2449,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.exception_handler(Exception)
     async def fehler(_req, ex):
         log.exception("Fehler")
-        return JSONResponse({"detail": SCHADEN_TEXT if ist_beschaedigt(ex) else str(ex)}, status_code=500)
+        return JSONResponse({"detail": fehler_text(ex)}, status_code=500)
 
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     return app
