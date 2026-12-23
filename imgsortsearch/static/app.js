@@ -178,9 +178,11 @@ async function status() {
     const meldung = !i.laeuft && s.neu_einlesen ? "Bilder müssen neu eingelesen werden."
       : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
       : i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
-      : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.` : i.meldung);
+      : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.`
+        // seit dem letzten Lauf vorgemerkt (z. B. Bild im Metadaten-Fenster gedreht)
+        : !i.laeuft && s.offen && i.meldung === "Index ist aktuell." ? "" : i.meldung);
     const fehlen = (s.quellen_fehlen || []).length ? ` ${s.quellen_fehlen.length} Bilder-Ordner nicht gefunden.` : "";
-    $("#index-meldung").textContent = (meldung || (s.offen ? `${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.` : (s.gesamt ? "Index ist aktuell." : "Noch kein Index erstellt."))) + fehlen;
+    $("#index-meldung").textContent = (meldung || (s.offen ? `${bilderText(s.offen)} noch nicht analysiert.` : (s.gesamt ? "Index ist aktuell." : "Noch kein Index erstellt."))) + fehlen;
     const fehlenNeu = s.quellen_fehlen || [];
     if (fehlenNeu.join("\n") !== (S.quellenFehlen || []).join("\n")) {
       S.quellenFehlen = fehlenNeu;
@@ -384,6 +386,7 @@ function suchParameter(offset, limit = 240) {
 
 let suchNr = 0;
 let frischOffen = false;  // neue Suche (nicht nur aufgefrischt) unterwegs, Antwort steht noch aus
+let mehrOffen = false, auffrischOffen = false;  // „Weitere laden“ bzw. Auffrischen unterwegs
 let tipp = 0;  // Wartezeit nach dem Tippen im Suchfeld, 0: nichts steht aus
 function tippAus() { const offen = !!tipp; clearTimeout(tipp); tipp = 0; return offen; }
 function fotoSucheBeenden() {
@@ -451,17 +454,23 @@ async function suchen(weiter = false, behalten = false) {
     if (weiter) return;  // „Weitere laden“ gehörte noch zu den alten Treffern
     behalten = false;  // die neue Suche wird nur neu gestellt: trotzdem oben anfangen, alte Auswahl weg
   }
+  // Kommt „Weitere laden“ einem Auffrischen in die Quere (oder umgekehrt), verdrängte das eine das andere:
+  // dann beides zusammen, also auffrischen und dabei 240 Bilder mehr holen
+  const beides = (weiter ? auffrischOffen : behalten && mehrOffen) && S.bilder.length + 240 <= 5000;
+  if (beides) { weiter = false; behalten = true; }
+  mehrOffen = weiter || beides;
+  auffrischOffen = behalten && !weiter;
   if (!weiter) frischOffen = !behalten;
   if (!weiter && !behalten) tippAus();  // diese Suche nimmt den eben getippten Text schon mit
   if (!weiter) fotoSucheBeenden();
   const nr = ++suchNr;
   const offset = weiter ? S.bilder.length : 0;
   // Auffrischen: so viele Bilder wie schon geladen, sonst fielen nachgeladene samt Auswahl und Position weg
-  const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length)) : 240;
+  const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length + (beides ? 240 : 0))) : 240;
   try {
     const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
-    frischOffen = false;
+    frischOffen = mehrOffen = auffrischOffen = false;
     S.gesamt = r.gesamt;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
       const schon = new Set(S.bilder.map((b) => b.id));
@@ -472,7 +481,7 @@ async function suchen(weiter = false, behalten = false) {
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } catch (e) {
     if (nr !== suchNr) return;  // inzwischen läuft eine neuere Suche
-    frischOffen = false;
+    frischOffen = mehrOffen = auffrischOffen = false;
     toast(e.message, true);
     // „Ähnliche“ zu einem noch nicht analysierten Bild: Filter weg, sonst stünde er über den alten Treffern
     if (!weiter && S.aehnlich) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; suchen(); }
@@ -505,7 +514,7 @@ function chip(feld, text, titel, weg) {
 
 function zeigeTreffer(gesamt, bilder, text, behalten = false) {
   ++suchNr;  // eine noch laufende normale Suche darf das Ergebnis nicht mehr überschreiben
-  frischOffen = false;
+  frischOffen = mehrOffen = auffrischOffen = false;
   S.bildSuche = text;
   chip("#f-foto-chip", text, "Zurück zur normalen Suche", () => suchen());
   S.gesamt = gesamt; S.bilder = bilder;
@@ -528,11 +537,11 @@ function zeichneErgebnis() {
   if (S.modus === "raster") {
     $("#raster").innerHTML = S.bilder.map((b) =>
       `<div class="kachel ${S.gewaehlt.has(b.id) ? "gewaehlt" : ""}" data-id="${b.id}" title="${esc(b.name)}${b.beschreibung ? "\n" + esc(b.beschreibung) : ""}">
-        <img loading="lazy" src="/api/vorschau/${b.id}" alt="">${marke(b)}</div>`).join("") + mehr;
+        <img loading="lazy" src="/api/vorschau/${b.id}?v=${b.stand}" alt="">${marke(b)}</div>`).join("") + mehr;
   } else {
     $("#liste").innerHTML = S.bilder.map((b) =>
       `<div class="eintrag ${S.gewaehlt.has(b.id) ? "gewaehlt" : ""} ${S.fokus === b.id ? "fokus" : ""}" data-id="${b.id}">
-        <img loading="lazy" src="/api/vorschau/${b.id}" alt="">
+        <img loading="lazy" src="/api/vorschau/${b.id}?v=${b.stand}" alt="">
         <div><div class="n">${esc(b.name)}</div><div class="m">${esc(datumText(b.datum))} · <span style="color:${farbe(b.kategorie)}">${esc(b.kategorie)}</span>${zusatzText(b)}${b.tags ? " · " + esc(b.tags) : ""}</div></div></div>`).join("") + mehr;
     if (!S.bilder.length) $("#detail").innerHTML = `<div class="leer">Keine Treffer</div>`;
   }
@@ -592,6 +601,8 @@ function datumText(d) {
 
 function waehle(id, ev) {
   const ids = S.bilder.map((b) => b.id);
+  // Umschalt ohne Markierung: in der Liste ist das gezeigte Bild der Anfang (wie im Explorer)
+  if (ev.shiftKey && !S.gewaehlt.size && S.modus === "liste" && S.fokus != null) { S.letzter = S.fokus; S.spanne = []; }
   // Umschalt: Bereich ab dem zuletzt angeklickten Bild. Liegt das nicht mehr in der Liste (neue Suche),
   // wählte der Klick bisher gar nichts aus: dann wie ein normaler Klick behandeln
   const bereich = ev.shiftKey && S.letzter != null && ids.includes(S.letzter);
@@ -819,6 +830,7 @@ async function bilderNachladen(ids) {
     x.kategorie = b.kategorie_manuell || b.kategorie_auto || "Unklar";
     x.manuell = !!b.kategorie_manuell;
     x.datum = b.datum;
+    x.stand = b.stand;
     x.tags = b.tags || "";
     if (b.zusatz) x.zusatz = b.zusatz;
   }
@@ -866,18 +878,21 @@ async function beschreibungInDatei(ids) {
 const M = { id: null, felder: [], geaendert: new Map(), neu: [], bild: null, schreibbar: false };
 
 async function metadatenZeigen(id, bild) {
-  Object.assign(M, { id, felder: [], geaendert: new Map(), neu: [], bild, schreibbar: false, speichert: null });
+  Object.assign(M, { id, felder: [], geaendert: new Map(), neu: [], bild, schreibbar: false, speichert: null, geladen: false });
   $("#meta-titel").textContent = `Metadaten: ${bild.name}`;
   $("#meta-liste").innerHTML = `<div class="hinweis">Wird gelesen …</div>`;
   $("#meta-hinweis").textContent = "";
   $("#meta-neu-name").value = $("#meta-neu-wert").value = "";  // angefangenes Feld gehört zum vorigen Bild
   $("#meta").hidden = false;
+  // erst wenn die Felder da sind: vorher Eingetragenes stünde sonst doppelt in der Liste
+  $("#meta-neu").hidden = $("#meta-beschreibung").hidden = true;
   metaStand();
   try {
     const r = await api(`/api/bild/${id}/metadaten`);
     if (M.id !== id) return;
     M.felder = r.felder;
     M.schreibbar = r.schreibbar;
+    M.geladen = true;
     $("#meta-hinweis").textContent = r.schreibbar ? "" : r.grund;
     $("#meta-neu").hidden = $("#meta-beschreibung").hidden = !r.schreibbar;
     metaZeichnen();
@@ -887,6 +902,7 @@ async function metadatenZeigen(id, bild) {
 function metaWert(f) { return M.geaendert.has(f.schluessel) ? M.geaendert.get(f.schluessel) : f.wert; }
 
 function metaZeichnen() {
+  if (!M.geladen) return;  // „Wird gelesen …“ oder die Fehlermeldung stehen lassen
   const q = $("#meta-filter").value.trim().toLowerCase();
   const nur = $("#meta-nur-schreibbar").checked;
   const alle = [...M.neu, ...M.felder];
@@ -1003,7 +1019,16 @@ $("#meta-speichern").onclick = async () => {
       const ist = new Map(r.felder.map((f) => [f.schluessel.toLowerCase(), f.wert]));
       aenderungen.forEach((a) => { if (norm(ist.get(a.schluessel.toLowerCase()), a.liste) === norm(a.wert, a.liste)) fertig(a); });
     }
-    M.neu = M.neu.filter((f) => M.geaendert.has(f.schluessel));
+    // Neues Feld ist jetzt in der Datei: nur noch dort zeigen. Eine Eingabe während des Speicherns wandert mit
+    M.neu = M.neu.filter((f) => {
+      if (!M.geaendert.has(f.schluessel)) return false;
+      const da = M.felder.find((x) => x.schluessel.toLowerCase() === f.schluessel.toLowerCase());
+      if (!da) return true;
+      const wert = M.geaendert.get(f.schluessel);
+      M.geaendert.delete(f.schluessel);
+      if (wert !== da.wert) M.geaendert.set(da.schluessel, wert);
+      return false;
+    });
     metaZeichnen();
     metaStand();
     toast(r.gespeichert ? "Gespeichert. Rückgängig unter „Sortieren → Bisherige Läufe“." + (r.warnungen.length ? ` Hinweis: ${r.warnungen.join("; ")}` : "")
@@ -1056,7 +1081,7 @@ async function zeigeDetail(id) {
       `<div class="box" data-g="${g.id}" style="left:${g.x * 100}%;top:${g.y * 100}%;width:${g.w * 100}%;height:${g.h * 100}%">${g.name ? `<span>${esc(g.name)}</span>` : ""}</div>`).join("");
     d.innerHTML = `
       <div class="detail-bild"><div style="position:relative;display:inline-block;max-width:100%" id="bildrahmen">
-        <img id="detail-img" src="/api/ansicht/${id}?kante=1600" alt="">${boxen}</div></div>
+        <img id="detail-img" src="/api/ansicht/${id}?kante=1600&v=${b.stand}" alt="">${boxen}</div></div>
       <div class="detail-info">
         <div class="zeile zwischen"><h3>${esc(b.name)}</h3>
           <div class="zeile"><button class="knopf leicht" id="d-aehnlich">Ähnliche</button><button class="knopf leicht" id="d-explorer">Im Explorer</button><button class="knopf leicht" id="d-meta" title="Alle Metadaten der Datei anzeigen und bearbeiten">Metadaten</button><button class="knopf" id="d-kopieren">Kopieren</button></div></div>
@@ -1090,7 +1115,7 @@ async function zeigeDetail(id) {
       const img = ev.target;
       img.onerror = img.onclick = null;
       img.style.cursor = "default";
-      img.src = `/api/vorschau/${id}`;
+      img.src = `/api/vorschau/${id}?v=${b.stand}`;
       $(".detail-info", d).insertAdjacentHTML("afterbegin", `<div class="detail-fehlt">Die Datei ist nicht mehr da oder nicht lesbar. Zu sehen ist nur die gespeicherte Vorschau.</div>`);
     };
     $("#detail-img").onclick = (ev) => {
@@ -1098,9 +1123,11 @@ async function zeigeDetail(id) {
       const gross = $("#vollbild-img"), scharf = new Image(), vorerst = ev.target.src;
       vollbildZeigen(vorerst);
       scharf.onload = () => { if (gross.src === vorerst) gross.src = scharf.src; };
-      scharf.src = `/api/ansicht/${id}?kante=3000`;
+      scharf.src = `/api/ansicht/${id}?kante=3000&v=${b.stand}`;
     };
-    $("#d-aehnlich").onclick = () => aehnlicheZeigen(id, b.name);
+    // noch nicht analysiert: nur Bescheid sagen, die Suche und Auswahl nicht verwerfen
+    $("#d-aehnlich").onclick = () => (b.aehnlich_moeglich ? aehnlicheZeigen(id, b.name)
+      : toast("Dieses Bild ist noch nicht analysiert. Ähnliche Bilder gibt es erst nach dem Indexlauf.", true));
     $("#d-meta").onclick = () => metadatenZeigen(id, b);
     $("#d-explorer").onclick = () => api(`/api/bilder/${id}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true));
     $("#d-kopieren").onclick = () => kopieren([id]);  // nur dieses Bild, die Auswahl in der Liste bleibt
