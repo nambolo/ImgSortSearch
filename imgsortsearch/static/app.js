@@ -1293,7 +1293,7 @@ document.addEventListener("keydown", (e) => {
   }
   // markierte Gesichter abwählen, wie in der Suche die Bilder. In einem Feld gehört Esc dem Feld.
   if (e.key === "Escape" && PD.wahl.size && !PD.laeuft && $("#ansicht-personen").classList.contains("aktiv")
-    && !document.activeElement.matches("input:not([type=checkbox]), select")) { PD.wahl.clear(); pdAuswahlZeigen(); return; }
+    && !document.activeElement.matches("input:not([type=checkbox]), select")) { PD.wahl.clear(); PD.spanne = []; pdAuswahlZeigen(); return; }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
   const feld = document.activeElement;
@@ -1435,7 +1435,8 @@ function zeichneThemen() {
     + (kats.some((k) => k.zusatz) ? `<optgroup label="Zusätzlich">${kats.filter((k) => k.zusatz).map((k) => opt(k, wert)).join("")}</optgroup>` : "");
   $("#themen-gitter").innerHTML = themenDaten.themen.map((t, i) =>
     `<div class="thema" style="border-left-color:${farbeAus(kats, t.kategorie)}">
-      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="Bilder zu diesem Thema anzeigen">${bilderText(t.anzahl)}</span></div>
+      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="${t.offen
+        ? "Das Bildmodell wird noch geladen oder ist nicht verfügbar (siehe Einstellungen)" : "Bilder zu diesem Thema anzeigen"}">${t.offen ? "noch nicht gezählt" : bilderText(t.anzahl)}</span></div>
       <input value="${esc(t.prompt || "")}" data-prompt="${i}" placeholder="Beschreibung für das Bildmodell">
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
       ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="/api/vorschau/${id}" alt="">`).join("")}</div>` : ""}
@@ -1514,11 +1515,16 @@ $("#kat-neu").onclick = kategorieHinzufuegen;
 $("#neue-kat").addEventListener("keydown", (e) => { if (e.key === "Enter") kategorieHinzufuegen(); });
 $("#thema-neu").onclick = themaHinzufuegen;
 ["#neues-thema", "#neues-thema-prompt"].forEach((s) => $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") themaHinzufuegen(); }));
+// Kategorien der Arbeitszeit-Regel (Einstellungen), die es nicht als Hauptkategorie gibt: die Regel zählt dann nicht
+function arbeitszeitOhneKategorie() {
+  const az = S.einst.arbeitszeit || {};
+  return az.aktiv === false ? [] : [az.kategorie, az.kategorie_freizeit].filter((k) => k && !S.kategorien.includes(k));
+}
 $("#themen-speichern").onclick = async () => {
   // Eingetippt, aber „Hinzufügen“ nicht gedrückt: ging beim Speichern still verloren
   if (!kategorieHinzufuegen() || !themaHinzufuegen()) return;
   const themen = themenDaten.themen.map(({ name, prompt, kategorie }) => ({ name, prompt, kategorie }));
-  const stand = themenStand;
+  const stand = themenStand, vorherOhne = arbeitszeitOhneKategorie();
   const knopf = $("#themen-speichern");
   knopf.disabled = true;  // Doppelklick: nicht zweimal speichern und einordnen
   try {
@@ -1526,7 +1532,11 @@ $("#themen-speichern").onclick = async () => {
     if (themenStand === stand) themenGeaendert = false;
     zeigeThemenStand();
     await ladeGrundlagen();
-    toast("Gespeichert. Bilder werden neu eingeordnet …");
+    // entfernt oder auf „zusätzlich“ gestellt: sonst rutschten Bilder ohne erkennbaren Grund nach „Unklar“
+    const ohne = arbeitszeitOhneKategorie().filter((k) => !vorherOhne.includes(k));
+    if (ohne.length) toast(`Gespeichert. Achtung: Arbeitszeit und Freizeit zählen nicht mehr für ${ohne.map((k) => `„${k}“`).join(" und ")}. `
+      + "In den Einstellungen kannst du dafür eine andere Kategorie wählen.", true);
+    else toast("Gespeichert. Bilder werden neu eingeordnet …");
     setTimeout(status, 800);  // status() frischt Zahlen und Treffer auf, sobald das Einordnen fertig ist
   } catch (e) { toast(e.message, true); } finally { knopf.disabled = false; }
 };
@@ -1699,7 +1709,7 @@ async function ladeVorschlaege() {
   const name = (p) => p.name ? esc(p.name) : "unbenannt";
   $("#pv-liste").innerHTML = r.gruppen.map((g, i) => `<div class="vorschlag" data-i="${i}">
     <div class="pv-person pv-anker"><img src="/api/gesicht/${g.person.titel_gesicht}" alt="" data-p="${g.person.id}">
-      <span>${name(g.person)}</span><small>${bilderText(g.person.bilder)}</small></div>
+      <span title="${name(g.person)}">${name(g.person)}</span><small>${bilderText(g.person.bilder)}</small></div>
     <div class="pv-kandidaten">${g.kandidaten.map((k) => `<label class="pv-person pv-kandidat" title="Ähnlichkeit ${Math.round(k.aehnlichkeit * 100)} %">
       <img src="/api/gesicht/${k.titel_gesicht}" alt="" data-p="${k.id}"><input type="checkbox" ${pvAb.has(`${g.person.id}:${k.id}`) ? "" : "checked"} data-k="${k.id}">
       <small>${bilderText(k.bilder)}</small></label>`).join("")}</div>
@@ -1749,6 +1759,7 @@ async function vergleichZeigen(a, b) {
   if (nr !== PV.vergleichNr) return;  // inzwischen ein anderes Gesicht angeklickt
   const reihe = (liste) => liste.gesichter.map((id) => `<img src="/api/gesicht/${id}" alt="" loading="lazy">`).join("");
   $("#pv-v-a").textContent = `${a.name || "Gruppe"} (${bilderText(a.bilder)})`;
+  $("#pv-v-a").title = a.name || "";  // sehr lange Namen sind in der Zeile gekürzt
   $("#pv-v-b").textContent = `Vorschlag (${bilderText(b.bilder)}, ${Math.round(b.aehnlichkeit * 100)} % ähnlich)`;
   $("#pv-v-a-bilder").innerHTML = reihe(ga);
   $("#pv-v-b-bilder").innerHTML = reihe(gb);
@@ -1761,7 +1772,7 @@ $("#pv-spaeter").onclick = () => {
 };
 
 /* Gesichter einer Person: Fehler finden und korrigieren */
-const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null, laeuft: false };
+const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null, spanne: [], laeuft: false };
 let personNr = 0;
 async function personOeffnen(id, name, scrollen = true) {
   const nr = ++personNr;
@@ -1769,8 +1780,10 @@ async function personOeffnen(id, name, scrollen = true) {
   if (!scrollen) await mausGedrueckt;  // nur aufgefrischt: der Klick auf ein Gesicht ginge sonst verloren
   if (nr !== personNr) return;  // inzwischen eine andere Person geöffnet oder geschlossen
   // dieselbe Person nur aufgefrischt: markierte Gesichter, die noch da sind, bleiben markiert
-  const bleibt = PD.id === id && !$("#person-detail").hidden ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
-  Object.assign(PD, { id, name, gesichter: r.gesichter, gesamt: r.gesamt, letzter: null });
+  const dieselbe = PD.id === id && !$("#person-detail").hidden;
+  const bleibt = dieselbe ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
+  Object.assign(PD, { id, name, gesichter: r.gesichter, gesamt: r.gesamt });
+  if (!dieselbe) Object.assign(PD, { letzter: null, spanne: [] });
   PD.wahl.clear();
   bleibt.forEach((g) => PD.wahl.add(g));
   $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${anzahlText(r.gesamt, "Gesicht", "Gesichter")}`
@@ -1789,14 +1802,17 @@ async function personOeffnen(id, name, scrollen = true) {
         vollbildZeigen(`/api/ansicht/${PD.gesichter[i].bild_id}?kante=2000`);
         return;
       }
-      if (e.shiftKey && PD.letzter != null) {
-        const [a, b] = [Math.min(PD.letzter, i), Math.max(PD.letzter, i)];
-        for (let k = a; k <= b; k++) PD.wahl.add(PD.gesichter[k].id);
+      const ids = PD.gesichter.map((g) => g.id), anfang = ids.indexOf(PD.letzter);
+      if (e.shiftKey && anfang >= 0) {
+        // wie in der Suche (waehle): der Anfang bleibt fest, ein kürzerer Bereich nimmt die zu viel markierten wieder weg
+        PD.spanne.forEach((g) => PD.wahl.delete(g));
+        PD.spanne = ids.slice(Math.min(anfang, i), Math.max(anfang, i) + 1).filter((g) => !PD.wahl.has(g));
+        PD.spanne.forEach((g) => PD.wahl.add(g));
       } else {
-        const gid = PD.gesichter[i].id;
-        PD.wahl.has(gid) ? PD.wahl.delete(gid) : PD.wahl.add(gid);
+        PD.wahl.has(ids[i]) ? PD.wahl.delete(ids[i]) : PD.wahl.add(ids[i]);
+        PD.letzter = ids[i];
+        PD.spanne = [];
       }
-      PD.letzter = i;
       pdAuswahlZeigen();
     };
   });
@@ -1809,6 +1825,7 @@ async function personOeffnen(id, name, scrollen = true) {
     `<option value="neu">Neue Person …</option>`;
   pdAuswahlZeigen();
   $("#person-detail").hidden = false;
+  if (!dieselbe) $("#pd-gesichter").scrollTop = 0;  // die unsichersten stehen oben, die Scrollstelle galt der vorigen Person
   if (scrollen) $("#person-detail").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 function pdAuswahlZeigen() {
