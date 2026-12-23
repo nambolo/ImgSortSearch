@@ -188,7 +188,14 @@ class Zustand:
 
     def _personen_zuordnen(self):
         self.indexer.status["meldung"] = "Gesichter werden Personen zugeordnet ..."
-        personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
+        erg = personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
+        # Eingeordnet wurde vor dem Gruppieren: eine Regel "beschreibung_enthaelt: Anna" kannte die neuen Bilder von
+        # Anna da noch nicht und griff erst beim nächsten Indexlauf
+        if erg.get("geaendert") and self.regeln_mit("beschreibung_enthaelt"):
+            alle_neu_einordnen(self.db, self.e, self.m)
+
+    def regeln_mit(self, *bedingungen: str) -> bool:
+        return any(b in r for r in self.e.get("regeln") or [] for b in bedingungen)
 
 
 def _pfad_eingabe(text) -> str:
@@ -1149,9 +1156,25 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             "AND g.modell IS NOT ? LIMIT 1", (modelle.GESICHT_KENNUNG,)) is not None
         return {"personen": personen.personen_liste(z.db), "gesichter_offen": offen, "modellwechsel": bool(wechsel)}
 
+    regeln_wartet = threading.Event()
+
+    def _regeln_anwenden(*bedingungen: str):
+        """Personen oder Gesichtszahlen haben sich geändert: Regeln, die davon abhängen (Name im Suchtext, "mit/ohne
+        Gesichter"), gleich neu anwenden. Ein laufender Indexlauf ordnet am Ende selbst neu ein."""
+        def lauf():
+            with z.db.einordnen_lock:
+                regeln_wartet.clear()  # ab hier Geändertes braucht einen weiteren Durchgang
+                z.neu_einordnen()
+        if z.regeln_mit(*bedingungen) and not z.indexer.status["laeuft"] and not regeln_wartet.is_set():
+            regeln_wartet.set()  # viele Korrekturen nacheinander: nicht für jede alle Bilder durchgehen
+            threading.Thread(target=lauf, daemon=True).start()
+
     @app.post("/api/personen/neu-gruppieren")
     def personen_gruppieren():
-        return personen.neu_gruppieren(z.db, z.e.werte)
+        erg = personen.neu_gruppieren(z.db, z.e.werte)
+        if erg.get("geaendert"):
+            _regeln_anwenden("beschreibung_enthaelt")
+        return erg
 
     def personen_pruefen(*ids) -> None:
         """Gibt es diese Personen noch? Nach einem Neugruppieren (läuft nach jedem Indexlauf von selbst)
@@ -1172,7 +1195,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def person_benennen(person_id: int, daten: dict = Body(...)):
         with z.db.schreib_lock:
             personen_pruefen(person_id)
-            return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
+            pid = personen.umbenennen(z.db, person_id, daten.get("name", ""))
+        _regeln_anwenden("beschreibung_enthaelt")
+        return {"id": pid}
 
     vorschlag_cache: dict = {}
 
@@ -1191,6 +1216,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
             ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
                                                [int(i) for i in daten.get("nein", [])])
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ziel": ziel}
 
     @app.post("/api/personen/verschieden")
@@ -1205,6 +1231,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         with z.db.schreib_lock:
             personen_pruefen(daten["ziel"], *daten["quellen"])
             ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ok": True, "ziel": ziel}
 
     @app.get("/api/personen/{person_id}/gesichter")
@@ -1244,18 +1271,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
                                              "neu laden und es noch einmal versuchen.")
             personen.nicht_diese_person(z.db, ids)
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ok": True}
-
-    def _regeln_mit_gesichtern_anwenden():
-        """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
-        if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
-            threading.Thread(target=z.neu_einordnen, daemon=True).start()
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
         with z.db.schreib_lock:
             personen.kein_gesicht(z.db, _gesicht_ids(daten))
-        _regeln_mit_gesichtern_anwenden()
+        _regeln_anwenden("mit_gesichtern", "beschreibung_enthaelt")
         return {"ok": True}
 
     @app.post("/api/gesichter/zuweisen")
@@ -1265,7 +1288,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 personen_pruefen(daten["person"])
             pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
                                     daten.get("name", ""))
-        _regeln_mit_gesichtern_anwenden()
+        _regeln_anwenden("mit_gesichtern", "beschreibung_enthaelt")
         return {"person": pid}
 
     @app.post("/api/gesicht/{gesicht_id}/entfernen")
