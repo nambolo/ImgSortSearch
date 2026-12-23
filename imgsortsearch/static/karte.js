@@ -40,9 +40,17 @@ function grundkarte(karte) {
   return kacheln;
 }
 
+function zoomKnoepfe(karte) {
+  L.control.zoom({ zoomInTitle: "Vergrößern", zoomOutTitle: "Verkleinern" }).addTo(karte);
+}
+
+// Nach einem Indexlauf oder dem Bearbeiten von Metadaten (Foto gedreht) neue Adressen: sonst zeigte der Browser bis zum
+// Neuladen der Seite weiter das alte Bild
+function vorschauAdresse(id) { return `/api/vorschau/${id}?v=${S.bilderNr}`; }
+
 function fotoIcon(id) {
   return L.divIcon({ className: "", iconSize: [38, 38], iconAnchor: [19, 19],
-    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(/api/vorschau/${id})"></div>` });
+    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(${vorschauAdresse(id)})"></div>` });
 }
 
 function gruppenIcon(gruppe) {
@@ -50,11 +58,16 @@ function gruppenIcon(gruppe) {
   const groesse = n < 10 ? 46 : n < 100 ? 54 : 62;
   const erstes = gruppe.getAllChildMarkers()[0];
   return L.divIcon({ className: "", iconSize: [groesse, groesse], iconAnchor: [groesse / 2, groesse / 2],
-    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(/api/vorschau/${erstes.bildId})"><b>${n.toLocaleString("de")}</b></div>` });
+    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(${vorschauAdresse(erstes.bildId)})"><b>${n.toLocaleString("de")}</b></div>` });
 }
 
 function karteAnlegen() {
-  K.karte = L.map("landkarte", { worldCopyJump: true, minZoom: 2, zoomSnap: 0.5, boxZoom: false });
+  K.karte = L.map("landkarte", { worldCopyJump: true, minZoom: 2, zoomSnap: 0.5, boxZoom: false, zoomControl: false,
+    // nach oben und unten ist an den Polen Schluss: sonst ließ sich die Karte ganz aus dem Bild schieben
+    maxBounds: [[-85.06, -36000], [85.06, 36000]], maxBoundsViscosity: 1,
+    // mit Schwung losgelassen glitt sie sekundenlang um mehrere Welten weiter, unterwegs ohne Fotos und Ländergrenzen
+    inertiaMaxSpeed: 1000 });
+  zoomKnoepfe(K.karte);
   K.karte.setView([30, 10], 2);
   K.kacheln = grundkarte(K.karte);
   K.online = !!(S.einst.karte && S.einst.karte.online);
@@ -75,11 +88,20 @@ function karteAnlegen() {
   K.gruppe.on("clusterclick", gruppeZeigen).on("clusterkeypress", beiEingabe(gruppeZeigen));
   K.gruppe.on("click", fotoZeigen).on("keypress", beiEingabe(fotoZeigen));
   K.gruppe.addTo(K.karte);
-  K.karte.on("moveend", kopienWechseln);
+  K.karte.on("moveend", () => { if (!zurueckZurMitte()) kopienWechseln(); });
   // Die Fläche ändert sich auch ohne Fenstergröße (Hinweisleiste über den Ansichten geht auf oder zu):
   // sonst bliebe unten ein Streifen ohne Kartenbilder. Versteckt (Höhe 0) nichts tun.
   new ResizeObserver(() => { if ($("#landkarte").clientHeight) K.karte.invalidateSize(); }).observe($("#landkarte"));
   bereichAuswahl();
+}
+
+// „worldCopyJump“ greift nur beim Ziehen. Mit dem Mausrad am Rand vergrößert und verkleinert, wanderte die Karte immer
+// weiter auf entfernte Kopien der Welt, für die es keine Ländergrenzen mehr gibt: übrig blieb eine leere Fläche.
+function zurueckZurMitte() {
+  const c = K.karte.getCenter();
+  if (Math.abs(c.lng) <= 180 || K.auswahlModus || K.karte.dragging.moving()) return false;
+  K.karte.setView(c.wrap(), K.karte.getZoom(), { animate: false });  // meldet selbst wieder „moveend“
+  return true;
 }
 
 // Die Weltkarte wiederholt sich nach links und rechts, ein Foto liegt aber nur auf einer der Kopien. Über den
@@ -130,7 +152,10 @@ function imRechteck(grenzen, m) {
 async function kartenHinweis() {
   try { K.info = await api("/api/karte/info"); } catch { return; }
   const h = $("#k-hinweis");
+  const getrennt = K.getrennt;
   K.getrennt = K.info.online && K.info.offline;
+  // Verbindung wieder da: in beiden Karten nachholen, was fehlt, auch in der gerade nicht sichtbaren
+  if (getrennt && K.info.online && !K.getrennt) [K.kacheln, miniKacheln].forEach(fehlendeKacheln);
   clearTimeout(K.wiederTimer);
   if (K.getrennt) K.wiederTimer = setTimeout(wiederVerbinden, 10000);
   if (!K.info.online) {
@@ -153,17 +178,20 @@ async function kartenHinweis() {
 // Keine Verbindung: Der Server versucht es nach einer Pause wieder, Leaflet holt fehlende Kartenbilder aber nicht
 // von selbst nach. Der Hinweis bleibt, bis das erste Bild wirklich angekommen ist (oder erneut scheitert).
 async function wiederVerbinden() {
-  if (!$("#ansicht-karte").classList.contains("aktiv")) return;  // beim nächsten Öffnen prüft ladeKarte
+  const kacheln = $("#ansicht-karte").classList.contains("aktiv") ? K.kacheln
+    : miniKarte && miniKarte.getContainer().offsetParent ? miniKacheln : null;
+  if (!kacheln) { K.wiederTimer = setTimeout(wiederVerbinden, 10000); return; }  // gerade keine Karte zu sehen
   let info = null;
   try { info = await api("/api/karte/info"); } catch { /* Server antwortet nicht: später noch einmal */ }
   if (!info || (info.online && info.offline)) {
     clearTimeout(K.wiederTimer);
     K.wiederTimer = setTimeout(wiederVerbinden, 10000);
-  } else if (!fehlendeKacheln()) kartenHinweis();
+  } else if (!fehlendeKacheln(kacheln)) kartenHinweis();
 }
-function fehlendeKacheln() {
-  const leer = Object.values(K.kacheln._tiles).filter((k) => k.current && k.el.src === LEERE_KACHEL);
-  leer.forEach((k) => { k.el.src = K.kacheln.getTileUrl(k.coords); });
+function fehlendeKacheln(kacheln) {
+  if (!kacheln) return 0;
+  const leer = Object.values(kacheln._tiles).filter((k) => k.current && k.el.src === LEERE_KACHEL);
+  leer.forEach((k) => { k.el.src = kacheln.getTileUrl(k.coords); });
   return leer.length;
 }
 
@@ -224,12 +252,12 @@ async function ladePunkte(anpassen) {
 // Inzwischen aussortierte Fotos aus der offenen Leiste nehmen (und neue im gewählten Rechteck zeigen)
 function gezeigteAuffrischen() {
   if (!K.gezeigt) return;
-  const { ids, grenzen } = K.gezeigt;
+  const { ids, grenzen, bilderNr } = K.gezeigt;
   const da = grenzen ? [...K.marker.values()].filter((m) => imRechteck(grenzen, m))
     : ids.map((i) => K.marker.get(i)).filter(Boolean);
   if (!da.length) { fotosSchliessen(); return; }
   const alt = new Set(ids);
-  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
+  if (bilderNr !== S.bilderNr || da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
     const g = $("#k-fotos-gitter"), stand = g.scrollTop;
     zeigeFotos(da, grenzen);
     g.scrollTop = stand;
@@ -258,9 +286,7 @@ async function ladeKarte() {
     K.einpassen = false;
     K.ladeNr = (K.ladeNr || 0) + 1;  // was noch mit den alten Filtern unterwegs ist, gilt nicht mehr
   }
-  const getrennt = K.getrennt;
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
-  if (getrennt && !K.getrennt) fehlendeKacheln();  // Verbindung kam wieder, während eine andere Ansicht offen war
   // Kartenbilder abgeschaltet oder gelöscht: tief hineingezoomt bliebe nur eine graue Fläche
   if (K.kachelnNeu && !K.online && !K.ziel && K.info && !K.info.kacheln && K.karte.getZoom() > nahZoom()) K.karte.setZoom(nahZoom());
   K.kachelnNeu = false;
@@ -328,12 +354,12 @@ function zeigeFotos(marker, grenzen) {
   if (!marker.length) { $("#k-fotos").hidden = true; return; }
   // Gruppe oder Foto angeklickt: ein vorher aufgezogenes Rechteck gehört nicht zu diesen Fotos
   if (!grenzen && K.rechteck) { K.rechteck.remove(); K.rechteck = null; }
-  K.gezeigt = { ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
+  K.gezeigt = { bilderNr: S.bilderNr, ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
   $("#k-fotos-titel").textContent = `${marker.length.toLocaleString("de")} ${marker.length === 1 ? "Foto" : "Fotos"}`;
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";
   const max = 300;
   $("#k-fotos-gitter").innerHTML = marker.slice(0, max).map((m) =>
-    `<img loading="lazy" tabindex="0" role="button" src="/api/vorschau/${m.bildId}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
+    `<img loading="lazy" tabindex="0" role="button" src="${vorschauAdresse(m.bildId)}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
     + (marker.length > max ? `<div class="hinweis">… und ${(marker.length - max).toLocaleString("de")} weitere. „In der Suche zeigen“ zeigt alle.</div>` : "");
   $("#k-fotos").hidden = false;
   $("#k-fotos-gitter").scrollTop = 0;  // sonst begänne die nächste Gruppe dort, wohin die vorige gescrollt war
@@ -342,7 +368,7 @@ function zeigeFotos(marker, grenzen) {
 $("#k-fotos-gitter").addEventListener("click", (e) => {
   const img = e.target.closest("img[data-id]");
   if (!img) return;
-  vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000`);
+  vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000&v=${S.bilderNr}`);
 });
 $("#k-fotos-gitter").addEventListener("keydown", (e) => {  // mit der Tabulatortaste erreicht: Eingabetaste wie Klick
   if (e.key === "Enter" && e.target.matches("img[data-id]")) { e.preventDefault(); e.target.click(); }
@@ -378,12 +404,17 @@ $("#k-ausschnitt").onclick = () => inSucheZeigen(K.karte.getBounds(), "Kartenaus
 /* ------------------------------------------------------------ Bereich aufziehen */
 
 function bereichAuswahl() {
-  let start = null;
+  // Das Rechteck, das gerade aufgezogen wird. Das bisherige (K.rechteck) bleibt mit seiner Fotoleiste stehen, bis das
+  // neue fertig ist: nach einem bloßen Klick oder Esc stand die Leiste sonst ohne ihren Rahmen da.
+  let start = null, neu = null;
   const ende = () => {
+    if (neu) neu.remove();
+    start = neu = null;
     K.auswahlModus = false;
     $("#k-bereich").classList.remove("aktiv");
     $("#landkarte").classList.remove("auswahl");
     K.karte.dragging.enable();
+    setTimeout(zurueckZurMitte);  // im Bereichsmodus aufgeschoben
   };
   K.auswahlEnde = ende;
   $("#k-bereich").onclick = () => {
@@ -395,55 +426,51 @@ function bereichAuswahl() {
     toast("Mit gedrückter Maustaste ein Rechteck aufziehen");
   };
   const abschliessen = (e) => {
-    if (!start || !K.rechteck) return;
+    if (!start) return;
     if (e && e.type === "mouseup") {
       // sehr schnell gezogen: zwischen Drücken und Loslassen kam womöglich keine Bewegung an
       const g = K.karte.getSize(), p = K.karte.mouseEventToContainerPoint(e);
       const ecke = L.point(Math.min(g.x, Math.max(0, p.x)), Math.min(g.y, Math.max(0, p.y)));
-      K.rechteck.setBounds(L.latLngBounds(start, K.karte.containerPointToLatLng(ecke)));
+      neu.setBounds(L.latLngBounds(start, K.karte.containerPointToLatLng(ecke)));
     }
-    start = null;
+    const rahmen = neu, b = rahmen.getBounds();
+    neu = null;
     ende();
-    const b = K.rechteck.getBounds();
     const a = K.karte.latLngToContainerPoint(b.getNorthWest()), z = K.karte.latLngToContainerPoint(b.getSouthEast());
-    if (Math.abs(a.x - z.x) < 6 && Math.abs(a.y - z.y) < 6) {  // nur geklickt, kein Rechteck
-      K.rechteck.remove(); K.rechteck = null;
-      return;
-    }
+    if (Math.abs(a.x - z.x) < 6 && Math.abs(a.y - z.y) < 6) { rahmen.remove(); return; }  // nur geklickt, kein Rechteck
+    if (K.rechteck) K.rechteck.remove();
+    K.rechteck = rahmen;
     const drin = [...K.marker.values()].filter((m) => imRechteck(b, m));
     if (!drin.length) { toast("In diesem Bereich sind keine Fotos."); fotosSchliessen(); return; }
     zeigeFotos(drin, b);
   };
   // Esc: ein angefangenes Rechteck verwerfen, sonst die Fotoleiste schließen
-  window.karteAbbrechen = () => {
-    if (!K.auswahlModus) { fotosSchliessen(); return; }
-    if (start) { start = null; K.rechteck.remove(); K.rechteck = null; }
-    ende();
-  };
+  window.karteAbbrechen = () => { if (K.auswahlModus) ende(); else fotosSchliessen(); };
   K.karte.on("mousedown", (e) => {
     if (!K.auswahlModus) return;
     // Maus außerhalb der Karte losgelassen (z. B. über der Leiste): trotzdem abschließen
     document.addEventListener("mouseup", abschliessen, { once: true });
+    if (neu) neu.remove();
     start = e.latlng;
-    if (K.rechteck) K.rechteck.remove();
-    K.rechteck = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
+    neu = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
   });
   K.karte.on("mousemove", (e) => {
     if (start && e.originalEvent.buttons === 0) { abschliessen(); return; }
-    if (start && K.rechteck) K.rechteck.setBounds(L.latLngBounds(start, e.latlng));
+    if (start) neu.setBounds(L.latLngBounds(start, e.latlng));
   });
 }
 
 /* ------------------------------------------------------------ kleine Karte beim Bild */
 
-let miniKarte = null;
+let miniKarte = null, miniKacheln = null;
 window.miniKarteZeigen = (el, lat, lon, id) => {
-  if (miniKarte) { miniKarte.remove(); miniKarte = null; }
+  if (miniKarte) { miniKarte.remove(); miniKarte = miniKacheln = null; }
   if (!el) return;
   const online = !!(S.einst.karte && S.einst.karte.online);
-  miniKarte = L.map(el, { zoomControl: true, scrollWheelZoom: false, attributionControl: true });
+  miniKarte = L.map(el, { zoomControl: false, scrollWheelZoom: false, attributionControl: true });
+  zoomKnoepfe(miniKarte);
   miniKarte.setView([lat, lon], online ? 14 : 5);
-  grundkarte(miniKarte);
+  miniKacheln = grundkarte(miniKarte);
   L.circleMarker([lat, lon], { radius: 7, color: "#fff", weight: 2, fillColor: "#8b5cf6", fillOpacity: 1 })
     .addTo(miniKarte).bindTooltip("Auf der großen Karte zeigen").on("click", () => window.karteZeigen(lat, lon, id));
 };

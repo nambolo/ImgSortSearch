@@ -124,6 +124,7 @@ const S = {
   modus: localStorage.getItem("modus") || "raster",
   person: null, personName: "", aehnlich: null, bildSuche: null, bereich: null,
   laedt: false, quellenFehlen: [], sortierNr: 0,
+  bilderNr: 0,  // zählt, wann sich Vorschaubilder geändert haben können (Adressen der Bilder auf der Karte)
 };
 
 // Pfad aus einem Eingabefeld: „Als Pfad kopieren“ im Explorer setzt Anführungszeichen drumherum
@@ -252,6 +253,7 @@ async function status() {
       if (e.pfade_geaendert) ergebnisNeu();
     }
     if (S.indexLief && !i.laeuft) {
+      S.bilderNr++;
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
@@ -1012,6 +1014,7 @@ $("#meta-speichern").onclick = async () => {
   const fertig = (a) => { if (M.geaendert.get(a.schluessel) === a.wert) M.geaendert.delete(a.schluessel); };
   try {
     const r = await api(`/api/bild/${id}/metadaten`, { json: { aenderungen } });
+    S.bilderNr++;  // womöglich gedreht
     if (M.id !== id) {  // inzwischen geschlossen oder ein anderes Bild offen: dessen Felder nicht überschreiben
       toast(r.gespeichert && !r.warnungen.length ? "Metadaten gespeichert." : r.warnungen.join("; "), !!r.warnungen.length);
       if (S.fokus === id && S.modus === "liste") zeigeDetail(id);
@@ -2168,6 +2171,7 @@ async function ladeProtokolle() {
 // Dateien wurden verschoben, umbenannt oder zurückgelegt: Suchergebnis neu holen, Auswahl behalten.
 // Eine Suche per Foto nicht verwerfen, sondern neu stellen.
 function ergebnisNeu() {
+  S.bilderNr++;
   if (S.fotoLaeuft) return;  // gleich kommen ohnehin neue Treffer
   if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage, true).catch(() => suchen());
   else suchen(false, true);
@@ -3099,9 +3103,9 @@ async function quelleEntfernen(pfad) {
     let ausIndex = false;
     if (anzahl > 0) {
       const w = await frage("Bilder-Ordner entfernen",
-        `<p><b>${esc(pfad)}</b></p><p>Im Index sind ${anzahl.toLocaleString("de-DE")} Bilder aus diesem Ordner.
-         Sollen sie auch aus dem Index entfernt werden? Dann tauchen sie in Suche und Sortieren nicht mehr auf.</p>
-         <p>Die Dateien selbst werden nicht angefasst. Behältst du sie im Index, müssen sie beim erneuten
+        `<p><b>${esc(pfad)}</b></p><p>Im Index ${anzahl === 1 ? "ist 1 Bild" : `sind ${bilderText(anzahl)}`} aus diesem Ordner.
+         ${anzahl === 1 ? "Soll es" : "Sollen sie"} auch aus dem Index entfernt werden? In Suche und Sortieren ${anzahl === 1 ? "taucht es" : "tauchen sie"} dann nicht mehr auf.</p>
+         <p>Die Dateien selbst werden nicht angefasst. Was im Index bleibt, muss beim erneuten
          Hinzufügen nicht neu analysiert werden.</p>`,
         "Aus dem Index entfernen", "Im Index behalten");
       if (w === false) return;
@@ -3114,7 +3118,7 @@ async function quelleEntfernen(pfad) {
     await status();
     zeichneQuellen();
     if (ausIndex) trefferAuffrischen();
-    toast(ausIndex ? `Ordner entfernt, ${erg.entfernt.toLocaleString("de-DE")} Bilder aus dem Index genommen` : "Ordner entfernt");
+    toast(ausIndex ? `Ordner entfernt, ${bilderText(erg.entfernt)} aus dem Index genommen` : "Ordner entfernt");
   } catch (e) { toast(e.message, true); }
 }
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
@@ -3125,8 +3129,8 @@ async function quellenSpeichern(neu) {
     S.einst = await einstSenden(() => ({ quellen }));
     await status();
     zeichneQuellen();
-    const fehlt = quellen.filter((q) => S.quellenFehlen.includes(q));
-    if (fehlt.length) toast(`Ordner nicht gefunden: ${fehlt.join(", ")}`, true); else toast("Bilder-Ordner gespeichert");
+    // nur der neue: ein anderer, gerade abgezogener Ordner ist in der Liste ohnehin rot markiert
+    if (S.quellenFehlen.includes(neu)) toast(`Ordner nicht gefunden: ${neu}`, true); else toast("Bilder-Ordner gespeichert");
     return true;
   }
   catch (e) {

@@ -313,6 +313,8 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 .leaflet-container { font: inherit; background: #1b2638; }
 .leaflet-container a { color: var(--akzent2); }
 .leaflet-bar a, .leaflet-bar a:hover { background: var(--flaeche2); color: var(--text); border-bottom-color: var(--linie); }
+.leaflet-bar a.leaflet-disabled, .leaflet-bar a.leaflet-disabled:hover { background: var(--flaeche); color: var(--text3); }
+.leaflet-bar a { user-select: none; }
 .leaflet-control-attribution { background: rgba(15,17,21,.75) !important; color: var(--text3); }
 .foto-punkt { border-radius: 50%; border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.55); background: #333 center/cover no-repeat; }
 .foto-gruppe { position: relative; border-radius: 12px; border: 2px solid #fff; box-shadow: 0 3px 10px rgba(0,0,0,.6); background: #333 center/cover no-repeat; }
