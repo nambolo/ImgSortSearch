@@ -113,3 +113,43 @@ def test_breite_ist_immer_eine_zahl(wert, erwartet):
     info = metadata.BildInfo(pfad=Path("a.jpg"))
     metadata._aus_exiftool(info, {"ImageWidth": wert, "ImageHeight": 3000})
     assert (info.breite, info.hoehe) == (erwartet, 3000)
+
+
+# ------------------------------------------------------------------ Texterkennung mitten im Lauf umgestellt
+
+@pytest.mark.parametrize("vorher, waehrend", [("text_bilder", "alle"), ("alle", "aus")])
+def test_texterkennung_im_lauf_umgestellt(zustand, heim, monkeypatch, vorher, waehrend):
+    """Der gerade laufende Stapel hakte seine Bilder nach der alten Einstellung ab, sie wurden nie mehr gelesen."""
+    from fastapi.testclient import TestClient
+    from imgsortsearch import indexer
+    from imgsortsearch.server import erstelle_app
+    c = TestClient(erstelle_app(zustand), headers={"x-imgsortsearch": "1"})
+
+    def stelle(modus):
+        assert c.post("/api/einstellungen", json={"ocr": {"modus": modus}}).status_code == 200
+    stelle(vorher)
+    gelesen = []
+    zustand.m._ocr = SimpleNamespace(lesen=lambda img: gelesen.append(1) or "Text")
+    umgestellt = []
+
+    class Endungen(set):
+        """Stellt genau zwischen der Entscheidung über ein Bild und dem Speichern um."""
+        def __contains__(self, endung):
+            if vorher == "text_bilder" and not umgestellt and endung == ".jpg":
+                umgestellt.append(1)
+                stelle(waehrend)
+            return super().__contains__(endung)
+    monkeypatch.setattr(indexer, "TEXT_ENDUNGEN", Endungen(indexer.TEXT_ENDUNGEN))
+    text_stapel = indexer.Indexer._text_stapel
+
+    def stapel(self, geladen, vek_map, *a):
+        if vorher == "alle" and not umgestellt:
+            umgestellt.append(1)
+            stelle(waehrend)
+        return text_stapel(self, geladen, dict.fromkeys(vek_map, 0.0), *a)  # 0: sieht nicht nach Text aus
+    monkeypatch.setattr(indexer.Indexer, "_text_stapel", stapel)
+    _lauf(zustand)
+    assert umgestellt
+    stelle("alle")
+    _lauf(zustand)
+    assert [r["ocr_text"] for r in zustand.db.abfrage("SELECT ocr_text FROM bilder")] == ["Text"] * 5

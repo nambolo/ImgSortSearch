@@ -1353,7 +1353,10 @@ class Indexer:
                     continue
                 textlastig = r["textlastig"] or 0
             pfad = Path(z["pfad"])
-            lohnt = (e["ocr"]["modus"] == "alle" or textlastig >= 0.5
+            modus = e["ocr"]["modus"]
+            if modus == "aus":  # gerade ausgeschaltet: offen lassen, sonst galt das Bild auch nach dem Einschalten als gelesen
+                continue
+            lohnt = (modus == "alle" or textlastig >= 0.5
                      or pfad.suffix.lower() in TEXT_ENDUNGEN or any(w in pfad.name.lower() for w in ("screenshot", "bildschirmfoto")))
             if lohnt:
                 try:
@@ -1368,7 +1371,9 @@ class Indexer:
                     continue
                 self._als_erledigt("schritt_ocr", folge.erfolg())
             with self.db.verbindung() as v:
-                v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
+                # Inzwischen auf "alle" umgestellt: das Bild wurde nur übersprungen und soll noch gelesen werden
+                if lohnt or e["ocr"]["modus"] == modus:
+                    v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
 
     def _text_lesen(self, ocr, pfad: Path, img) -> str:
         if img.height > modelle.LANG_AB * img.width and hasattr(ocr, "lesen_lang"):
