@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -446,12 +447,12 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
     with db.verbindung() as v:
         v.executemany("UPDATE bilder SET tags=?, zusatz_auto=? WHERE id=?", updates)
     db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
-    db.zusatz_aktualisieren(zusatz, nur)
+    zusatz_neu = db.zusatz_aktualisieren(zusatz, nur)
     suchtext_neu: dict[int, str] = {}
-    if updates and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
-        # Diese Regeln lesen den Suchtext, und der enthält die Themen: mit dem alten Stand griff eine Regel auf ein
+    if (updates or zusatz_neu) and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
+        # Diese Regeln lesen den Suchtext, und der enthält Themen und Zusatzkategorien: mit dem alten Stand griff eine Regel auf ein
         # neues Thema erst beim zweiten Einordnen
-        ids_neu = [u[2] for u in updates]
+        ids_neu = sorted({*(u[2] for u in updates), *zusatz_neu})
         for start in range(0, len(ids_neu), 500):
             teil = ids_neu[start:start + 500]
             suchtext_neu.update((r["id"], r["suchtext"]) for r in db.abfrage(
@@ -1655,12 +1656,16 @@ def _dauer_text(sek: float) -> str:
 SATZZEICHEN = "\"'„“”‚‘’«»,;:!?()[]{}"
 
 
+_SATZENDE = re.compile(r"(?<=[^\W\d_]{5})(?:\.+|…)(?=[\"'”“’‘«»)\]!?]*$)")
+
+
 def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     """SQL-Bedingung: alle Wörter müssen im Suchtext vorkommen."""
     # Anführungszeichen und Satzzeichen am Wortrand ("„Rechnung“", "Müller,") gehören nicht zum Begriff;
-    # Punkte bleiben (Dateinamen wie "IMG_0001.jpg")
+    # Punkte bleiben (Dateinamen wie "IMG_0001.jpg", "St. Gallen"), außer am Ende eines längeren Worts ("am Strand.")
     paare = []  # (Wort wie im Suchtext, andere Schreibweise oder dasselbe)
     for roh in (begriffe or "").split():
+        roh = _SATZENDE.sub("", roh)
         # "München" findet auch den Ordner "Muenchen", "Muenchen" auch München
         anders = mit_umlaut_e(roh).strip(SATZZEICHEN)
         for w in (w.strip(SATZZEICHEN) for w in normalisiere(roh).split()):
