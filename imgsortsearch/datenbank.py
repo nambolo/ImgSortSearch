@@ -90,7 +90,9 @@ CREATE TABLE IF NOT EXISTS protokolle (
 # Buchstaben, die Unicode nicht in Grundbuchstabe und Akzent zerlegt: "Lodz", "Tromso" und "Alacati" fanden sonst
 # Łódź, Tromsø und Alaçatı nicht (auf einer deutschen Tastatur lassen sie sich nicht tippen)
 _SONDERBUCHSTABEN = str.maketrans({"ß": "ss", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "ħ": "h", "ı": "i",
-                                   "æ": "ae", "œ": "oe", "þ": "th"})
+                                   "æ": "ae", "œ": "oe", "þ": "th",
+                                   # aus Word oder vom Handy: "O’Brien", "Anna‑Lena" (geschützter Bindestrich)
+                                   "’": "'", "‘": "'", "ʼ": "'", "‐": "-", "‑": "-", "–": "-", "—": "-"})
 
 
 def normalisiere(text: str) -> str:
@@ -441,8 +443,8 @@ class Datenbank:
         return n
 
     # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung,
-    # 3: Hersteller und Modell der Kamera, 4: ł, ø, ı ... vereinfacht)
-    SUCHTEXT_STAND = "4"
+    # 3: Hersteller und Modell der Kamera, 4: ł, ø, ı ... vereinfacht, 5: typografische Apostrophe und Bindestriche)
+    SUCHTEXT_STAND = "5"
 
     def suchtext_auffrischen(self) -> int:
         """Suchtext aller Bilder einmal neu bilden, wenn er mit einer älteren Version erstellt wurde."""

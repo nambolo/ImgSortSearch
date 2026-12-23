@@ -12,6 +12,7 @@ import gzip
 import json
 import logging
 import math
+import re
 import threading
 import time
 import urllib.error
@@ -36,8 +37,15 @@ KACHEL_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 KACHEL_ALTER_TAGE = 30        # danach bei Verbindung neu laden, sonst die alte weiter zeigen
 BENUTZER_KENNUNG = f"ImgSortSearch/{__version__} (+https://github.com/nambolo/imgsortsearch)"
 
+# erhöhen, wenn sich die Ortssuche ändert: dann werden die Orte aller Bilder einmal neu bestimmt (2: Bezirke wie "Lyon 03"
+# zählen zu ihrer Stadt)
+ORTE_STAND = "2"
+
 
 # ------------------------------------------------------------------ Ortsnamen
+
+_BEZIRK = re.compile(r".+ \d+\b")  # "Marseille 13", "Paris 15 Vaugirard"
+
 
 class Ortsliste:
     """Die mitgelieferte Ortsliste, nach Breitengrad sortiert für eine schnelle Umkreissuche."""
@@ -66,12 +74,20 @@ class Ortsliste:
         self.ew = np.array(ew, dtype=np.int64)[reihe]
         # als „Stadt“ für „bei …“ und den Ortsfilter zählen nur größere Orte, keine Stadtteile
         self.stadt = (self.ew >= STADT_EINWOHNER) & ~np.array(teil, dtype=bool)[reihe]
-        # nicht als Stadtteil markiert, aber einer: viel kleiner und nah an einer Großstadt (Billstedt, Hamburg)
+        self.namen = [namen[i] for i in reihe]
+        # nicht als Stadtteil markiert, aber einer: viel kleiner und nah an einer Großstadt (Billstedt, Hamburg), kleiner
+        # und fast in ihrer Mitte (Mokotów, Warschau) oder ein nummerierter Bezirk. Fotos aus der Innenstadt von Lyon
+        # standen sonst unter "Lyon 03", "Lyon 06" ... im Ortsfilter statt unter Lyon
         for i in np.flatnonzero(self.stadt):
-            n = self._naechster(self.lat[i], self.lon[i], 15, nur_staedte=True, groesser_als=self.ew[i] * 10)
+            lat_, lon_, ew_ = self.lat[i], self.lon[i], self.ew[i]
+            n = (self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_ * 10)
+                 or self._naechster(lat_, lon_, 5, nur_staedte=True, groesser_als=ew_ * 4))
+            if n is None and _BEZIRK.match(self.namen[i]):
+                n = self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_)
+                if n is not None and not self.namen[i].startswith(self.namen[n[0]] + " "):
+                    n = None
             if n is not None:
                 self.stadt[i] = False
-        self.namen = [namen[i] for i in reihe]
         self.cc = [cc[i] for i in reihe]
         self.region = [region[i] for i in reihe]
         self.alt = [alt[i] for i in reihe]
@@ -85,6 +101,8 @@ class Ortsliste:
         la, lo = self.lat[a:b], self.lon[a:b]
         dlon = (lo - lon + 180) % 360 - 180
         km = 111.2 * np.sqrt((la - lat) ** 2 + (dlon * math.cos(math.radians(lat))) ** 2)
+        # vor dem Vergleich: sonst gewann eine Großstadt knapp außerhalb des Umkreises, und es blieb gar keine übrig
+        km = np.where(km <= max_km, km, np.inf)
         if nur_staedte:
             km = np.where(self.stadt[a:b], km, np.inf)
         if groesser_als:
@@ -95,7 +113,7 @@ class Ortsliste:
             i = int(np.argmin(np.where(np.isfinite(km), rang, np.inf)))
         else:
             i = int(np.argmin(km))
-        if not np.isfinite(km[i]) or km[i] > max_km:
+        if not np.isfinite(km[i]):
             return None
         return a + i, float(km[i])
 
@@ -145,6 +163,10 @@ def _gps_schluessel(lat, lon) -> str:
 def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschritt=None, nur=None) -> int:
     """Ortsnamen für alle Bilder mit (neuen oder geänderten) GPS-Daten eintragen. Liefert die Anzahl.
     ``nur``: nur diese Bilder ansehen (z. B. GPS im Metadaten-Editor geändert)."""
+    if nur is None and db.meta("orte_stand") != ORTE_STAND:
+        with db.verbindung() as v:
+            v.execute("UPDATE bilder SET ort_fuer='' WHERE ort_fuer IS NOT NULL")
+            v.execute("INSERT OR REPLACE INTO meta VALUES ('orte_stand', ?)", (ORTE_STAND,))
     bed, par = "", []
     if nur is not None:
         nur = [int(i) for i in nur]
