@@ -163,9 +163,10 @@ class Einstellungen:
             try:
                 self.werte = _mische(STANDARD, self._lesen(self.datei))
             except ValueError:  # auch JSONDecodeError und UnicodeDecodeError
-                # beschädigte Datei sichern, sonst wäre sie beim nächsten Speichern weg
+                # beschädigte Datei sichern, sonst wäre sie beim nächsten Speichern weg. Als Kopie: lässt sich der vorige
+                # Stand gerade nicht schreiben (Platte voll), versucht es der nächste Start noch einmal
                 try:
-                    self.datei.replace(self.datei.with_name(self.datei.name + ".defekt"))
+                    shutil.copyfile(self.datei, self.datei.with_name(self.datei.name + ".defekt"))
                 except OSError:
                     pass
                 self._aus_sicherung()
@@ -182,10 +183,14 @@ class Einstellungen:
         Bilder-Ordner, Themen und Kategorien weg."""
         try:
             self.werte = _mische(STANDARD, self._lesen(self.sicherung))
-            self._schreiben(self.werte)
-            log.warning("Einstellungsdatei beschädigt, vorherigen Stand wiederhergestellt")
         except (OSError, ValueError):
             log.warning("Einstellungsdatei beschädigt, Standardwerte werden benutzt")
+            return
+        try:
+            self._schreiben(self.werte)
+            log.warning("Einstellungsdatei beschädigt, vorherigen Stand wiederhergestellt")
+        except OSError as ex:
+            log.warning("Einstellungsdatei beschädigt, vorheriger Stand gilt, ließ sich aber nicht speichern: %s", ex)
 
     def _schreiben(self, werte: dict) -> None:
         tmp = self.datei.with_suffix(".tmp")
@@ -213,8 +218,9 @@ class Einstellungen:
             werte = _mische(self.werte, neu, streng=True)
             try:
                 if self.datei.exists():
+                    self._lesen(self.datei)  # eine beschädigte Datei nicht über den heilen Stand davor legen
                     shutil.copyfile(self.datei, self.sicherung)
-            except OSError:
+            except (OSError, ValueError):
                 pass
             # erst speichern, dann übernehmen: sonst galt nach einem Fehler (Platte voll) bis zum Neustart etwas
             # anderes, als in der Datei steht

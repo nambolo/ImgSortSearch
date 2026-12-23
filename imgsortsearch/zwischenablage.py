@@ -100,7 +100,7 @@ def _per_powershell(pfade: list[str]) -> None:
     skript = Path(__file__).with_name("zwischenablage.ps1")
     try:
         proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass",
-                               "-File", str(skript), liste], text=True, capture_output=True, timeout=60,
+                               "-File", str(skript), liste], text=True, errors="replace", capture_output=True, timeout=60,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         Path(liste).unlink(missing_ok=True)

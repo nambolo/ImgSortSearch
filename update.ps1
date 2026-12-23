@@ -63,6 +63,15 @@ function StandHolen {
     if ($LASTEXITCODE -ne 0) { throw "Download von GitHub fehlgeschlagen (Internet?)" }
     $neu = Text (& $git rev-parse FETCH_HEAD)
     if (-not $neu) { throw "GitHub hat keinen Stand geliefert" }
+    # Nach einem Stromausfall koennen Programmdateien nur noch aus Nullen bestehen, bei gleicher Groesse und Zeit. git
+    # haelt sie dann fuer unveraendert, und kein Update ersetzte sie je. Ohne die gemerkten Zeiten vergleicht es den Inhalt.
+    if ($vorher) {
+        $index = Join-Path (Join-Path $Root ".git") "index"
+        if (Test-Path $index) { Remove-Item $index -Force }
+        & $git read-tree HEAD
+    }
+    $cache = Join-Path $Root "imgsortsearch\__pycache__"   # legt Python beim Start neu an
+    if (Test-Path $cache) { Remove-Item $cache -Recurse -Force -ErrorAction SilentlyContinue }
     $sauber = -not (Text (& $git status --porcelain --untracked-files=no))
     if ($LASTEXITCODE -ne 0) { $sauber = $false }   # nicht pruefbar: lieber neu setzen
     if ($vorher -eq $neu -and $sauber) {
@@ -80,7 +89,7 @@ function StandHolen {
     }
 }
 
-Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-22)" -ForegroundColor DarkGray
+Write-Host "ImgSortSearch-Update (Skriptstand 2026-12-23)" -ForegroundColor DarkGray
 try {
     # Laeuft das Programm noch? Dann koennen Dateien nicht sauber ersetzt werden.
     $py = Join-Path $Umg "venv\Scripts"
@@ -158,13 +167,16 @@ try {
         $merker = Join-Path $Umg "beschleunigung.txt"
         $wunsch = Join-Path $Umg "beschleunigung-wunsch.txt"
         $args2 = @("-OhneModelle")
-        if (Test-Path $wunsch) { $args2 += @("-Beschleunigung", (Text (Get-Content $wunsch -Raw))) }
+        # leer oder unlesbar (Stromausfall): neu erkennen, sonst lehnt install.ps1 jeden weiteren Aufruf ab
+        $gueltig = "auto", "nvidia", "directml", "cpu"
+        $w = if (Test-Path $wunsch) { Text (Get-Content $wunsch -Raw) } else { "" }
+        if ($gueltig -contains $w) { $args2 += @("-Beschleunigung", $w) }
         elseif (Test-Path $merker) {
             $b = Text (Get-Content $merker -Raw)
             # aeltere Installation: "nvidia" kam fast immer aus der automatischen Erkennung. Neu erkennen,
             # damit Laptops mit kleiner NVIDIA-Karte und Prozessorgrafik auf DirectML wechseln.
             if ($b -eq "nvidia") { $b = "auto" }
-            $args2 += @("-Beschleunigung", $b)
+            if ($gueltig -contains $b) { $args2 += @("-Beschleunigung", $b) }
         }
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "install.ps1") @args2
         if ($LASTEXITCODE -ne 0) { throw "Pakete konnten nicht aktualisiert werden" }

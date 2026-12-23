@@ -27,7 +27,7 @@ def _ueber_git(git: str) -> tuple[str, str] | None:
         # --git-dir: ist .git beschädigt, suchte git sonst in den Ordnern darüber und nannte den Stand eines fremden Projekts
         r = subprocess.run([git, f"--git-dir={WURZEL / '.git'}", "-C", str(WURZEL), "-c", f"safe.directory={WURZEL.as_posix()}",
                             "log", "-1", "--format=%h|%cd", "--date=format:%d.%m.%Y %H:%M"],
-                           capture_output=True, text=True, timeout=5,
+                           capture_output=True, text=True, errors="replace", timeout=5,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return None
