@@ -157,7 +157,7 @@ def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschrit
         return 0
     liste = ortsliste()
     cache: dict[str, dict] = {}
-    geaendert = []
+    geaendert = 0
     for start in range(0, len(offen), 500):
         if stop is not None and stop.is_set():
             break
@@ -174,14 +174,19 @@ def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschrit
                             r["gps_lat"], r["gps_lon"]))
         with db.verbindung() as v:
             # nur, wenn der Standort noch derselbe ist (inzwischen im Metadaten-Editor geändert: dort schon eingetragen)
-            v.executemany("UPDATE bilder SET ort=?, ort_name=?, ort_stadt=?, ort_land=?, ort_such=?, ort_fuer=? "
-                          "WHERE id=? AND gps_lat IS ? AND gps_lon IS ?", updates)
-        geaendert += [u[6] for u in updates]
+            v.executemany("UPDATE bilder SET ort=?, ort_name=?, ort_stadt=?, ort_land=?, ort_such=? "
+                          "WHERE id=? AND gps_lat IS ? AND gps_lon IS ?", [u[:5] + u[6:] for u in updates])
+        # Erst wenn der Ort auch im Suchtext steht, gilt das Bild als erledigt (ort_fuer). Wurde das Programm vorher
+        # geschlossen, war der Ort zwar zu sehen, aber dauerhaft nicht zu finden
+        db.suchtext_aktualisieren_viele(u[6] for u in updates)
+        with db.verbindung() as v:
+            v.executemany("UPDATE bilder SET ort_fuer=? WHERE id=? AND gps_lat IS ? AND gps_lon IS ?",
+                          [u[5:] for u in updates])
+        geaendert += len(updates)
         if fortschritt is not None:
-            fortschritt(len(geaendert), len(offen))
-    db.suchtext_aktualisieren_viele(geaendert)
+            fortschritt(geaendert, len(offen))
     ortsliste_freigeben()  # rund 40 MB, wird erst beim nächsten Indexlauf wieder gebraucht
-    return len(geaendert)
+    return geaendert
 
 
 def ortsliste_freigeben() -> None:
@@ -272,6 +277,7 @@ class Kacheln:
                 return da  # inzwischen von einer parallelen Anfrage geholt
             if time.time() < self.offline_bis:
                 return alt  # beim Warten kam heraus: keine Verbindung. Nicht jede Kachel einzeln 10 s versuchen
+            pause = self.offline_bis
             try:
                 daten = self._holen(url.format(z=z, x=x, y=y))
             except urllib.error.HTTPError as ex:
@@ -283,8 +289,10 @@ class Kacheln:
                 self.letzter_fehler = str(getattr(ex, "reason", ex))
                 self.offline_bis = time.time() + 60
                 return alt
-        self.offline_bis = 0.0
-        self.letzter_fehler = ""
+        # Hat der Kartenserver der zweiten Verbindung inzwischen "zu viele Anfragen" gemeldet, bleibt es bei der Pause
+        if self.offline_bis == pause:
+            self.offline_bis = 0.0
+            self.letzter_fehler = ""
         # eigener Name je Anfrage: Karte und kleine Karte im Detail holen dieselbe Kachel auch gleichzeitig
         tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
         try:
