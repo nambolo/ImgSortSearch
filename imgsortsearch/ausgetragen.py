@@ -44,6 +44,14 @@ def merken(db: Datenbank, ids: list[int], datei: Path, quellen: list[str]) -> No
         con.execute("CREATE TABLE main.personen_verschieden AS SELECT * FROM q.personen_verschieden WHERE "
                     "a IN (SELECT id FROM main.personen) OR b IN (SELECT id FROM main.personen)")
         con.execute("CREATE TABLE main.meta AS SELECT * FROM q.meta WHERE schluessel IN (?,?)", MODELLE)
+        # Wurde die Datei seit dem letzten Indexlauf bearbeitet, passt sie nicht zum Stand im Index: beide merken
+        con.execute("CREATE TABLE main.auf_platte (id INTEGER PRIMARY KEY, groesse INTEGER, mtime REAL)")
+        for i, pfad in con.execute("SELECT id, pfad FROM main.bilder").fetchall():
+            try:
+                st = Path(pfad).stat()
+            except OSError:
+                continue
+            con.execute("INSERT INTO main.auf_platte VALUES (?,?,?)", (i, st.st_size, st.st_mtime))
         con.execute("CREATE TABLE main.quellen (pfad TEXT)")
         con.executemany("INSERT INTO main.quellen VALUES (?)", [(str(x),) for x in quellen])
         con.execute("COMMIT")
@@ -55,15 +63,17 @@ def _einfuegen(v, tabelle: str, zeile: dict, spalten: set[str]) -> None:
               list(werte.values()))
 
 
-def _wieder_da(z, datei_quellen: list[str], quellen: list[str]) -> bool:
-    """Liegt die Datei unverändert wieder an ihrem Platz, und gehört sie noch in den Index?"""
+def _wieder_da(z, stand, datei_quellen: list[str], quellen: list[str]) -> bool:
+    """Liegt die Datei unverändert wieder an ihrem Platz, und gehört sie noch in den Index? ``stand``: Größe und Zeit
+    der Datei beim Aussortieren. Passten sie nicht zum Index (von außen bearbeitet), gilt der Eintrag trotzdem: der
+    nächste Indexlauf liest das Bild neu ein und behält Kategorien und Personen von Hand."""
     if _unter(z["pfad"], datei_quellen) and not _unter(z["pfad"], quellen):
         return False  # Bilder-Ordner inzwischen entfernt
     try:
         st = Path(z["pfad"]).stat()
     except OSError:
         return False
-    return st.st_size == z["groesse"] and abs(st.st_mtime - (z["mtime"] or 0)) <= 2
+    return any(st.st_size == s["groesse"] and abs(st.st_mtime - (s["mtime"] or 0)) <= 2 for s in (z, stand) if s)
 
 
 def zuruecklegen(db: Datenbank, datei: Path, quellen: list[str]) -> list[int]:
@@ -78,6 +88,7 @@ def zuruecklegen(db: Datenbank, datei: Path, quellen: list[str]) -> list[int]:
         meta = {r["schluessel"]: r["wert"] for r in con.execute("SELECT * FROM meta")}
         clip_alt = meta.get("clip_kennung") != db.meta("clip_kennung")
         gesicht_alt = meta.get("gesicht_modell") != db.meta("gesicht_modell")
+        hat_stand = con.execute("SELECT 1 FROM sqlite_master WHERE name='auf_platte'").fetchone()  # Läufe von früher: nein
         hat_pruefung = con.execute("SELECT 1 FROM sqlite_master WHERE name='dateipruefung'").fetchone()
         con.execute("CREATE INDEX IF NOT EXISTS ix_g ON gesichter(bild_id)")
         con.execute("CREATE INDEX IF NOT EXISTS ix_z ON bild_zusatz(bild_id)")
@@ -110,7 +121,8 @@ def zuruecklegen(db: Datenbank, datei: Path, quellen: list[str]) -> list[int]:
                 for i in ids[start:start + 200]:
                     z = dict(con.execute("SELECT * FROM bilder WHERE id=?", (i,)).fetchone())
                     if v.execute("SELECT 1 FROM bilder WHERE pfad=?", (z["pfad"],)).fetchone() \
-                            or not _wieder_da(z, damals, quellen):
+                            or not _wieder_da(z, hat_stand and con.execute(
+                                "SELECT groesse, mtime FROM auf_platte WHERE id=?", (i,)).fetchone(), damals, quellen):
                         continue
                     if v.execute("SELECT 1 FROM bilder WHERE id=?", (i,)).fetchone():
                         # Nummer an ein anderes Bild vergeben (z. B. Index inzwischen aus einer Sicherung wiederhergestellt)

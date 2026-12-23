@@ -1319,19 +1319,59 @@ def _fruehere_plaetze(pfad: str, frueher: dict[str, list[str | None]]) -> tuple[
     return da, angelegt
 
 
-def _original_gewandert(eintrag: dict, frueher: dict[str, list[str | None]]) -> bool:
+def _original_gewandert(eintrag: dict, frueher: dict[str, list[str | None]], vor_dem_taggen: dict,
+                        kopien: dict[str, list[str | None]]) -> bool:
     """Original einer Kopie nicht mehr am Platz: liegt es nach dem Rückgängig eines früheren Laufs wieder an seinem
-    alten? Ohne das blieb die Kopie liegen ("Original fehlt")."""
+    alten? Ohne das blieb die Kopie liegen ("Original fehlt"). ``vor_dem_taggen``: siehe _staende_vor_dem_taggen.
+    ``kopien``: wie ``frueher``, auch über Kopien. War das Original selbst die Kopie eines früheren, schon
+    zurückgenommenen Laufs, zählt das Bild, von dem sie stammt, wenn es nachweislich dasselbe ist."""
     da, angelegt = _fruehere_plaetze(eintrag["quelle"], frueher)
     stand = eintrag.get("quelle_stand")
     if not stand:  # XMP-Dateien und Filme haben keinen Eintrag dazu
-        return angelegt or bool(da)
-    # Bild: nur, wenn es nachweislich dasselbe ist
-    return any(stand == _stand(p) or _gleich(p, Path(eintrag["ziel"])) for p in da)
+        return angelegt or bool(da) or any(_gleich(p, Path(eintrag["ziel"]))
+                                           for p in _fruehere_plaetze(eintrag["quelle"], kopien)[0])
+
+    def fassungen(st) -> set[tuple]:
+        """Dieser Stand und die davor, bevor frühere Läufe Metadaten hineinschrieben."""
+        erg, offen = set(), [tuple(st)] if st else []
+        while offen:
+            s = offen.pop()
+            if s not in erg:
+                erg.add(s)
+                offen += vor_dem_taggen.get(s, [])
+        return erg
+
+    # Bild: nur, wenn es nachweislich dasselbe ist (abgesehen von Metadaten, die wir geschrieben oder zurückgesetzt haben)
+    damals = fassungen(stand)
+    return any(damals & fassungen(_stand(p)) or _gleich(p, Path(eintrag["ziel"]))
+               for p in da + _fruehere_plaetze(eintrag["quelle"], kopien)[0])
 
 
-def _verschiebungen(protokolle) -> dict[str, list[str | None]]:
-    """Ziel -> Quellen aller Verschiebungen; None steht für eine XMP-Datei, die der Lauf dort angelegt hat."""
+def _staende_vor_dem_taggen(protokolle) -> dict[tuple, list[tuple]]:
+    """Stand (Größe, Zeit) eines Bildes nach dem Schreiben von Metadaten -> Stände seiner Sicherungen davor. Die Zeit
+    in Nanosekunden bleibt dabei gleich, die Größe ändert sich."""
+    erg: dict[tuple, list[tuple]] = {}
+    for datei in protokolle:
+        try:
+            text = Path(datei).read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        for zeile in protokoll_zeilen(text):
+            if '"eingebettet"' not in zeile:
+                continue
+            try:
+                e = json.loads(zeile)
+            except ValueError:
+                continue
+            if e.get("op") == "eingebettet" and e.get("stand") and e.get("sicherung_stand"):
+                erg.setdefault(tuple(e["stand"]), []).append(tuple(e["sicherung_stand"]))
+    return erg
+
+
+def _verschiebungen(protokolle, kopien: bool = False) -> dict[str, list[str | None]]:
+    """Ziel -> Quellen aller Verschiebungen; None steht für eine XMP-Datei, die der Lauf dort angelegt hat.
+    ``kopien``: auch die Quellen von Kopien."""
+    ops = ("verschoben", "kopie") if kopien else ("verschoben",)
     erg: dict[str, list[str | None]] = {}
     for datei in protokolle:
         try:
@@ -1339,7 +1379,7 @@ def _verschiebungen(protokolle) -> dict[str, list[str | None]]:
         except OSError:
             continue
         for zeile in protokoll_zeilen(text):
-            if '"verschoben"' not in zeile and '"sidecar"' not in zeile:
+            if '"sidecar"' not in zeile and not any(f'"{op}"' in zeile for op in ops):
                 continue
             try:
                 e = json.loads(zeile)
@@ -1347,7 +1387,7 @@ def _verschiebungen(protokolle) -> dict[str, list[str | None]]:
                 continue
             if e.get("op") == "sidecar" and e.get("ziel"):
                 erg.setdefault(e["ziel"], []).append(None)
-            if e.get("op") == "verschoben" and e.get("quelle") and e.get("ziel"):
+            if e.get("op") in ops and e.get("quelle") and e.get("ziel"):
                 erg.setdefault(e["ziel"], []).append(e["quelle"])
     return erg
 
@@ -1436,12 +1476,13 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     spaeter = _spaeter_geaendert([e for e in eintraege if e["nr"] not in schon_zurueck], spaetere)
     belegt = set().union(*spaeter.values())
     gemeldet = set()
-    frueher = None  # erst lesen, wenn es gebraucht wird
+    frueher = vor_dem_taggen = auch_kopien = None  # erst lesen, wenn es gebraucht wird
     korb: dict = {}  # Inhalt des Papierkorbs, nur einmal gelesen
     # neuere Protokolle nennen die Ordner, die der Lauf angelegt hat: nur die werden (leer) entfernt
     angelegt = [Path(e["ziel"]) for e in eintraege if e.get("op") == "ordner"]
     nur_angelegte = any(e.get("op") == "start" and e.get("ordner_protokolliert") for e in eintraege)
     letzter = eintraege[-1] if eintraege else None
+    sicherungs_orte: set[Path] = set()
     fehlgeschlagen = 0
     verloren = 0  # nicht mehr im Papierkorb (geleert): das zeigt sich erst beim Zurückholen
     uebersprungen: set[str] = set()  # Dateien, die nicht im Zustand dieses Laufs sind (siehe haengt_an)
@@ -1458,6 +1499,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             # Endete das Programm mitten im ersten Versuch (Absturz, Stromausfall), erfuhr der Index die Pfade der
             # schon zurückgelegten Bilder nie. Kennt er sie schon, ändert die Meldung nichts
             pfad_aenderungen.append((e.get("bild_id"), e["ziel"], e["quelle"]))
+        elif e.get("op") == "eingebettet" and echt and e.get("ziel"):  # Metadaten zurückgesetzt: neue Größe
+            pfad_aenderungen.append((e.get("bild_id"), e["ziel"], e["ziel"]))
 
     # Kopie einer XMP-Datei: der erste Versuch hat sie auf die Fassung vor dem Ergänzen gesetzt, konnte sie dann aber
     # nicht löschen. Sie gilt nicht als seit dem Lauf verändert, sonst bliebe sie für immer liegen
@@ -1525,7 +1568,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             if op == "kopie":
                 original_da = Path(e["quelle"]).exists()
                 if ziel.exists() and not original_da:
-                    original_da = _original_gewandert(e, wege())
+                    if vor_dem_taggen is None:
+                        vor_dem_taggen = _staende_vor_dem_taggen(fruehere)
+                        auch_kopien = _verschiebungen(fruehere, kopien=True)
+                    original_da = _original_gewandert(e, wege(), vor_dem_taggen, auch_kopien)
                 if ziel.exists() and original_da:  # Original muss noch da sein
                     schritte.append(f"Kopie löschen: {ziel}")
                     if echt:
@@ -1636,6 +1682,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                         _zurueckholen(sicherung, ziel)
                         erledigt(e)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
+                        if sicherung.parent != ziel.parent:
+                            # die Sicherung lag noch dort, wohin ein früherer, schon zurückgenommener Lauf das Bild
+                            # gebracht hatte, und hielt dessen Ordner fest
+                            sicherungs_orte.add(sicherung.parent)
         except OSError as ex:
             fehlgeschlagen += 1
             probleme.append(f"Fehler {ziel}: {fehler_text(ex, ziel)}")
@@ -1647,10 +1697,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     if echt:
         # Leere Ordner wegräumen. Ein Fehler hier (Ordner im Explorer offen, keine Rechte) darf das Ergebnis
         # nicht verschlucken: die Dateien sind schon zurück, der Index muss das erfahren.
-        if nur_angelegte:
+        if nur_angelegte or sicherungs_orte:
             # Auch Ordner früherer Läufe, die jetzt leer sind: wurden sie vor diesem zurückgenommen, lagen damals noch
             # Dateien dieses Laufs darin, und sie blieben für immer stehen
-            hier = {o for p in ordner for o in (p, *p.parents)}
+            hier = {o for p in ordner | sicherungs_orte for o in (p, *p.parents)}
             kandidaten = sorted(set(angelegt) | (hier & _angelegte_ordner(fruehere)),
                                 key=lambda p: len(p.parts), reverse=True)
             for o in kandidaten:
@@ -1660,7 +1710,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                         o.rmdir()
                 except OSError:
                     pass
-        else:  # ältere Protokolle: wie früher nach oben, solange leer
+        if not nur_angelegte:  # ältere Protokolle: wie früher nach oben, solange leer
             for o in sorted(ordner, key=lambda p: len(p.parts), reverse=True):
                 try:
                     while o.exists() and o.is_dir() and _leer(o) and len(o.parts) > 2:
