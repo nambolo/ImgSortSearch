@@ -309,6 +309,12 @@ async function status() {
       if ($("#ansicht-themen").classList.contains("aktiv")) (themenGeaendert ? themenZahlen() : ladeThemen()).catch(() => {});
     }
     S.einordnungen = s.einordnungen;
+    // Aussortiert, gerettet oder zurückgenommen, auch in einem zweiten Fenster: offene Ansicht nachführen
+    if (S.laeufe !== undefined && s.laeufe !== S.laeufe) {
+      if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle().catch(() => {});
+      aussortierAnsichtNeu();
+    }
+    S.laeufe = s.laeufe;
     // Einstellungen offen: Zeit und Zahlen der letzten Sicherung nachführen
     if (s.sicherungen !== S.sicherungen && $("#ansicht-einstellungen").classList.contains("aktiv")) sicherungZeigen();
     S.sicherungen = s.sicherungen;
@@ -2219,11 +2225,16 @@ $("#s-ausfuehren").onclick = async () => {
 };
 
 $("#s-anhalten").onclick = async () => {
+  // vor der Antwort: kam sie erst nach dem Ende des Laufs, war „Anhalten“ beim nächsten Lauf gesperrt
+  $("#s-anhalten").disabled = true;
+  $("#s-anhalten").textContent = "Wird angehalten …";
   try {
     await api("/api/sortieren/stop", { method: "POST" });
-    $("#s-anhalten").disabled = true;
-    $("#s-anhalten").textContent = "Wird angehalten …";
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    $("#s-anhalten").disabled = false;
+    $("#s-anhalten").textContent = "Anhalten";
+    toast(e.message, true);
+  }
 };
 
 let protokollNr = 0, protokollTimer = null, protokollHtml = null;
@@ -2267,6 +2278,9 @@ async function ladeProtokolle() {
       if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
       // kein doppelter Klick während des Laufs, auch nicht nach einem Wechsel der Ansicht (dann neu gezeichnet)
       S.zurueckLaeuft = +b.dataset.p;
+      // danach immer neu zeichnen: blieb der Lauf offen, sah die Liste unverändert aus, und der Knopf stand für immer
+      // gesperrt auf „Wird zurückgenommen …“
+      protokollHtml = null;
       b.disabled = true;
       b.textContent = "Wird zurückgenommen …";
       const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" })
@@ -2654,6 +2668,12 @@ function dubSperren() {
   if (D.arbeitet || D.fremd) $("#d-meldung").textContent = D.fremd || "Dateien werden aussortiert …";
 }
 
+// „Ist in Ordnung“: der Server schlägt für Gruppen mit diesen Bildern neu vor, was bleibt. Die alte Auswahl beruhte
+// noch auf „beschädigt“
+function dubOhneWarnung(ids) {
+  D.gruppen.filter((g) => g.bilder.some((b) => b.beschaedigt && ids.includes(b.id))).forEach((g) => D.wahl.delete(g.nr));
+}
+
 $("#d-filter").onchange = zeichneDubletten;
 $("#d-ordner-suche").oninput = () => { zeichneOrdner(); dubSperren(); };
 $("#d-ordner").addEventListener("click", (ev) => {
@@ -3004,7 +3024,7 @@ $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
   const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
-  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); kaputtOhne(ids); await ladeKaputt(); } catch (e) { toast(e.message, true); }
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); kaputtOhne(ids); dubOhneWarnung(ids); await ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
 $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
