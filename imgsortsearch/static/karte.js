@@ -150,7 +150,11 @@ function imRechteck(grenzen, m) {
 }
 
 async function kartenHinweis() {
-  try { K.info = await api("/api/karte/info"); } catch { return; }
+  const nr = K.hinweisNr = (K.hinweisNr || 0) + 1;
+  let info;
+  try { info = await api("/api/karte/info"); } catch { return; }
+  if (nr !== K.hinweisNr) return;  // überholt: „Keine Verbindung“ bliebe sonst stehen, obwohl die neuere Antwort schon da ist
+  K.info = info;
   const h = $("#k-hinweis");
   const getrennt = K.getrennt;
   K.getrennt = K.info.online && K.info.offline;
@@ -269,7 +273,8 @@ function gezeigteAuffrischen() {
     : ids.map((i) => K.marker.get(i)).filter(Boolean);
   if (!da.length) { fotosSchliessen(); return; }
   const alt = new Set(ids);
-  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
+  // auch bei denselben Fotos: Standort oder Ortsname können sich geändert haben
+  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId)) || ortsText(da).text !== K.gezeigt.ort.text) {
     const g = $("#k-fotos-gitter"), stand = g.scrollTop;
     zeigeFotos(da, grenzen);
     g.scrollTop = stand;
@@ -439,11 +444,11 @@ function bereichAuswahl() {
     $("#landkarte").classList.add("auswahl");
     K.karte.dragging.disable();
     K.karte.doubleClickZoom.disable();
-    toast("Mit gedrückter Maustaste ein Rechteck aufziehen");
+    toast("Ein Rechteck aufziehen: mit gedrückter Maustaste oder mit dem Finger");
   };
   const abschliessen = (e) => {
     if (!start) return;
-    if (e && e.type === "mouseup") {
+    if (e) {
       // sehr schnell gezogen: zwischen Drücken und Loslassen kam womöglich keine Bewegung an
       const g = K.karte.getSize(), p = K.karte.mouseEventToContainerPoint(e);
       const ecke = L.point(Math.min(g.x, Math.max(0, p.x)), Math.min(g.y, Math.max(0, p.y)));
@@ -462,18 +467,37 @@ function bereichAuswahl() {
   };
   // Esc: ein angefangenes Rechteck verwerfen, sonst die Fotoleiste schließen
   window.karteAbbrechen = () => { if (K.auswahlModus) ende(); else fotosSchliessen(); };
+  const anfangen = (ecke) => {
+    if (neu) neu.remove();
+    start = ecke;
+    neu = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
+  };
   K.karte.on("mousedown", (e) => {
     if (!K.auswahlModus) return;
     // Maus außerhalb der Karte losgelassen (z. B. über der Leiste): trotzdem abschließen
     document.addEventListener("mouseup", abschliessen, { once: true });
-    if (neu) neu.remove();
-    start = e.latlng;
-    neu = L.rectangle(L.latLngBounds(start, start), { color: "#22d3ee", weight: 2, fillOpacity: 0.12, interactive: false }).addTo(K.karte);
+    anfangen(e.latlng);
   });
   K.karte.on("mousemove", (e) => {
     if (start && e.originalEvent.buttons === 0) { abschliessen(); return; }
     if (start) neu.setBounds(L.latLngBounds(start, e.latlng));
   });
+  // Mit dem Finger meldet der Browser beim Ziehen keine Mausbewegungen: Es geschah gar nichts. Die Berührung geht immer
+  // an das Element, auf dem sie begann, auch außerhalb der Karte. Zwei Finger vergrößern wie sonst.
+  const feld = $("#landkarte");
+  feld.addEventListener("touchstart", (e) => {
+    if (!K.auswahlModus || e.target.closest(".leaflet-control")) return;
+    if (e.touches.length > 1) { if (neu) neu.remove(); start = neu = null; return; }
+    e.preventDefault();  // sonst folgte auf das Antippen noch ein Mausklick
+    anfangen(K.karte.mouseEventToLatLng(e.touches[0]));
+  }, { passive: false });
+  feld.addEventListener("touchmove", (e) => {
+    if (!start) return;
+    e.preventDefault();
+    neu.setBounds(L.latLngBounds(start, K.karte.mouseEventToLatLng(e.touches[0])));
+  }, { passive: false });
+  feld.addEventListener("touchend", (e) => { abschliessen(e.changedTouches[0]); });
+  feld.addEventListener("touchcancel", () => { if (start) ende(); });
 }
 
 /* ------------------------------------------------------------ kleine Karte beim Bild */
