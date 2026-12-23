@@ -135,11 +135,16 @@ def _regel_trifft(regel: dict, z: dict) -> bool:
     n = 0
     if "kamera_enthaelt" in regel:
         n += 1
-        if not _enthaelt(f"{z.get('hersteller') or ''} {z.get('modell') or ''}", regel["kamera_enthaelt"]):
+        # auch der Kurzname, wie ihn die Oberfläche zeigt ("iPhone15"): in den Metadaten steht "iPhone 15"
+        if not _enthaelt(f"{z.get('hersteller') or ''} {z.get('modell') or ''} {z.get('kamera') or ''}",
+                         regel["kamera_enthaelt"]):
             return False
     if "pfad_enthaelt" in regel:
         n += 1
-        if not _enthaelt(z.get("pfad"), regel["pfad_enthaelt"]):
+        # "Projekte/2023" trifft auch "Projekte\\2023": in der Einstellungsdatei müsste man \\ doppelt schreiben
+        gesucht = regel["pfad_enthaelt"]
+        gesucht = [gesucht] if isinstance(gesucht, str) else gesucht
+        if not _enthaelt((z.get("pfad") or "").replace("\\", "/"), [str(s).replace("\\", "/") for s in gesucht]):
             return False
     if "dateiname_regex" in regel:
         n += 1
