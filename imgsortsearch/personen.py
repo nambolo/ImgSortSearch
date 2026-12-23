@@ -605,7 +605,7 @@ def _person_mit_namen(db: Datenbank, name: str, ausser: int = 0):
 
 
 def umbenennen(db: Datenbank, person_id: int, name: str) -> int:
-    name = name.strip() or None
+    name = " ".join((name or "").split()) or None
     # gibt es schon eine Person mit diesem Namen: zusammenführen
     vorhanden = _person_mit_namen(db, name, person_id) if name else None
     if vorhanden:
@@ -723,7 +723,7 @@ def kein_gesicht(db: Datenbank, gesicht_ids: list[int]) -> None:
 def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None, name: str = "") -> int:
     """Gesichter fest einer Person zuordnen (vorhandene Person oder neue mit Namen). Liefert die Person."""
     bilder = _bilder_der_gesichter(db, gesicht_ids)
-    name = (name or "").strip()
+    name = " ".join((name or "").split())
     with db.verbindung() as con:
         if not person_id and name:
             r = _person_mit_namen(db, name)

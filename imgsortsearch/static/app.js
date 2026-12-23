@@ -1238,6 +1238,8 @@ $("#themen-verwerfen").onclick = async () => {
     themenDaten = await api("/api/themen");
     themenStand++;
     themenGeaendert = false;
+    // auch halb Eingetipptes: das nächste „Speichern“ nähme es sonst doch noch mit
+    $("#neue-kat").value = $("#neues-thema").value = $("#neues-thema-prompt").value = "";
     zeichneThemen();
     toast("Änderungen verworfen");
   } catch (e) { toast(e.message, true); }
@@ -1299,10 +1301,24 @@ function zeichneThemen() {
     zeige("suche"); suchen();
   });
 }
+// Doppelklick: nach dem ersten Klick rückt der nächste Eintrag unter die Maus. Der zweite Klick löschte ein weiteres
+// Thema oder führte Gruppen zusammen, die man noch gar nicht angesehen hat.
+document.addEventListener("click", (e) => {
+  if (e.detail > 1 && e.target.closest?.(".thema [data-weg], #kat-liste [data-weg], #pv-liste button")) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}, true);
 function farbeAus(kats, name) { const i = kats.findIndex((k) => k.name === name); return i < 0 ? "#2a3042" : (kats[i].farbe || FARBEN[i % FARBEN.length]); }
 
+// Bei sehr vielen Bildern dauert das erste Laden einen Moment, die Eingabefelder stehen aber schon da
+function themenDa() {
+  if (!themenDaten) toast("Die Themen werden noch geladen. Bitte gleich noch einmal versuchen.", true);
+  return !!themenDaten;
+}
 // Beide liefern false, wenn der eingetippte Name nicht geht
 function kategorieHinzufuegen() {
+  if (!themenDa()) return false;
   const n = $("#neue-kat").value.trim();
   if (!n) return true;
   if (n.includes(",")) { toast("Der Name darf kein Komma enthalten.", true); return false; }
@@ -1317,6 +1333,7 @@ function kategorieHinzufuegen() {
   return true;
 }
 function themaHinzufuegen() {
+  if (!themenDa()) return false;
   const n = $("#neues-thema").value.trim();
   if (!n) return true;
   // Themen stehen kommagetrennt in den Schlagwörtern eines Bildes: „Auto, Motorrad“ zerfiele in zwei Themen
@@ -1373,6 +1390,16 @@ function personenFehler(e) {
   toast(e.message, true);
   if (e.status === 409) ladePersonen().catch(() => {});
 }
+const ohneLuecken = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ");
+const nameNorm = (t) => ohneLuecken(t).toLocaleLowerCase("de");
+// „Auswahl zusammenführen“ bleibt beim Scrollen sichtbar, solange Personen angehakt sind
+function personenWahlZeigen() {
+  $("#personen-zusammen").disabled = personenWahl.size < 2;
+  const kopf = $("#ansicht-personen > .titel");
+  kopf.classList.toggle("haftet", personenWahl.size > 0);
+  $("#ansicht-personen").style.setProperty("--kopf", kopf.offsetHeight + "px");  // je nach Breite zwei oder mehr Zeilen
+}
+window.addEventListener("resize", () => { if ($("#ansicht-personen").classList.contains("aktiv")) personenWahlZeigen(); });
 async function ladePersonen() {
   const nr = ++personenNr;
   const r = await api("/api/personen");
@@ -1390,7 +1417,7 @@ async function ladePersonen() {
   }
   // Haken und ein Name, der gerade getippt wird, überstehen das Neuzeichnen
   [...personenWahl].forEach((id) => { if (!personenDaten.some((x) => x.id === id)) personenWahl.delete(id); });
-  $("#personen-zusammen").disabled = personenWahl.size < 2;
+  personenWahlZeigen();
   const aktiv = document.activeElement, karte = aktiv && aktiv.closest(".person");
   // Mit Tab weitergegangen: der Fokus bleibt auf Haken oder „Bilder“, sonst finge Tab wieder ganz oben an
   const fokus = karte && [".wahl", ".bilder-link"].find((x) => aktiv.matches(x));
@@ -1414,18 +1441,19 @@ async function ladePersonen() {
     $(".bilder-link", el).onclick = (e) => { e.preventDefault(); personFilter(id, name.value); };
     let speichert = null;  // Eingabetaste bei wiederhergestelltem Entwurf: zusätzlich meldet der Browser die Änderung
     name.onchange = async () => {
-      if (personenZeichnen || speichert === name.value) return;
+      if (personenZeichnen) return;
+      name.value = ohneLuecken(name.value);
+      if (speichert === name.value) return;
       speichert = name.value;
       try { await nameSpeichern(); } finally { speichert = null; }
     };
     const nameSpeichern = async () => {
       delete name.dataset.entwurf;
       // Gleicher Name wie eine andere Person: der Server führt beide zusammen. Nicht still tun, erst fragen.
-      const norm = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ").toLocaleLowerCase("de");
-      const neu = norm(name.value);
+      const neu = nameNorm(name.value);
       const bisher = personenDaten.find((x) => x.id === id)?.name || "";
       if (name.value.trim() === bisher) { name.value = bisher; return; }  // nichts geändert
-      const andere = neu && personenDaten.find((x) => x.id !== id && norm(x.name) === neu);
+      const andere = neu && personenDaten.find((x) => x.id !== id && nameNorm(x.name) === neu);
       if (andere) {
         const ok = await frage("Personen zusammenführen?",
           `Es gibt schon eine Person <b>${esc(andere.name)}</b> (${bilderText(andere.bilder)}). `
@@ -1440,7 +1468,11 @@ async function ladePersonen() {
         const mit = r.id !== id && (andere || personenDaten.find((x) => x.id === r.id));
         toast(mit ? `Mit ${mit.name} zusammengeführt` : name.value.trim() ? "Name gespeichert" : "Name entfernt");
         await ladePersonen();
-      } catch (e) { personenFehler(e); }
+      } catch (e) {
+        // nicht gespeichert: der Name steht noch im Feld, Eingabetaste oder Verlassen versucht es noch einmal
+        if (name.value.trim() !== bisher) name.dataset.entwurf = "1";
+        personenFehler(e);
+      }
     };
     // Wiederhergestellter Entwurf: der Browser kennt ihn nicht als Änderung, also beim Verlassen selbst speichern
     name.onblur = () => { if (name.dataset.entwurf && !personenZeichnen) name.onchange(); };
@@ -1459,7 +1491,7 @@ async function ladePersonen() {
     $(".wahl", el).onchange = (e) => {
       e.target.checked ? personenWahl.add(id) : personenWahl.delete(id);
       el.classList.toggle("gewaehlt", e.target.checked);
-      $("#personen-zusammen").disabled = personenWahl.size < 2;
+      personenWahlZeigen();
     };
   });
   // offene Gesichter-Ansicht auf den neuen Stand bringen (Person kann zusammengeführt oder umbenannt sein)
@@ -1500,13 +1532,17 @@ async function ladeVorschlaege() {
     const senden = async (alleNein) => {
       const ja = [], nein = [];
       $$("input[data-k]", el).forEach((c) => ((c.checked && !alleNein) ? ja : nein).push(+c.dataset.k));
+      $$("button", el).forEach((b) => { b.disabled = true; });  // dauert bei vielen Gesichtern: nicht zweimal senden
       try {
         const erg = await api("/api/personen/vorschlag", { json: { ziel: g.person.id, ja, nein } });
         S.personenGeaendert = true;
         if (ja.length) personUmgezogen([g.person.id, ...ja], erg.ziel);
-        toast(ja.length ? `${ja.length} Gruppe(n) zu ${g.person.name || "dieser Person"} hinzugefügt` : "Gemerkt: andere Personen");
+        toast(ja.length ? `${anzahlText(ja.length, "Gruppe", "Gruppen")} zu ${g.person.name || "dieser Person"} hinzugefügt` : "Gemerkt: andere Personen");
         await ladePersonen();
-      } catch (e) { personenFehler(e); }
+      } catch (e) {
+        $$("button", el).forEach((b) => { b.disabled = false; });
+        personenFehler(e);
+      }
     };
     $("[data-ok]", el).onclick = () => senden(false);
     $("[data-keine]", el).onclick = () => senden(true);
@@ -1585,7 +1621,7 @@ async function personOeffnen(id, name, scrollen = true) {
   const andere = personenDaten.filter((p) => p.id !== id)
     .sort((a, b) => (!a.name - !b.name) || (a.name || "").localeCompare(b.name || "") || b.bilder - a.bilder);
   $("#pd-gruppe").innerHTML = `<option value="">Ganze Gruppe zusammenführen mit …</option>` +
-    andere.map((p) => `<option value="${p.id}">${p.name ? esc(p.name) : `unbenannte Gruppe (${p.bilder} Bilder)`}</option>`).join("");
+    andere.map((p) => `<option value="${p.id}">${p.name ? esc(p.name) : `unbenannte Gruppe (${bilderText(p.bilder)})`}</option>`).join("");
   $("#pd-ziel").innerHTML = `<option value="">Anderer Person zuweisen …</option>` +
     personenDaten.filter((p) => p.name && p.id !== id).map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("") +
     `<option value="neu">Neue Person …</option>`;
@@ -1618,12 +1654,13 @@ $("#pd-ziel").onchange = async (e) => {
     const ok = frage("Neue Person", `<input id="pd-neuer-name" placeholder="Name" style="width:100%">`, "Anlegen");
     setTimeout(() => $("#pd-neuer-name")?.focus(), 50);
     const ja = await ok;  // das Eingabefeld bleibt nach dem Schließen im Dialog stehen
-    const name = ($("#pd-neuer-name")?.value || "").trim();
+    const name = ohneLuecken($("#pd-neuer-name")?.value);
     if (ja !== true || !name) return;
-    return pdAktion("/api/gesichter/zuweisen", { name }, `${PD.wahl.size} Gesicht(er) zu ${name}`);
+    const da = personenDaten.find((x) => nameNorm(x.name) === nameNorm(name));  // gibt es schon: kommt dort dazu
+    return pdAktion("/api/gesichter/zuweisen", { name }, `${anzahlText(PD.wahl.size, "Gesicht", "Gesichter")} zu ${da ? da.name : name}`);
   }
   const p = personenDaten.find((x) => x.id === +wert);
-  return pdAktion("/api/gesichter/zuweisen", { person: +wert }, `${PD.wahl.size} Gesicht(er) zu ${p ? p.name : "Person"} verschoben`);
+  return pdAktion("/api/gesichter/zuweisen", { person: +wert }, `${anzahlText(PD.wahl.size, "Gesicht", "Gesichter")} zu ${p ? p.name : "Person"} verschoben`);
 };
 $("#pd-schliessen").onclick = () => {
   personNr++;
@@ -1639,7 +1676,9 @@ $("#pd-gruppe").onchange = async (e) => {
   const p = personenDaten.find((x) => x.id === ziel);
   const zielName = p && p.name ? p.name : "die andere Gruppe";
   const ok = await frage("Gruppen zusammenführen",
-    `Alle ${PD.gesamt.toLocaleString("de")} Gesichter von <b>${esc(PD.name || "dieser Gruppe")}</b> kommen zu <b>${esc(zielName)}</b>. Hat nur eine der beiden Gruppen einen Namen, bleibt dieser Name.`,
+    `${PD.gesamt === 1 ? "Das Gesicht" : `Alle ${PD.gesamt.toLocaleString("de")} Gesichter`} von <b>${esc(PD.name || "dieser Gruppe")}</b> ${PD.gesamt === 1 ? "kommt" : "kommen"} zu <b>${esc(zielName)}</b>.`
+    + (PD.name && p && p.name ? `<br><br>Achtung: Der Name <b>${esc(PD.name)}</b> geht dabei verloren. Sind das wirklich dieselben Personen?`
+      : PD.name ? ` Der Name <b>${esc(PD.name)}</b> bleibt.` : ""),
     "Zusammenführen");
   if (ok !== true) return;
   try {
@@ -1657,7 +1696,7 @@ $("#personen-gruppieren").onclick = async () => {
   try {
     const r = await api("/api/personen/neu-gruppieren", { method: "POST" });
     S.personenGeaendert = true;
-    toast(`${r.personen} Personen, ${r.zugeordnet} Gesichter zugeordnet`);
+    toast(`${anzahlText(r.personen, "Person", "Personen")}, ${anzahlText(r.zugeordnet, "Gesicht", "Gesichter")} zugeordnet`);
     await ladePersonen();
   } catch (e) { personenFehler(e); }
 };
@@ -1690,7 +1729,7 @@ async function personSuchen(datei) {
     const r = await fotoSuche({ pfad: "/api/personensuche", datei, text: `Person aus ${datei.name || "Foto"}` });
     if (!r.gesichter.length) { fotoSucheGescheitert(); toast("Auf dem Foto wurde kein Gesicht gefunden.", true); return; }
     zeige("suche");
-    toast(`${r.gesamt} Bilder mit dieser Person gefunden${r.gesichter.length > 1 ? " (größtes Gesicht auf dem Foto verwendet)" : ""}${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
+    toast(`${bilderText(r.gesamt)} mit dieser Person gefunden${r.gesichter.length > 1 ? " (größtes Gesicht auf dem Foto verwendet)" : ""}${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
   } catch (e) { fotoSucheGescheitert(); toast(e.message, true); }
 }
 $("#person-foto").onchange = (e) => { if (e.target.files[0]) personSuchen(e.target.files[0]); e.target.value = ""; };
