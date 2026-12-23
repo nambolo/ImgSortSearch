@@ -101,6 +101,20 @@ def normalisiere(text: str) -> str:
     return "".join(c for c in text if not unicodedata.combining(c)).translate(_SONDERBUCHSTABEN)
 
 
+_UMLAUT_E = re.compile(r"(?<![aeq])ue|ae|oe")  # nicht in "neue", "Mauer", "Quelle"
+_UMLAUTE = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue"})
+
+
+def ohne_umlaut_e(text: str) -> str:
+    """Normalisierter Text mit ae, oe, ue wie vereinfachte Umlaute: "mueller" -> "muller" (so steht Müller im Index)."""
+    return _UMLAUT_E.sub(lambda m: m[0][0], text)
+
+
+def mit_umlaut_e(text: str) -> str:
+    """Normalisiert, aber Umlaute ausgeschrieben: "München" -> "muenchen" (so heißen viele Ordner)."""
+    return normalisiere(unicodedata.normalize("NFC", text or "").lower().translate(_UMLAUTE))
+
+
 _OCR_SZ = re.compile(r"(?<=[a-zäöü])B(?=[a-zäöü])")
 
 
@@ -182,6 +196,8 @@ class Datenbank:
         self._lokal = threading.local()
         self.beschaedigt = False  # beim Lesen oder Schreiben ist ein Schaden an der Datei aufgefallen
         self.schreib_lock = threading.RLock()
+        self._suchtext_laeufe = 0       # große Suchtext-Durchgänge, die gerade laufen
+        self._suchtext_merker = False   # für sie steht in meta, dass der Suchtext unvollständig ist
         # je nur ein Durchgang über alle Bilder bzw. Gesichter (Indexlauf und Oberfläche können beides starten)
         self.einordnen_lock = threading.RLock()
         self.gruppieren_lock = threading.Lock()
@@ -354,8 +370,30 @@ class Datenbank:
     def suchtext_aktualisieren_viele(self, bild_ids) -> None:
         """Suchtext für mehrere Bilder in einem Rutsch neu bilden (schnell auch für 10.000+ Bilder)."""
         bild_ids = sorted({int(i) for i in bild_ids if i is not None})
-        for start in range(0, len(bild_ids), 500):
-            self._suchtext_stapel(bild_ids[start:start + 500])
+        if len(bild_ids) <= 500:
+            if bild_ids:
+                self._suchtext_stapel(bild_ids)
+            return
+        # Bei vielen Bildern dauert es. Wird das Programm mittendrin geschlossen, blieben Orte, Namen und Themen der
+        # übrigen dauerhaft unauffindbar: solange festhalten, dass der Suchtext beim nächsten Start neu zu bilden ist
+        with self.schreib_lock:
+            self._suchtext_laeufe += 1
+            if self.meta("suchtext_stand") == self.SUCHTEXT_STAND:
+                self.meta_setzen("suchtext_stand", "unvollständig")
+                self._suchtext_merker = True
+        try:
+            for start in range(0, len(bild_ids), 500):
+                self._suchtext_stapel(bild_ids[start:start + 500])
+        except BaseException:
+            with self.schreib_lock:
+                self._suchtext_laeufe -= 1
+                self._suchtext_merker = False  # Eintrag in meta bleibt stehen
+            raise
+        with self.schreib_lock:
+            self._suchtext_laeufe -= 1
+            if self._suchtext_merker and not self._suchtext_laeufe:
+                self.meta_setzen("suchtext_stand", self.SUCHTEXT_STAND)
+                self._suchtext_merker = False
 
     def _suchtext_stapel(self, teil: list[int]) -> None:
         # Lesen und Schreiben unter einer Sperre: sonst schreibt der Indexlauf einen Suchtext mit dem alten
@@ -534,8 +572,10 @@ class Datenbank:
         ids, teile = [], []
         for z in self.abfrage("SELECT id, beschreibung_lang_vek FROM bilder WHERE beschreibung_lang_vek IS NOT NULL"):
             v = blob_zu_vektor(z["beschreibung_lang_vek"])
-            n = int(v[0])  # erster Wert: Zahl der Sätze
+            n = int(v[0]) if len(v) and np.isfinite(v[0]) else 0  # erster Wert: Zahl der Sätze
             if n <= 0 or (len(v) - 1) % n:
+                continue
+            if not np.isfinite(v).all():  # falsch gerechnet: machte den Durchschnitt aller Sätze unbrauchbar
                 continue
             teile.append(v[1:].reshape(n, -1))
             ids += [z["id"]] * n

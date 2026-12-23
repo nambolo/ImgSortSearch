@@ -19,7 +19,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, PngImagePlugin
 
 from .einstellungen import daten_ordner
 
@@ -32,6 +32,10 @@ except ImportError:
     pass
 
 Image.MAX_IMAGE_PIXELS = 300_000_000
+# Pillow verweigert PNG-Dateien mit mehr als 1 MB gepacktem Text oder Farbprofil. Photoshop (Bearbeitungsverlauf) und
+# Bildgeneratoren (Arbeitsablauf) schreiben mehr: solche heilen Bilder galten als kaputt
+PngImagePlugin.MAX_TEXT_CHUNK = 64 * 2 ** 20
+PngImagePlugin.MAX_TEXT_MEMORY = 256 * 2 ** 20
 
 
 def modell_ordner() -> Path:
@@ -125,7 +129,10 @@ def _als_rgb(img: Image.Image) -> Image.Image:
     bei PNG-Screenshots), 16-Bit-Graustufen (TIFF/PNG) richtig skaliert statt fast weiß."""
     if img.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F"):
         arr = np.asarray(img, dtype=np.float32)
-        hoch = float(arr.max()) or 1.0
+        gut = arr[np.isfinite(arr)]  # Messbilder (Wärmebild, Höhenkarte): Lücken als NaN, auch Werte unter 0
+        tief, hoch = (min(0.0, float(gut.min())), float(gut.max())) if gut.size else (0.0, 1.0)
+        arr = np.nan_to_num(arr, nan=tief, posinf=hoch, neginf=tief) - tief
+        hoch = hoch - tief or 1.0
         return Image.fromarray((arr / hoch * 255).clip(0, 255).astype(np.uint8), "L").convert("RGB")
     if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
@@ -180,6 +187,20 @@ def _vorschau_drehen(img: Image.Image, pfad: Path, exiftool: str) -> Image.Image
         return img
 
 
+def _ohne_vorschau(pfad: Path) -> Image.Image | None:
+    """Datei mit RAW-Endung, aber ohne eingebettete Vorschau: oft gar kein RAW, sondern ein umbenanntes JPEG oder TIFF."""
+    if pfad.suffix.lower() not in RAW_ENDUNGEN:
+        return None  # wurde schon normal versucht
+    try:
+        img = Image.open(pfad)
+        img.load()
+        return img
+    except Exception as ex:
+        if voruebergehend(ex):
+            raise
+        return None
+
+
 def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
     """Öffnet ein Bild (auch HEIC, RAW über die eingebettete Vorschau), richtig gedreht, RGB."""
     pfad = Path(pfad)
@@ -224,9 +245,12 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                     img = None
                     continue
                 break
+        if img is None:
+            img = _ohne_vorschau(pfad)
+            if img is None:
+                raise ValueError(f"{KEINE_VORSCHAU} {pfad.name}")
         else:
-            raise ValueError(f"{KEINE_VORSCHAU} {pfad.name}")
-        img = _vorschau_drehen(img, pfad, exiftool)
+            img = _vorschau_drehen(img, pfad, exiftool)
     img = richtig_drehen(img)
     if img.mode != "RGB":
         img = _als_rgb(img)

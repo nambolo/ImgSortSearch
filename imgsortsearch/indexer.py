@@ -20,7 +20,8 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, ist_beschaedigt, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, ist_beschaedigt, mit_umlaut_e, neue_nummern, normalisiere, ohne_umlaut_e, \
+    saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
@@ -358,6 +359,14 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
         # Themen-Vektoren fehlen im Zwischenspeicher (neue Themen, anderes Modell):
         # ohne sie würde der Bildinhalt still ignoriert, also Modell laden.
         themen = lade_themen(db, e, modelle_, laden=True)
+        if themen is None:
+            # Bildmodell lässt sich gerade nicht laden: mit den schon bekannten Themen einordnen. Sonst verlor wegen
+            # eines einzigen neuen Themas jedes Bild die Kategorie, die es aus dem Bildinhalt hatte
+            bekannt = [(t, v) for t in e["themen"]
+                       if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
+            if bekannt:
+                log.warning("Bildmodell nicht verfügbar, neue Themen zählen beim Einordnen noch nicht")
+                themen = Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt]))
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None
@@ -381,9 +390,8 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             auswertung.update(zip(ids[start:start + 20000].tolist(), teil))
     updates, tags_neu = [], []
     for z in zeilen:
-        d = dict(z)
+        d = dict(z)  # einzeln: alle auf einmal wären bei 260.000 Bildern über 100 MB
         inh = auswertung.get(d["id"])
-        erg = einordnen(d, inh, e.werte)
         if inh:
             tags = ", ".join(inh["tags"])
             z_auto = ",".join(dict.fromkeys(thema_zusatz[t] for t in inh["tags"] if t in thema_zusatz))
@@ -393,15 +401,32 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             alt_tags = [t.strip() for t in (d.get("tags") or "").split(",") if t.strip()]
             tags = ", ".join(t for t in alt_tags if t in themen_namen)
             z_auto = (d.get("zusatz_auto") or "") if e["themen"] else ""
-        updates.append((erg["kategorie"], erg["sicherheit"], erg["gruende"], tags, z_auto, d["id"]))
         if tags != (d.get("tags") or ""):
             tags_neu.append(d["id"])
+        if tags != d.get("tags") or z_auto != d.get("zusatz_auto"):
+            updates.append((tags, z_auto, d["id"]))
     with db.verbindung() as v:
-        v.executemany("UPDATE bilder SET kategorie_auto=?, sicherheit=?, gruende=?, tags=?, zusatz_auto=? "
-                      "WHERE id=?", updates)
+        v.executemany("UPDATE bilder SET tags=?, zusatz_auto=? WHERE id=?", updates)
     db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
     db.zusatz_aktualisieren(zusatz, nur)
-    return len(updates)
+    suchtext_neu: dict[int, str] = {}
+    if updates and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
+        # Diese Regeln lesen den Suchtext, und der enthält die Themen: mit dem alten Stand griff eine Regel auf ein
+        # neues Thema erst beim zweiten Einordnen
+        ids_neu = [u[2] for u in updates]
+        for start in range(0, len(ids_neu), 500):
+            teil = ids_neu[start:start + 500]
+            suchtext_neu.update((r["id"], r["suchtext"]) for r in db.abfrage(
+                f"SELECT id, suchtext FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil))
+    kategorien = []
+    for z in zeilen:
+        d = dict(z)
+        d["suchtext"] = suchtext_neu.get(d["id"], d["suchtext"])
+        erg = einordnen(d, auswertung.get(d["id"]), e.werte)
+        kategorien.append((erg["kategorie"], erg["sicherheit"], erg["gruende"], d["id"]))
+    with db.verbindung() as v:
+        v.executemany("UPDATE bilder SET kategorie_auto=?, sicherheit=?, gruende=? WHERE id=?", kategorien)
+    return len(kategorien)
 
 
 class Indexer:
@@ -595,6 +620,9 @@ class Indexer:
         gefunden = list({os.path.normcase(str(t[0])): t for t in gefunden}.values())
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
+        zielordner = self._zielordner_durchsuchen(bekannt, erreichbar, gefunden, unlesbar)
+        if self._stop.is_set():
+            return
 
         # Nach einem Schaden aus der Sicherung (nur Pfad, Kategorie, Personen): Metadaten in jedem Fall lesen
         einlesen = {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE fehler=?", (WIEDERHERGESTELLT,))}
@@ -607,7 +635,7 @@ class Indexer:
         # Platte während der Suche abgezogen), ist nicht unbedingt weg: nicht austragen, sonst gingen Namen,
         # Personen und von Hand gesetzte Kategorien verloren
         unlesbar_set = set(unlesbar)
-        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar)
+        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar + zielordner)
                and pfad not in unlesbar_set and not (unlesbar and _unter(pfad, unlesbar))]
         if unlesbar:
             self._fehler(f"{_zahl(len(unlesbar))} Ordner/Dateien ließen sich nicht lesen und wurden übersprungen, "
@@ -615,6 +643,9 @@ class Indexer:
 
         # Kopien, die das Programm selbst in einen Zielordner innerhalb der Quellen gelegt hat,
         # nicht als neue Bilder aufnehmen (sonst ist danach alles doppelt im Index)
+        alle = gefunden
+        if zielordner:  # dort liegt nur Einsortiertes: nichts Neues aufnehmen
+            gefunden = [t for t in gefunden if str(t[0]) in bekannt or _unter(str(t[0]), erreichbar)]
         ziel = (self.e.get("sortieren") or {}).get("ziel")
         if ziel and _unter(str(Path(ziel)), erreichbar) and not any(
                 _unter(q, [str(Path(ziel))]) for q in erreichbar):  # Ziel liegt echt innerhalb einer Quelle
@@ -627,6 +658,14 @@ class Indexer:
         if weg:
             umgezogen = self._verschobene_finden(bekannt, set(weg), gefunden)
             weg = sorted(set(weg) - umgezogen)
+        if weg and len(alle) > len(gefunden):
+            # Von Hand in den Zielordner gezogen (oder darin verschoben): dort Unbekanntes wird nicht aufgenommen,
+            # das Bild flog deshalb samt Personen und Kategorien aus dem Index
+            dabei = {str(t[0]) for t in gefunden}
+            im_ziel = [t for t in alle if str(t[0]) not in dabei and not _unter(str(t[0]), [quarantaene])]
+            umgezogen = self._verschobene_finden(bekannt, set(weg), im_ziel)
+            weg = sorted(set(weg) - umgezogen)
+            gefunden += [t for t in im_ziel if str(t[0]) in bekannt]
         if weg:
             bilder_entfernen(self.db, weg)
 
@@ -643,7 +682,7 @@ class Indexer:
                     neu_oder_geaendert.append(p)
         if einlesen:  # auch außerhalb der Bilder-Ordner, z. B. in den Zielordner sortierte
             neu_oder_geaendert += [Path(p) for p, (i, _, _) in bekannt.items()
-                                   if i in einlesen and not _unter(p, self._quellen_stand) and _datei_da(p)]
+                                   if i in einlesen and not _unter(p, self._quellen_stand + zielordner) and _datei_da(p)]
         if zeitumstellung:
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)
@@ -667,6 +706,22 @@ class Indexer:
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
                 r["id"] for r in self.db.abfrage("SELECT id FROM bilder WHERE suchtext IS NULL OR suchtext=''"))
+
+    def _zielordner_durchsuchen(self, bekannt: dict, erreichbar: list[str], gefunden: list, unlesbar: list) -> list[str]:
+        """In einen Zielordner außerhalb der Bilder-Ordner einsortierte Bilder stehen weiter im Index. Diesen Ordner sah
+        sich kein Lauf an: dort im Explorer gelöschte Bilder blieben für immer in der Suche, verschobene waren nicht mehr
+        zu öffnen, geänderte wurden nie neu eingelesen. Liefert [Zielordner], wenn er durchsucht wurde."""
+        ziel = str((self.e.get("sortieren") or {}).get("ziel") or "").strip()
+        if not ziel or not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
+            return []
+        ziel = str(Path(ziel))
+        if ziel in erreichbar or _unter(ziel, erreichbar) or not any(
+                _unter(p, [ziel]) and not _unter(p, self._quellen_stand) for p in bekannt):
+            return []
+        schon = {os.path.normcase(str(t[0])) for t in gefunden}
+        gefunden += [t for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar)
+                     if os.path.normcase(str(t[0])) not in schon and not _unter(str(t[0]), self._quellen_stand)]
+        return [ziel]
 
     def _verschobene_finden(self, bekannt: dict, weg: set[int], gefunden: list) -> set[int]:
         """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit
@@ -707,6 +762,16 @@ class Indexer:
         """RAW-Bilder, die nur an fehlendem exiftool scheiterten, neu einlesen, sobald es da ist (exiftool-nachladen.bat):
         die Dateien ändern sich dabei nicht, sie blieben sonst für immer als Fehler stehen. Einmalig auch solche
         "ohne Vorschau": bis Runde 6 scheiterten so auch gesperrte Dateien und Pfade mit besonderen Zeichen."""
+        if self.db.meta("png_text_nochmal") != "1":
+            # Heile PNG-Bilder mit viel Text oder großem Farbprofil (siehe modelle.py) und umbenannte "RAW"-Dateien galten
+            # als kaputt, auch in der Dateiprüfung: einmalig noch einmal versuchen
+            with self.db.verbindung() as v:
+                v.execute("UPDATE bilder SET fehler=NULL WHERE fehler LIKE ?", (f"{modelle.KEINE_VORSCHAU}%",))
+                v.execute("UPDATE bilder SET mtime=0, fehler=NULL WHERE fehler LIKE ?",
+                          (f"{modelle.NICHT_UNTERSTUETZT}%.png",))
+                if v.execute("SELECT 1 FROM sqlite_master WHERE name='dateipruefung'").fetchone():
+                    v.execute("DELETE FROM dateipruefung WHERE detail LIKE '%Decompressed data too large%'")
+                v.execute("INSERT OR REPLACE INTO meta VALUES ('png_text_nochmal', '1')")
         if not metadata.exiftool_verfuegbar():
             return
         einmalig = self.db.meta("raw_vorschau_nochmal") != "1"
@@ -1033,6 +1098,11 @@ class Indexer:
             for _ in range(len(stapel_liste)):
                 if self._stop.is_set():
                     return
+                if aus := aktiv - self._aktive_schritte():
+                    # Während des Laufs in den Einstellungen ausgeschaltet: nicht für alle übrigen Bilder zu Ende führen.
+                    # Hier aufhören, _durchgang macht mit den Bildern weiter, denen sonst noch etwas fehlt
+                    aktiv -= aus
+                    break
                 with zeiten.messen("warten_auf_bilder"):
                     ergebnisse = [f.result() for f in vorrat.pop(0)]
                 vorladen()
@@ -1345,6 +1415,11 @@ class Indexer:
             for i in range(0, len(offen), stapel):
                 if self._stop.is_set():
                     return
+                jetzt = self.e["beschreibung"]["ausfuehrlich"]
+                if not jetzt["aktiv"] or (jetzt["modell"], jetzt["stufe"]) != (a["modell"], a["stufe"]):
+                    # ausgeschaltet oder anders gewählt: das galt bisher erst beim nächsten Lauf, dieser schrieb unter
+                    # Umständen noch Stunden weiter. Mit neuer Auswahl macht der nächste Durchgang damit weiter
+                    return
                 teil, geladen = offen[i:i + stapel], []
                 for z in teil:
                     if not _datei_da(z["pfad"]):
@@ -1496,8 +1571,16 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     """SQL-Bedingung: alle Wörter müssen im Suchtext vorkommen."""
     # Anführungszeichen und Satzzeichen am Wortrand ("„Rechnung“", "Müller,") gehören nicht zum Begriff;
     # Punkte bleiben (Dateinamen wie "IMG_0001.jpg")
-    woerter = [w.strip(SATZZEICHEN) for w in normalisiere(begriffe).split()]
-    woerter = [w for w in woerter if w]
+    paare = []  # (Wort wie im Suchtext, andere Schreibweise oder dasselbe)
+    for roh in (begriffe or "").split():
+        # "München" findet auch den Ordner "Muenchen", "Muenchen" auch München
+        anders = mit_umlaut_e(roh).strip(SATZZEICHEN)
+        for w in (w.strip(SATZZEICHEN) for w in normalisiere(roh).split()):
+            if anders == w and len(w) >= 5:
+                anders = ohne_umlaut_e(w)
+            paare.append((w, anders if " " not in anders else w))
+    andere = dict(paare)
+    woerter = [w for w, _ in paare if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
     # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
@@ -1505,9 +1588,12 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
     # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen
-    maskiert = [w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") for w in woerter]
-    return (" AND ".join("suchtext LIKE ? ESCAPE '\\'" for _ in woerter),
-            [f"%{w}%" for w in maskiert])
+    bed, par = [], []
+    for w in woerter:
+        formen = list(dict.fromkeys((w, andere[w] or w)))
+        bed.append("(" + " OR ".join("suchtext LIKE ? ESCAPE '\\'" for _ in formen) + ")")
+        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for f in formen]
+    return " AND ".join(bed), par
 
 
 __all__ = ["Indexer", "Modelle", "alle_neu_einordnen", "lade_themen", "vorschau_pfad", "np"]
