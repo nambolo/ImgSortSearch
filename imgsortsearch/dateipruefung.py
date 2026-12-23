@@ -947,7 +947,8 @@ def noch_kaputt(db: Datenbank, ids: list[int]) -> list[int]:
             except OSError:
                 erg.append(z["bild_id"])  # fehlt: das Aussortieren meldet es
                 continue
-            if st.st_size == z["groesse"] and abs(st.st_mtime - (z["mtime"] or 0)) <= 1:
+            # "unlesbar" (Lesefehler) kann am Laufwerk oder Netzwerk gelegen haben: vor dem Aussortieren noch einmal lesen
+            if st.st_size == z["groesse"] and abs(st.st_mtime - (z["mtime"] or 0)) <= 1 and z["befund"] != "unlesbar":
                 if z["befund"] in BEFUNDE:
                     erg.append(z["bild_id"])
                 continue

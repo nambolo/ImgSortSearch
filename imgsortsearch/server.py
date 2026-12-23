@@ -816,10 +816,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             log.exception("Metadaten nach dem Bearbeiten nicht lesbar: %s", p)
             return
         with z.db.verbindung() as v:
-            _pruefstand_mitfuehren(v, bild_id, st)
+            r = v.execute("SELECT groesse, mtime FROM bilder WHERE id=?", (bild_id,)).fetchone()
+            groesse, mtime = st.st_size, st.st_mtime
+            if r and _von_aussen_geaendert(r, st, True):  # das Bild selbst muss noch neu analysiert werden
+                groesse, mtime = r["groesse"], r["mtime"]
+            else:
+                _pruefstand_mitfuehren(v, bild_id, st)
             v.execute("UPDATE bilder SET groesse=?, mtime=?, datum=?, datum_quelle=?, hersteller=?, modell=?, kamera=?, "
                       "gps_lat=?, gps_lon=?, schlagwoerter=? WHERE id=?",
-                      (st.st_size, st.st_mtime, info.datum.isoformat(sep=" ") if info.datum else None,
+                      (groesse, mtime, info.datum.isoformat(sep=" ") if info.datum else None,
                        info.datum_quelle, info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                        ", ".join(info.schlagwoerter), bild_id))
             _pruefsumme_vergessen(v, [bild_id])
@@ -1497,6 +1502,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         geaendert, veraltet, neuer_inhalt = [], [], []
         if not aenderungen:
             return
+        beschrieben = {pfad for _id, alt, pfad in aenderungen if pfad == alt}  # Metadaten geschrieben oder zurückgesetzt
         with z.db.verbindung() as v:
             for _bild_id, alt, pfad in aenderungen:
                 if pfad == alt:  # vor stat(): beim Rückgängig ist die Datei hier oft schon weitergewandert
@@ -1507,7 +1513,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     st = Path(pfad).stat()
                 except OSError:  # Datei inzwischen weg: der nächste Indexlauf räumt auf
                     continue
-                r = v.execute("SELECT id FROM bilder WHERE pfad=?", (alt,)).fetchone()
+                r = v.execute("SELECT id, groesse, mtime FROM bilder WHERE pfad=?", (alt,)).fetchone()
                 if not r:  # nicht (mehr) im Index: der nächste Indexlauf nimmt die Datei auf
                     continue
                 if pfad != alt:
@@ -1520,12 +1526,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                         veraltet.append(alt_eintrag[0])
                         v.execute("UPDATE bilder SET pfad=? WHERE id=?",
                                   (f"{pfad}\0veraltet{alt_eintrag[0]}", alt_eintrag[0]))
-                if pfad == alt:
+                if _von_aussen_geaendert(r, st, bool(beschrieben & {alt, pfad})):
+                    # Größe und Zeit bleiben die alten: daran erkennt der nächste Indexlauf die Änderung
+                    v.execute("UPDATE OR IGNORE bilder SET pfad=? WHERE id=?", (pfad, r[0]))
+                else:
+                    # Größe mitführen (eingebettete Tags ändern sie), sonst gilt das Bild als geändert
+                    # und wird beim nächsten Lauf komplett neu analysiert
                     _pruefstand_mitfuehren(v, r[0], st)
-                # Größe mitführen (eingebettete Tags ändern sie), sonst gilt das Bild als geändert
-                # und wird beim nächsten Lauf komplett neu analysiert
-                v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
-                          (pfad, st.st_mtime, st.st_size, r[0]))
+                    v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
+                              (pfad, st.st_mtime, st.st_size, r[0]))
                 geaendert.append(r[0])
                 if pfad != alt:
                     z.pfad_umzug.append((r[0], alt, pfad))
@@ -1533,6 +1542,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if veraltet:
             bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
+
+    def _von_aussen_geaendert(zeile, st: os.stat_result, beschrieben: bool) -> bool:
+        """Wurde die Datei seit dem letzten Indexlauf in einem anderen Programm bearbeitet (z. B. zugeschnitten)? Beim
+        Verschieben, Taggen und Rückgängig bleibt die Änderungszeit gleich (exiftool -P; FAT rundet auf 2 Sekunden),
+        die Größe ändert sich nur, wenn wir Metadaten geschrieben haben (``beschrieben``). Übernähme der Index den
+        neuen Stand trotzdem, bemerkte kein Indexlauf die Bearbeitung: Vorschau, Gesichter und Suche blieben alt."""
+        return (abs(st.st_mtime - (zeile["mtime"] or 0)) > 2
+                or not beschrieben and zeile["groesse"] is not None and st.st_size != zeile["groesse"])
 
     def _pruefstand_mitfuehren(v, bild_id: int, st: os.stat_result) -> None:
         """Nur Metadaten geändert, die Bilddaten nicht: das Ergebnis der Dateiprüfung gilt weiter. Sonst meldete sie
