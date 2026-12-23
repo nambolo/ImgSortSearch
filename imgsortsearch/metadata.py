@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 BILD_ENDUNGEN = {
-    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp", ".gif",
+    ".jpg", ".jpeg", ".jfif", ".jpe", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp", ".gif",
     ".bmp", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf",
 }
 VIDEO_ENDUNGEN = {".mov", ".mp4", ".m4v", ".avi", ".3gp", ".mts"}
@@ -59,6 +59,16 @@ def finde_bilder(quelle: Path, videos: bool = False) -> list[Path]:
 
 
 QUARANTAENE_KENNUNG = ".imgsortsearch-quarantaene"
+# Papierkörbe von Windows und NAS-Geräten: ist ein ganzes Laufwerk als Bilder-Ordner eingetragen, kamen gelöschte
+# (und hier in den Papierkorb aussortierte) Bilder von dort als neue Bilder wieder in den Index
+_SYSTEM_ORDNER = {"$recycle.bin", "recycler", "system volume information", "#recycle", "#snapshot", "lost+found"}
+
+
+def _eigene_dateien(namen: set[str]) -> bool:
+    """Datenordner von ImgSortSearch (auch von einer früheren Installation oder in einer Datensicherung) oder eine
+    Python-Umgebung: liegt das Programm in einem Bilder-Ordner, wurde sonst jedes Vorschaubild selbst wieder ein Bild
+    im Index, mit eigener Vorschau, und bei jedem Lauf kamen neue dazu."""
+    return ("index.sqlite" in namen and bool(namen & {"vorschau", "einstellungen.json"})) or "pyvenv.cfg" in namen
 
 
 def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
@@ -81,15 +91,18 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
             if unlesbar is not None:
                 unlesbar.append(ordner)
             continue
-        if any(d.name == QUARANTAENE_KENNUNG for d in eintraege):
+        namen = {d.name for d in eintraege}
+        if QUARANTAENE_KENNUNG in namen:
             continue  # von ImgSortSearch aussortiert (Quarantäne-Lauf), auch nach einem Ordnerwechsel
+        if _eigene_dateien(namen):
+            continue
         for d in eintraege:
             name = d.name
             try:
                 if d.is_dir(follow_symlinks=False):
                     # versteckte Ordner (.thumbnails, .Trash, @eaDir ...) überspringen,
                     # Verknüpfungen/Junctions nicht verfolgen (wie os.walk)
-                    if not name.startswith((".", "@")) and not getattr(d, "is_junction", lambda: False)():
+                    if not name.startswith((".", "@")) and name.lower() not in _SYSTEM_ORDNER and not getattr(d, "is_junction", lambda: False)():
                         stapel.append(d.path)
                     continue
                 if name.startswith("._") or os.path.splitext(name)[1].lower() not in endungen:
@@ -113,21 +126,30 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
 
 # ---------------------------------------------------------------- Datum
 
-_EXIF_DATUM = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?")
+# Uhrzeit fehlt bei Scans oft ("1965:07:20"): dann 00:00:00, das gilt überall als "nur der Tag ist bekannt"
+_EXIF_DATUM = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?")
 # Kameras ohne gestellte Uhr schreiben den Nullpunkt ihrer Zeitrechnung (mit Zeitzone auch den Tag davor)
 _NULLDATEN = {(1900, 1, 1), (1903, 12, 31), (1904, 1, 1), (1969, 12, 31), (1970, 1, 1), (1979, 12, 31)}
 FRUEHESTES_JAHR = 1839  # erstes Foto
-_NAME_MUSTER = [
+_NAME_MUSTER = [re.compile(m, re.IGNORECASE) for m in (
     # IMG_20230514_123456, PXL_20230514_123456789, 20230514_123456
-    re.compile(r"(?<!\d)(20\d{2}|19\d{2})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})"),
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\-T ]?(?P<h>\d{2})(?P<min>\d{2})(?P<s>\d{2})",
+    # WIN_20230514_12_34_56_Pro (Windows-Kamera)
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\- ](?P<h>\d{2})(?P<x>[_.\-])(?P<min>\d{2})(?P=x)(?P<s>\d{2})(?!\d)",
     # 2023-05-14 12.34.56 / 2023-05-14_12-34-56 / "Bildschirmfoto 2023-05-14 um 12.34.56" (Mac) /
-    # "WhatsApp Image 2023-05-14 at 12.34.56" / "Screenshot 2023-05-14 123456" (Windows 11)
-    re.compile(r"(20\d{2}|19\d{2})-(\d{2})-(\d{2})(?:[ _\-T]|\s+(?:um|at)\s+)"
-               r"(\d{2})[.\-:]?(\d{2})[.\-:]?(\d{2})(?!\d)"),
-    # IMG-20230514-WA0001 (WhatsApp, nur Tag)
-    re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"),
-    re.compile(r"(20\d{2})-(\d{2})-(\d{2})"),
-]
+    # "WhatsApp Image 2023-05-14 at 12.34.56" / "Screenshot 2023-05-14 123456" (Windows 11) / 2023_05_14_12_34_56
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?:[ _\-T]|\s+(?:um|at)\s+)"
+    r"(?P<h>\d{2})[.\-:_]?(?P<min>\d{2})[.\-:_]?(?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]M)\b)?",
+    # einstellige Stunde, englischer Mac: "Screenshot 2023-05-14 at 9.34.56 PM"
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})-(?P<m>\d{2})-(?P<t>\d{2})(?:[ _]|\s+(?:um|at)\s+)"
+    r"(?P<h>\d)[.:](?P<min>\d{2})[.:](?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]M)\b)?",
+    # nur der Tag: IMG-20230514-WA0001 (WhatsApp), 2023-05-14, 14.05.2023
+    r"(?<!\d)(?P<j>20\d{2})(?P<m>\d{2})(?P<t>\d{2})(?!\d)",
+    r"(?<!\d)(?P<j>20\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?!\d)",
+    r"(?<!\d)(?P<t>\d{2})\.(?P<m>\d{2})\.(?P<j>20\d{2})(?!\d)",
+)]
+# Millisekunden seit 1970: FB_IMG_1684061234567 (Facebook), mmexport1684061234567 (WeChat), 1684061234567
+_NAME_MILLISEKUNDEN = re.compile(r"(?<!\d)(1\d{12})(?!\d)")
 
 
 def parse_exif_datum(wert) -> datetime | None:
@@ -148,18 +170,37 @@ def parse_exif_datum(wert) -> datetime | None:
 
 
 def datum_aus_dateiname(name: str) -> datetime | None:
+    jetzt = datetime.now()
     for muster in _NAME_MUSTER:
         m = muster.search(name)
         if not m:
             continue
-        teile = list(map(int, m.groups())) + [0, 0, 0]
+        g = m.groupdict()
+        stunde = int(g.get("h") or 0)
+        if g.get("ampm") and 1 <= stunde <= 12:
+            stunde = stunde % 12 + (12 if g["ampm"].upper() == "PM" else 0)
         try:
-            dt = datetime(*teile[:6])
+            dt = datetime(int(g["j"]), int(g["m"]), int(g["t"]), stunde, int(g.get("min") or 0), int(g.get("s") or 0))
         except ValueError:
             continue
-        if 1990 <= dt.year <= datetime.now().year + 1:
+        if 1990 <= dt.year <= jetzt.year + 1:
+            return dt
+    m = _NAME_MILLISEKUNDEN.search(name)
+    if m:
+        dt = _aus_zeitstempel(int(m.group(1)) // 1000)
+        if dt and dt.year >= 2005 and dt <= jetzt:
             return dt
     return None
+
+
+def _aus_zeitstempel(sekunden: float) -> datetime | None:
+    """Ortszeit; None statt eines Fehlers bei Zeiten, die es nicht gibt. Windows lehnt alles vor 1970 ab (Dateien von
+    alten Datenträgern): daran gingen sonst auch Kamera, Ort und Größe des Bildes verloren."""
+    try:
+        dt = datetime.fromtimestamp(sekunden)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return None if (dt.year, dt.month, dt.day) in _NULLDATEN else dt
 
 
 # ---------------------------------------------------------------- exiftool
@@ -167,7 +208,7 @@ def datum_aus_dateiname(name: str) -> datetime | None:
 _EXIF_FELDER = [
     "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate", "-Make", "-Model",
     "-GPSLatitude", "-GPSLongitude", "-Software", "-ImageWidth", "-ImageHeight",
-    "-Subject", "-Keywords",
+    "-Subject", "-Keywords", "-DateTimeCreated", "-DateCreated",
 ]
 
 
@@ -365,7 +406,8 @@ def _als_liste(wert) -> list[str]:
 
 
 def _aus_exiftool(info: BildInfo, d: dict) -> None:
-    for feld in ("DateTimeOriginal", "CreateDate", "MediaCreateDate"):
+    # DateCreated: eingescannte Fotos, deren Datum in Lightroom, Photoshop oder Picasa eingetragen wurde
+    for feld in ("DateTimeOriginal", "CreateDate", "MediaCreateDate", "DateTimeCreated", "DateCreated"):
         dt = parse_exif_datum(d.get(feld))
         if dt:
             info.datum, info.datum_quelle = dt, "exif"
@@ -496,5 +538,7 @@ def _eine_datei(p: Path, roh: dict) -> BildInfo:
         if dt:
             info.datum, info.datum_quelle = dt, "dateiname"
     if not info.datum and st:
-        info.datum, info.datum_quelle = datetime.fromtimestamp(st.st_mtime), "dateidatum"
+        dt = _aus_zeitstempel(st.st_mtime)
+        if dt:
+            info.datum, info.datum_quelle = dt, "dateidatum"
     return info

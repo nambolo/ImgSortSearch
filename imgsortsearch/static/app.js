@@ -927,7 +927,7 @@ $("#meta-beschreibung").onclick = () => {
   const text = b.beschreibung_lang || b.beschreibung;
   if (!text) { toast("Für dieses Bild gibt es noch keine Beschreibung.", true); return; }
   const endung = (b.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
-  const felder = [".jpg", ".jpeg", ".tif", ".tiff"].includes(endung)
+  const felder = [".jpg", ".jpeg", ".jfif", ".jpe", ".tif", ".tiff"].includes(endung)
     ? ["XMP-dc:Description", "IPTC:Caption-Abstract", "IFD0:ImageDescription", "IFD0:XPComment"]
     : endung === ".gif" ? ["XMP-dc:Description"] : ["XMP-dc:Description", "IFD0:ImageDescription"];
   felder.forEach((s) => metaFeldSetzen(s, text));
