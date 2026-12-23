@@ -1062,7 +1062,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/personen")
     def personen_liste():
         offen = z.db.eins("SELECT COUNT(*) AS n FROM bilder WHERE schritt_gesichter=0 AND fehler IS NULL")["n"]
-        return {"personen": personen.personen_liste(z.db), "gesichter_offen": offen if z.e["gesichter"]["aktiv"] else 0}
+        offen = offen if z.e["gesichter"]["aktiv"] else 0
+        # nur dann „werden neu erkannt“: offene Bilder können auch einfach neu sein (erster Indexlauf, angehalten)
+        wechsel = offen and z.db.eins(
+            "SELECT 1 FROM bilder b JOIN gesichter g ON g.bild_id=b.id WHERE b.schritt_gesichter=0 AND b.fehler IS NULL "
+            "AND g.modell IS NOT ? LIMIT 1", (modelle.GESICHT_KENNUNG,)) is not None
+        return {"personen": personen.personen_liste(z.db), "gesichter_offen": offen, "modellwechsel": bool(wechsel)}
 
     @app.post("/api/personen/neu-gruppieren")
     def personen_gruppieren():
