@@ -153,16 +153,29 @@ def spaetestes_jahr() -> int:
 
 _NAME_MUSTER = [re.compile(m, re.IGNORECASE) for m in (
     # IMG_20230514_123456, PXL_20230514_123456789, 20230514_123456
-    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\-T ]?(?P<h>\d{2})(?P<min>\d{2})(?P<s>\d{2})",
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\-T ]?"
+    # aber nicht "20230514-20230515": das zweite ist wieder ein Tag, keine Uhrzeit 20:23:05
+    r"(?!(?<=[_\-T ])(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d))(?P<h>\d{2})(?P<min>\d{2})(?P<s>\d{2})",
     # WIN_20230514_12_34_56_Pro (Windows-Kamera)
     r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\- ](?P<h>\d{2})(?P<x>[_.\-])(?P<min>\d{2})(?P=x)(?P<s>\d{2})(?!\d)",
     # 2023-05-14 12.34.56 / 2023-05-14_12-34-56 / "Bildschirmfoto 2023-05-14 um 12.34.56" (Mac) /
-    # "WhatsApp Image 2023-05-14 at 12.34.56" / "Screenshot 2023-05-14 123456" (Windows 11) / 2023_05_14_12_34_56
-    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?:[ _\-T]|\s+(?:um|at)\s+)"
-    r"(?P<h>\d{2})[.\-:_]?(?P<min>\d{2})[.\-:_]?(?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]M)\b)?",
+    # "WhatsApp Image 2023-05-14 at 12.34.56" / "Screenshot 2023-05-14 123456" (Windows 11) / 2023_05_14_12_34_56 /
+    # "2023-05-14 12 34 56"
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?:,? |[_\-T]|\s+(?:um|at)\s+)"
+    r"(?P<h>\d{2})[.\-:_ ]?(?P<min>\d{2})[.\-:_ ]?(?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]\.?\s?M)\b)?",
     # einstellige Stunde, englischer Mac: "Screenshot 2023-05-14 at 9.34.56 PM"
     r"(?<!\d)(?P<j>20\d{2}|19\d{2})-(?P<m>\d{2})-(?P<t>\d{2})(?:[ _]|\s+(?:um|at)\s+)"
-    r"(?P<h>\d)[.:](?P<min>\d{2})[.:](?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]M)\b)?",
+    r"(?P<h>\d)[.:](?P<min>\d{2})[.:](?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]\.?\s?M)\b)?",
+    # "Bildschirmfoto am 14.05.2023 um 12.34.56", "14.05.2023 12-34-56"
+    r"(?<!\d)(?P<t>\d{2})\.(?P<m>\d{2})\.(?P<j>20\d{2}|19\d{2})(?:,? |[_\-]|\s+(?:um|at)\s+)"
+    r"(?P<h>\d{2})[.\-:_ ]?(?P<min>\d{2})[.\-:_ ]?(?P<s>\d{2})(?!\d)",
+    # Telegram am Rechner gespeichert: photo_1@14-05-2023_12-34-56 (sonst steht das Datum bei Telegram nirgends)
+    r"@(?P<t>\d{2})-(?P<m>\d{2})-(?P<j>20\d{2})_(?P<h>\d{2})-(?P<min>\d{2})-(?P<s>\d{2})(?!\d)",
+    # iPhone, geteilt oder über Dropbox: "Foto 14.05.23, 12 34 56", "Foto 14-05-2023, 12 34 56"
+    r"\b(?:Foto|Photo) (?P<t>\d{2})(?P<x>[.\-])(?P<m>\d{2})(?P=x)(?P<j>20\d{2}|\d{2}),? "
+    r"(?P<h>\d{2})[ .\-](?P<min>\d{2})[ .\-](?P<s>\d{2})(?!\d)",
+    # Screenshot_2019_0514_123456
+    r"(?<!\d)(?P<j>20\d{2})_(?P<m>\d{2})(?P<t>\d{2})_(?P<h>\d{2})(?P<min>\d{2})(?P<s>\d{2})(?!\d)",
     # nur der Tag: IMG-20230514-WA0001 (WhatsApp), 2023-05-14, 14.05.2023
     r"(?<!\d)(?P<j>20\d{2})(?P<m>\d{2})(?P<t>\d{2})(?!\d)",
     r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?!\d)",
@@ -240,9 +253,10 @@ def datum_aus_dateiname(name: str) -> datetime | None:
         g = m.groupdict()
         stunde = int(g.get("h") or 0)
         if g.get("ampm") and 1 <= stunde <= 12:
-            stunde = stunde % 12 + (12 if g["ampm"].upper() == "PM" else 0)
+            stunde = stunde % 12 + (12 if g["ampm"][0].upper() == "P" else 0)
         try:
-            dt = datetime(int(g["j"]), int(g["m"]), int(g["t"]), stunde, int(g.get("min") or 0), int(g.get("s") or 0))
+            jahr = int(g["j"]) + (2000 if len(g["j"]) == 2 else 0)
+            dt = datetime(jahr, int(g["m"]), int(g["t"]), stunde, int(g.get("min") or 0), int(g.get("s") or 0))
         except ValueError:
             continue
         # "1965-07-20 Oma.jpg", "Scan 20.07.1965": mit Trennzeichen eindeutig ein Datum, acht bloße Ziffern nicht
@@ -273,6 +287,7 @@ _EXIF_FELDER = [
     "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate", "-Make", "-Model",
     "-GPSLatitude", "-GPSLongitude", "-Software", "-ImageWidth", "-ImageHeight",
     "-Subject", "-Keywords", "-DateTimeCreated", "-DateCreated",
+    "-DateTimeDigitized", "-PNG:CreationTime", "-EXIF:ModifyDate",
 ]
 
 
@@ -469,6 +484,18 @@ def _als_liste(wert) -> list[str]:
     return [s.strip() for s in str(wert).split(",") if s.strip()]
 
 
+def umlaute_retten(text: str) -> str:
+    """Ältere Programme schreiben IPTC-Schlagwörter in UTF-8, ohne das zu vermerken. exiftool liest sie dann als
+    westeuropäischen Text: aus "München" wurde "MÃ¼nchen", und die Suche fand das Bild nicht."""
+    if text.isascii():
+        return text
+    try:
+        roh = b"".join(bytes([ord(c)]) if ord(c) < 256 else c.encode("cp1252") for c in text)
+        return roh.decode("utf-8")
+    except UnicodeError:  # richtig gelesen
+        return text
+
+
 def _pixel(wert) -> int | None:
     """In beschädigten Dateien steht als Breite auch Text ("Canon", "8 8 8"): Rechnen mit Breite mal Höhe ging damit schief."""
     return wert if isinstance(wert, int) and not isinstance(wert, bool) and 0 < wert < 2 ** 31 else None
@@ -478,7 +505,7 @@ def _aus_exiftool(info: BildInfo, d: dict) -> None:
     # DateCreated: eingescannte Fotos, deren Datum in Lightroom, Photoshop oder Picasa eingetragen wurde. Vor
     # CreateDate, denn dort steht bei ihnen der Tag des Scannens
     dt = _bestes_datum(d.get(feld) for feld in ("DateTimeOriginal", "DateTimeCreated", "DateCreated",
-                                                "CreateDate", "MediaCreateDate"))
+                                                "CreateDate", "MediaCreateDate", "DateTimeDigitized", "CreationTime"))
     if dt:
         info.datum, info.datum_quelle = dt, "exif"
     info.hersteller = str(d.get("Make", "") or "")
@@ -488,7 +515,7 @@ def _aus_exiftool(info: BildInfo, d: dict) -> None:
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and _gps_gueltig(lat, lon):
         info.gps_lat, info.gps_lon = float(lat), float(lon)
     info.breite, info.hoehe = _pixel(d.get("ImageWidth")), _pixel(d.get("ImageHeight"))
-    info.schlagwoerter = sorted(set(_als_liste(d.get("Subject")) + _als_liste(d.get("Keywords"))))
+    info.schlagwoerter = sorted({umlaute_retten(w) for w in _als_liste(d.get("Subject")) + _als_liste(d.get("Keywords"))})
 
 
 # ---------------------------------------------------------------- Pillow
@@ -600,6 +627,12 @@ def _eine_datei(p: Path, roh: dict) -> BildInfo:
         dt = datum_aus_dateiname(p.name)
         if dt:
             info.datum, info.datum_quelle = dt, "dateiname"
+    if not info.datum and d and (info.hersteller or info.modell):
+        # Manche ältere Kameras und Handys tragen nur "zuletzt geändert" ein. Ohne Kamera stammt es eher aus einer
+        # Bildbearbeitung und sagt nichts über die Aufnahme
+        dt = parse_exif_datum(d.get("ModifyDate"))
+        if dt:
+            info.datum, info.datum_quelle = dt, "exif"
     if not info.datum and st:
         dt = _aus_zeitstempel(st.st_mtime)
         if dt:
