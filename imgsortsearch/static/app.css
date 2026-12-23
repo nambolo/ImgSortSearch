@@ -361,6 +361,7 @@ body:has(#meta:not([hidden])) .toast { right: auto; left: 22px; }
 
 /* Laufende Version unten rechts (zum Prüfen nach update.bat) */
 .programm-version { position: fixed; right: 8px; bottom: 6px; font-size: 11px; color: var(--text3); background: rgba(14,16,22,.85); padding: 2px 8px; border-radius: 8px; z-index: 4; user-select: text; cursor: default; font-variant-numeric: tabular-nums; }
+.programm-version button { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
 
 /* Kaputte Dateien */
 .k-liste { display: flex; flex-direction: column; gap: 8px; }
