@@ -1702,6 +1702,8 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     woerter = [w for w, _ in paare if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
+    # "Strand auf Kreta" fand kein Foto von dort, in dessen Texten nicht zufällig auch "auf" vorkam
+    woerter = [w for w in woerter if w not in personen.FUELLWOERTER] or woerter
     # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
     woerter = list(dict.fromkeys(woerter))[:200]
     if not woerter:
