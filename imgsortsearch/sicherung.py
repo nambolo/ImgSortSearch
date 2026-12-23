@@ -61,6 +61,7 @@ class Sicherung:
         self.ordner = Path(ordner) / "sicherung"
         self.datei = self.ordner / "handdaten.sqlite"
         self.fehler = ""          # warum die letzte Sicherung nicht klappte (für die Einstellungen)
+        self.zaehler = 0          # steigt mit jeder Sicherung, auch einer gescheiterten (für die Oberfläche)
         self._stand = None        # db.stand der letzten Sicherung
         self._naechste = 0.0
         self._lock = threading.Lock()
@@ -158,6 +159,7 @@ class Sicherung:
             self.fehler = str(ex)
             return False
         finally:
+            self.zaehler += 1
             ende = time.monotonic()
             self._naechste = ende + max(ABSTAND, 50 * (ende - beginn))  # höchstens 2 % der Zeit
 

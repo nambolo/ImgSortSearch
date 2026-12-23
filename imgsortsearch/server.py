@@ -95,6 +95,8 @@ class Zustand:
         if not wert:
             return None
         i = json.loads(wert)
+        if i.get("gelesen"):  # geschlossen; dass die Bilder noch fehlen, steht weiter am Index-Knopf (neu_einlesen)
+            return None
         n, m = i["personen"], i["bilder"]
         zeit = datetime.fromisoformat(i["zeit"]).strftime("%d.%m.%Y, %H:%M Uhr")
         return {"art": "wiederhergestellt", "text":
@@ -161,6 +163,13 @@ def _pfad_eingabe(text) -> str:
     return str(text or "").strip().strip('"').strip()
 
 
+def _schritte(werte: dict) -> set[str]:
+    """Eingeschaltete Analysen, die schon eingelesenen Bildern fehlen können."""
+    ocr = werte["ocr"]["modus"]
+    return {name for name, an in (("gesichter", werte["gesichter"]["aktiv"]), ("beschreibung", werte["beschreibung"]["aktiv"]),
+                                  ("ocr", ocr != "aus"), ("ocr_alle", ocr == "alle")) if an}
+
+
 def _dateien(n: int) -> str:
     """Anzahl für die Beschreibung eines Laufs: „1 Datei“, „2 Dateien“."""
     return "1 Datei" if n == 1 else f"{n} Dateien"
@@ -219,13 +228,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
         return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
-                "einordnungen": z.einordnungen,
+                "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
+                "neu_einlesen": bool(z.db.meta("wiederhergestellt")),
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
 
     @app.get("/api/index/nachholen")
     def index_nachholen():
-        return {"anzahl": z.indexer.nachzuholen(), "laeuft": z.indexer.status["laeuft"]}
+        return {"anzahl": z.indexer.nachzuholen(), "laeuft": z.indexer.status["laeuft"],
+                "gemerkt": bool(z.db.meta("nachholen"))}
 
     @app.get("/api/sicherung")
     def sicherung_info():
@@ -234,8 +245,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/sicherung/gelesen")
     def sicherung_gelesen():
-        with z.db.verbindung() as v:
-            v.execute("DELETE FROM meta WHERE schluessel='wiederhergestellt'")
+        wert = z.db.meta("wiederhergestellt")
+        if wert:
+            z.db.meta_setzen("wiederhergestellt", json.dumps(dict(json.loads(wert), gelesen=True)))
         return {"ok": True}
 
     @app.get("/api/version")
@@ -260,6 +272,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         alt_beschl = z.e.get("beschleunigung")
         alt_lang = dict(z.e["beschreibung"]["ausfuehrlich"])
         alt_ocr = z.e["ocr"]["modus"]
+        alt_schritte = _schritte(z.e.werte)
         quellen_neu = neu.get("quellen") if isinstance(neu.get("quellen"), list) else None
         if isinstance(neu.get("dubletten"), dict) and "quarantaene" in neu["dubletten"]:
             _quarantaene_pruefen(neu["dubletten"]["quarantaene"], quellen_neu)
@@ -273,6 +286,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             werte = z.e.aktualisieren(neu)
         except ValueError as ex:
             raise HTTPException(400, str(ex))
+        if _schritte(werte) - alt_schritte:  # etwas neu eingeschaltet: fehlt den schon eingelesenen Bildern noch
+            z.db.meta_setzen("nachholen", str(time.time()))
         # zuletzt benutzte Art merken, auch wenn die Texterkennung zwischendurch aus war
         ocr_zuletzt = alt_ocr if alt_ocr != "aus" else z.db.meta("ocr_modus") or "text_bilder"
         if werte["ocr"]["modus"] != alt_ocr:

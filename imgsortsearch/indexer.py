@@ -465,6 +465,7 @@ class Indexer:
         self._ausgesetzt = set()
         self._rueckfall_geprueft = False
         self._lang_spaeter, self._rest = set(), set()
+        nachholen = self.db.meta("nachholen")
         try:
             self._bildmodell_pruefen()
             for runde in range(5):
@@ -488,6 +489,9 @@ class Indexer:
             if not self._stop.is_set() and self.db.meta("wiederhergestellt"):  # alles wieder da: Hinweis weg
                 with self.db.verbindung() as v:
                     v.execute("DELETE FROM meta WHERE schluessel='wiederhergestellt'")
+            if not self._stop.is_set() and nachholen:  # während des Laufs neu Eingeschaltetes (anderer Wert) bleibt
+                with self.db.verbindung() as v:
+                    v.execute("DELETE FROM meta WHERE schluessel='nachholen' AND wert=?", (nachholen,))
             self._setze(phase="fertig" if not self._stop.is_set() else "angehalten",
                         meldung="Index ist aktuell." if not self._stop.is_set() else "Angehalten.")
         except Exception as ex:
