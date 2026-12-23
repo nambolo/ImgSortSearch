@@ -437,3 +437,7 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 /* Klick auf ein Gesicht weiter unten in den Vorschlägen: der Vergleich darüber muss zu sehen sein */
 .pv-vergleich { position: sticky; top: -12px; z-index: 5; }
 .titel.haftet ~ #personen-vorschlaege .pv-vergleich { top: calc(var(--kopf) - 22px); }
+
+/* Mit der Tabulatortaste erreichte Knöpfe sichtbar machen (viele setzen mit all: unset auch den Rahmen zurück) */
+:root button:focus-visible, .k-fotos-gitter img:focus-visible { outline: 2px solid var(--akzent2); outline-offset: 2px; }
+.k-fotos-gitter img:focus-visible { outline-offset: -2px; }
