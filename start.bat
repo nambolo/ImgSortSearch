@@ -1,6 +1,12 @@
 @echo off
 rem ImgSortSearch starten
 cd /d "%~dp0"
+if errorlevel 1 (
+  echo Von einem Netzwerkordner ohne Laufwerksbuchstaben laesst sich das Programm nicht starten.
+  echo Bitte den Programmordner auf eine Festplatte dieses Rechners legen und install.bat ausfuehren.
+  pause
+  exit /b 1
+)
 if not exist "%~dp0umgebung\venv\Scripts\pythonw.exe" (
   echo Bitte zuerst install.bat ausfuehren.
   pause

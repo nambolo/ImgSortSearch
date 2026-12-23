@@ -2647,6 +2647,20 @@ async function ladeGrundlagen() {
   S.einst.kategorien.forEach((k, i) => { S.farben[k.name] = k.farbe || FARBEN[i % FARBEN.length]; });
 }
 
+async function programmBeenden() {
+  const ok = await frage("Programm beenden?",
+    "Den Browser-Tab zu schließen genügt nicht, ImgSortSearch läuft dann im Hintergrund weiter.<br><br>" +
+    "Läuft gerade der Index, wird er angehalten und beim nächsten Mal fortgesetzt. Beim Sortieren wird die aktuelle Datei noch fertig." +
+    (einstGeaendert || themenGeaendert ? "<br><br><b>Achtung:</b> Ungespeicherte Änderungen gehen verloren." : ""), "Beenden");
+  if (!ok) return;
+  try { await api("/api/beenden", { method: "POST" }); } catch (e) { toast(e.message, true); return; }
+  einstGeaendert = themenGeaendert = false;
+  const seite = `<!doctype html><meta charset="utf-8"><title>ImgSortSearch</title>
+    <body style="background:#0f1115;color:#e6e8ee;font:16px system-ui;display:grid;place-items:center;height:90vh">
+    <p>ImgSortSearch ist beendet. Du kannst diesen Tab schließen.</p>`;
+  location.replace(URL.createObjectURL(new Blob([seite], { type: "text/html" })));
+}
+
 (async function start() {
   setzeModus(S.modus);
   for (let i = 0; i < 50; i++) {
@@ -2657,6 +2671,13 @@ async function ladeGrundlagen() {
     const feld = document.getElementById("programm-version");
     feld.textContent = v.text;
     feld.title = v.commit ? `Programmstand ${v.commit}${v.datum ? " vom " + v.datum : ""} (wie in der Ausgabe von update.bat)` : "Kein git-Stand gefunden";
+    if (v.im_browser) {  // ohne eigenes Fenster: den Tab zu schließen beendet das Programm nicht
+      const knopf = document.createElement("button");
+      knopf.id = "programm-beenden";
+      knopf.textContent = "Programm beenden";
+      knopf.onclick = programmBeenden;
+      feld.append(" · ", knopf);
+    }
   }).catch(() => {});
   await ladeFilter().catch(() => {});
   suchen();

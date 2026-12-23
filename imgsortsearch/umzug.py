@@ -33,7 +33,7 @@ def _umschreiben(pfad, alte: list[str], neu: str):
 
 def _protokoll_anpassen(datei: Path, alte: list[str], neu: str) -> None:
     zeilen, geaendert = [], False
-    for zeile in datei.read_text("utf-8", errors="surrogateescape").splitlines():
+    for zeile in datei.read_text("utf-8", errors="surrogateescape").split("\n"):  # nicht splitlines(), siehe sortieren.protokoll_zeilen
         try:
             e = json.loads(zeile)
         except ValueError:  # halb geschriebene Zeile: unverändert lassen
@@ -45,7 +45,7 @@ def _protokoll_anpassen(datei: Path, alte: list[str], neu: str) -> None:
         zeilen.append(zeile)
     if geaendert:
         tmp = datei.with_name(datei.name + ".tmp")
-        tmp.write_text("\n".join(zeilen) + "\n", "utf-8", errors="surrogateescape")
+        tmp.write_text("\n".join(zeilen), "utf-8", errors="surrogateescape")
         tmp.replace(datei)
 
 
