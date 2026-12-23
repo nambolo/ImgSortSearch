@@ -333,8 +333,9 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 .gesicht.gewaehlt { border-color: #ef4444; box-shadow: 0 0 0 2px rgba(239,68,68,.35); }
 .gesicht.gewaehlt::after { content: "✕"; position: absolute; top: 4px; left: 6px; color: #fff; font-weight: 700; text-shadow: 0 0 4px #000; }
 .gesicht .lupe { position: absolute; right: 4px; bottom: 4px; border: 0; border-radius: 6px; background: rgba(0,0,0,.55); color: #fff; padding: 1px 6px; cursor: zoom-in; opacity: 0; }
-.gesicht:hover .lupe { opacity: 1; }
+.gesicht:hover .lupe, .gesicht .lupe:focus-visible { opacity: 1; }
 .pd-aktionen { flex-wrap: wrap; gap: 8px; align-items: center; }
+#pd-gruppe, #pd-ziel { max-width: 340px; }  /* sonst so breit wie der längste Name */
 .einzug { margin: 2px 0 10px 12px; padding-left: 12px; border-left: 2px solid var(--bg2); display: flex; flex-direction: column; gap: 8px; }
 .lang-beschreibung { line-height: 1.45; }
 .lang-beschreibung .hinweis { display: block; margin-bottom: 2px; }
@@ -352,6 +353,8 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 .pv-knoepfe { display: flex; flex-direction: column; gap: 6px; }
 .pv-vergleich { display: grid; gap: 6px; margin-top: 10px; padding: 10px; border-radius: 12px; background: var(--linie); }
 .pv-reihe { display: grid; grid-template-columns: 170px 1fr; align-items: center; gap: 10px; height: 64px; }
+/* lange Namen: höchstens so viele Zeilen, wie in die feste Höhe passen */
+.pv-reihe > span, .pv-person > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; max-width: 100%; }
 .pv-gesichter { display: flex; gap: 6px; overflow: hidden; height: 64px; }
 .pv-gesichter img { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; flex: none; }
 .pv-kandidat.im-vergleich img { outline: 3px solid var(--akzent2); outline-offset: 1px; }

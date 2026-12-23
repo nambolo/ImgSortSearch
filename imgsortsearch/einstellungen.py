@@ -170,6 +170,8 @@ class Einstellungen:
                 except OSError:
                     pass
                 self._aus_sicherung()
+        elif self.sicherung.exists():  # Datei verschwunden (Stromausfall, von der Datenträgerprüfung entfernt)
+            self._aus_sicherung()
 
     @staticmethod
     def _lesen(datei: Path) -> dict:
@@ -192,13 +194,13 @@ class Einstellungen:
         try:
             self.werte = _mische(STANDARD, self._lesen(self.sicherung))
         except (OSError, ValueError):
-            log.warning("Einstellungsdatei beschädigt, Standardwerte werden benutzt")
+            log.warning("Einstellungsdatei beschädigt oder verschwunden, Standardwerte werden benutzt")
             return
         try:
             self._schreiben(self.werte)
-            log.warning("Einstellungsdatei beschädigt, vorherigen Stand wiederhergestellt")
+            log.warning("Einstellungsdatei beschädigt oder verschwunden, vorherigen Stand wiederhergestellt")
         except OSError as ex:
-            log.warning("Einstellungsdatei beschädigt, vorheriger Stand gilt, ließ sich aber nicht speichern: %s", ex)
+            log.warning("Einstellungsdatei beschädigt oder verschwunden, vorheriger Stand gilt, ließ sich aber nicht speichern: %s", ex)
 
     def _schreiben(self, werte: dict) -> None:
         tmp = self.datei.with_suffix(".tmp")

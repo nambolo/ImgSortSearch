@@ -744,6 +744,7 @@ def gesichtsmodelle_laden() -> tuple[Path, Path]:
     if all(z.exists() and z.stat().st_size > 0 for z in ziele):
         return ziele[0], ziele[1]
     import zipfile
+    import zlib
     zip_pfad = lade_datei(BUFFALO, ordner / "buffalo_l.zip")
     try:
         with zipfile.ZipFile(zip_pfad) as zf:
@@ -753,7 +754,7 @@ def gesichtsmodelle_laden() -> tuple[Path, Path]:
                 with zf.open(eintrag) as quelle, open(tmp, "wb") as f:
                     shutil.copyfileobj(quelle, f)
                 _fertig(tmp, ziel)
-    except (zipfile.BadZipFile, StopIteration) as e:
+    except (zipfile.BadZipFile, StopIteration, zlib.error, EOFError) as e:  # zlib: Lücken mitten in den Daten
         zip_pfad.unlink(missing_ok=True)  # beim nächsten Start neu laden
         raise RuntimeError(f"Gesichtsmodell-Archiv unbrauchbar: {e}")
     zip_pfad.unlink(missing_ok=True)

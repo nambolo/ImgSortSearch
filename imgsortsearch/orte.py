@@ -38,8 +38,45 @@ KACHEL_ALTER_TAGE = 30        # danach bei Verbindung neu laden, sonst die alte 
 BENUTZER_KENNUNG = f"ImgSortSearch/{__version__} (+https://github.com/nambolo/imgsortsearch)"
 
 # erhöhen, wenn sich die Ortssuche ändert: dann werden die Orte aller Bilder einmal neu bestimmt (2: Bezirke wie "Lyon 03"
-# zählen zu ihrer Stadt)
-ORTE_STAND = "2"
+# zählen zu ihrer Stadt; 3: Stadt nur im selben Land, gebräuchliche Namen für Länder und Regionen)
+ORTE_STAND = "3"
+
+# Die Liste nennt Länder amtlich ("Korea, Republik", "Russische Föderation"): "Südkorea" und "Russland" fanden nichts, und
+# die Karte, die das Land hinter dem letzten Komma liest, zeigte "Republik"
+LAND_NAMEN = {
+    "BN": "Brunei", "BO": "Bolivien", "CI": "Elfenbeinküste", "FK": "Falklandinseln", "FM": "Mikronesien", "IR": "Iran",
+    "KP": "Nordkorea", "KR": "Südkorea", "LA": "Laos", "MD": "Moldau", "MF": "Saint-Martin", "PS": "Palästina",
+    "RU": "Russland", "SH": "St. Helena", "SX": "Sint Maarten", "SY": "Syrien", "TW": "Taiwan", "TZ": "Tansania",
+    "US": "USA", "VA": "Vatikanstadt", "VE": "Venezuela", "BQ": "Karibische Niederlande"}
+# weitere Namen, unter denen man das Land sucht
+LAND_SUCHE = {
+    "US": "Amerika", "GB": "Großbritannien UK", "NL": "Holland", "CZ": "Tschechei", "AE": "Emirate VAE",
+    "BY": "Weißrussland", "CI": "Côte d'Ivoire", "MM": "Birma Burma", "MD": "Moldawien", "MK": "Mazedonien",
+    "TL": "Osttimor", "SZ": "Swasiland", "BQ": "Bonaire Sint Eustatius Saba"}
+# Englische Namen, ä/ö/ü als ae/oe/ue ("OErebro") und in Frankreich die Regionen von vor 2016 (Straßburg lag in "Lorraine")
+REGION_NAMEN = {
+    "BE.BRU": "Brüssel", "BE.VLG": "Flandern", "BE.WAL": "Wallonien",
+    "CZ.78": "Südmähren", "CZ.88": "Mittelböhmen",
+    "DK.17": "Hauptstadtregion", "DK.18": "Mitteljütland", "DK.19": "Nordjütland", "DK.20": "Seeland", "DK.21": "Süddänemark",
+    "ES.32": "Navarra", "ES.34": "Asturien", "ES.39": "Kantabrien", "ES.52": "Aragonien", "ES.54": "Kastilien-La Mancha",
+    "ES.55": "Kastilien und León", "ES.58": "Galicien", "ES.59": "Baskenland",
+    "FR.24": "Centre-Val de Loire", "FR.27": "Bourgogne-Franche-Comté", "FR.28": "Normandie", "FR.32": "Hauts-de-France",
+    "FR.44": "Grand Est", "FR.53": "Bretagne", "FR.75": "Nouvelle-Aquitaine", "FR.76": "Okzitanien",
+    "FR.84": "Auvergne-Rhône-Alpes", "FR.94": "Korsika",
+    "GB.NIR": "Nordirland", "GB.SCT": "Schottland",
+    "GR.ESYE11": "Ostmakedonien und Thrakien", "GR.ESYE12": "Zentralmakedonien", "GR.ESYE13": "Westmakedonien",
+    "GR.ESYE14": "Thessalien", "GR.ESYE22": "Ionische Inseln", "GR.ESYE23": "Westgriechenland",
+    "GR.ESYE24": "Mittelgriechenland", "GR.ESYE25": "Peloponnes", "GR.ESYE31": "Attika", "GR.ESYE41": "Nördliche Ägäis",
+    "GR.ESYE42": "Südliche Ägäis", "GR.ESYE43": "Kreta",
+    "IT.01": "Abruzzen", "IT.02": "Basilikata", "IT.03": "Kalabrien", "IT.06": "Friaul-Julisch Venetien", "IT.10": "Marken",
+    "IT.18": "Umbrien", "IT.19": "Aostatal",
+    "NL.06": "Nordbrabant", "NL.07": "Nordholland", "NL.11": "Südholland",
+    "PT.14": "Lissabon", "PT.23": "Azoren",
+    "SE.03": "Gävleborg", "SE.07": "Jämtland", "SE.08": "Jönköping", "SE.15": "Örebro", "SE.16": "Östergötland",
+    "SE.18": "Södermanland", "SE.22": "Värmland", "SE.23": "Västerbotten", "SE.24": "Västernorrland", "SE.25": "Västmanland",
+    "SE.28": "Västra Götaland", "SE.27": "Skåne",
+    "TR.12": "Bingöl", "TR.43": "Kütahya",
+    "US.CA": "Kalifornien"}
 
 
 # ------------------------------------------------------------------ Ortsnamen
@@ -73,27 +110,28 @@ class Ortsliste:
         self.lon = np.array(lon, dtype=np.float64)[reihe]
         self.ew = np.array(ew, dtype=np.int64)[reihe]
         # als „Stadt“ für „bei …“ und den Ortsfilter zählen nur größere Orte, keine Stadtteile
+        self.cc = [cc[i] for i in reihe]
+        self._cc = np.array(self.cc)
         self.stadt = (self.ew >= STADT_EINWOHNER) & ~np.array(teil, dtype=bool)[reihe]
         self.namen = [namen[i] for i in reihe]
         # nicht als Stadtteil markiert, aber einer: viel kleiner und nah an einer Großstadt (Billstedt, Hamburg), kleiner
         # und fast in ihrer Mitte (Mokotów, Warschau) oder ein nummerierter Bezirk. Fotos aus der Innenstadt von Lyon
         # standen sonst unter "Lyon 03", "Lyon 06" ... im Ortsfilter statt unter Lyon
         for i in np.flatnonzero(self.stadt):
-            lat_, lon_, ew_ = self.lat[i], self.lon[i], self.ew[i]
-            n = (self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_ * 10)
-                 or self._naechster(lat_, lon_, 5, nur_staedte=True, groesser_als=ew_ * 4))
+            lat_, lon_, ew_, cc_ = self.lat[i], self.lon[i], self.ew[i], self.cc[i]
+            n = (self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_ * 10, land=cc_)
+                 or self._naechster(lat_, lon_, 5, nur_staedte=True, groesser_als=ew_ * 4, land=cc_))
             if n is None and _BEZIRK.match(self.namen[i]):
-                n = self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_)
+                n = self._naechster(lat_, lon_, 15, nur_staedte=True, groesser_als=ew_, land=cc_)
                 if n is not None and not self.namen[i].startswith(self.namen[n[0]] + " "):
                     n = None
             if n is not None:
                 self.stadt[i] = False
-        self.cc = [cc[i] for i in reihe]
         self.region = [region[i] for i in reihe]
         self.alt = [alt[i] for i in reihe]
 
     def _naechster(self, lat: float, lon: float, max_km: float, nur_staedte: bool = False,
-                   groesser_als: int = 0) -> tuple[int, float] | None:
+                   groesser_als: int = 0, land: str = "") -> tuple[int, float] | None:
         grad = max_km / 111.0
         a, b = np.searchsorted(self.lat, [lat - grad, lat + grad])
         if a >= b:
@@ -105,6 +143,8 @@ class Ortsliste:
         km = np.where(km <= max_km, km, np.inf)
         if nur_staedte:
             km = np.where(self.stadt[a:b], km, np.inf)
+        if land:
+            km = np.where(self._cc[a:b] == land, km, np.inf)
         if groesser_als:
             km = np.where(self.ew[a:b] > groesser_als, km, np.inf)
         if nur_staedte:
@@ -126,22 +166,32 @@ class Ortsliste:
         if n is None:
             return leer
         i, km = n
-        land = self.laender.get(self.cc[i], self.cc[i])
+        cc = self.cc[i]
+        amtlich = self.laender.get(cc, cc)
+        land = LAND_NAMEN.get(cc, amtlich)
+        land_such = " ".join(dict.fromkeys(t for t in (land, amtlich, LAND_SUCHE.get(cc, "")) if t))
         if km > MAX_ABSTAND_ORT_KM:
-            return dict(leer, land=land, text=land, such=land)
+            return dict(leer, land=land, text=land, such=land_such)
         name = self.namen[i]
-        region = self.regionen.get(f"{self.cc[i]}.{self.region[i]}", "")
+        schluessel = f"{cc}.{self.region[i]}"
+        region_liste = self.regionen.get(schluessel, "")
+        region = REGION_NAMEN.get(schluessel, region_liste)
+        # "California" soll weiter Kalifornien finden, die überholten französischen Namen dagegen führten in die Irre
+        region_such = region if region == region_liste or cc == "FR" else f"{region} {region_liste}"
         stadt = name if self.stadt[i] else ""
         such = [name, self.alt[i]]
         if not stadt:
-            s = self._naechster(lat, lon, MAX_ABSTAND_STADT_KM, nur_staedte=True)
+            # Die Stadt nur aus demselben Land: Fotos aus Kehl standen im Ortsfilter unter "Straßburg", die aus Tarvis unter
+            # "Villach". Gesucht werden darf die nahe Stadt jenseits der Grenze trotzdem
+            s = self._naechster(lat, lon, MAX_ABSTAND_STADT_KM, nur_staedte=True, land=cc)
             if s is not None:
                 stadt = self.namen[s[0]]
-                such += [stadt, self.alt[s[0]]]
+            for n in dict.fromkeys(x[0] for x in (s, self._naechster(lat, lon, MAX_ABSTAND_STADT_KM, nur_staedte=True)) if x):
+                such += [self.namen[n], self.alt[n]]
         teile = [name + (f" bei {stadt}" if stadt and stadt != name and " bei " not in name else "")]
-        teile += [t for t in (region, land) if t and t != name]
+        teile += [t for t in dict.fromkeys((region, land)) if t and t != name]
         return {"name": name, "stadt": stadt or name, "region": region, "land": land,
-                "text": ", ".join(teile), "such": " ".join(t for t in such + [region, land] if t)}
+                "text": ", ".join(teile), "such": " ".join(t for t in such + [region_such, land_such] if t)}
 
 
 _ortsliste: Ortsliste | None = None
@@ -218,13 +268,15 @@ def ortsliste_freigeben() -> None:
 
 
 def ort_bedingung(wert: str) -> tuple[str, list]:
-    """Filter „Ort“: ``land:Italien`` oder ``ort:München`` (der Ort selbst oder Orte bei München)."""
+    """Filter „Ort“: ``land:Italien`` oder ``ort:München`` (der Ort selbst und Orte bei München)."""
     art, _, name = (wert or "").partition(":")
     if not name:
         return "1=1", []
     if art == "land":
         return "ort_land=?", [name]
-    return "(ort_name=? OR ort_stadt=?)", [name, name]
+    # ort_stadt ist bei Orten ohne größere Stadt der Ort selbst. Auch nach ort_name zu suchen, mischte gleichnamige Stadtteile
+    # anderer Städte bei (Neustadt bei Dresden unter "Neustadt"), und es kamen mehr Bilder als in der Liste stand
+    return "ort_stadt=?", [name]
 
 
 def bereich_bedingung(wert: str) -> tuple[str, list]:
