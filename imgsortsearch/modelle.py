@@ -5,6 +5,7 @@ Modelldateien einmalig in ``daten/modelle`` geladen, danach geht alles offline.
 """
 from __future__ import annotations
 
+import errno
 import io
 import logging
 import os
@@ -104,6 +105,9 @@ def _teil_laden(url: str, teil: Path, groesse: int = 0, fortschritt=None, stopp:
 
 # ------------------------------------------------------------------ Bilder
 
+# Anfang der Meldungen in bilder.fehler (der Indexer versucht manche davon später noch einmal)
+NICHT_UNTERSTUETZT = "Bildformat wird nicht unterstützt"  # RAW ohne exiftool
+KEINE_VORSCHAU = "Keine Vorschau in"
 RAW_ENDUNGEN = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"}
 
 
@@ -140,14 +144,21 @@ def richtig_drehen(img: Image.Image) -> Image.Image:
         return img
 
 
+def _exiftool_lesen(exiftool: str, argumente: list[str], pfad: Path) -> bytes:
+    """Ausgabe von exiftool für eine Datei. Der Pfad geht als UTF-8 über die Eingabe: auf der Befehlszeile kommen
+    unter Windows Zeichen außerhalb der eigenen Codepage (Čeština, 日本, zerlegte Umlaute vom Mac) nicht an."""
+    return subprocess.run([exiftool, "-@", "-"], capture_output=True, timeout=60,
+                          input="\n".join(["-charset", "filename=utf8", *argumente, str(pfad)]).encode("utf-8"),
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+
+
 def _vorschau_drehen(img: Image.Image, pfad: Path, exiftool: str) -> Image.Image:
     """Eingebettete Vorschauen (RAW) haben meist keine eigene Angabe zur Drehung, sie steht nur in der Datei selbst.
     Ohne sie lagen hochkant aufgenommene Bilder quer, und die Gesichtserkennung fand darin nichts."""
     try:
         if img.getexif().get(274):
             return img  # eigene Angabe: die wertet richtig_drehen aus
-        wert = subprocess.run([exiftool, "-s3", "-n", "-Orientation", str(pfad)], capture_output=True, timeout=60,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.split()
+        wert = _exiftool_lesen(exiftool, ["-s3", "-n", "-Orientation"], pfad).split()
         drehung = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
                    4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
                    6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE,
@@ -185,13 +196,15 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
     if img is None:
         exiftool = shutil.which("exiftool")
         if not exiftool:
-            raise ValueError(f"Bildformat wird nicht unterstützt: {pfad.name}")
+            raise ValueError(f"{NICHT_UNTERSTUETZT}: {pfad.name}")
+        with open(pfad, "rb") as f:
+            f.read(1)  # gesperrt oder Laufwerk hakt: hier als solcher Fehler, exiftool meldete nur "keine Vorschau"
         for tag in ("-JpgFromRaw", "-PreviewImage", "-ThumbnailImage"):
             try:
-                daten = subprocess.run([exiftool, "-b", tag, str(pfad)], capture_output=True, timeout=60,
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                daten = _exiftool_lesen(exiftool, ["-b", tag], pfad)
             except subprocess.TimeoutExpired:
-                daten = b""  # hängende Datei darf den Indexlauf nicht blockieren
+                # Datei reagiert nicht (Netzlaufwerk, Cloud): nicht kaputt, und nicht noch zweimal so lange warten
+                raise OSError(errno.ETIMEDOUT, "Datei reagiert nicht beim Lesen") from None
             if daten:
                 try:
                     img = Image.open(io.BytesIO(daten))
@@ -203,7 +216,7 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                     continue
                 break
         else:
-            raise ValueError(f"Keine Vorschau in {pfad.name}")
+            raise ValueError(f"{KEINE_VORSCHAU} {pfad.name}")
         img = _vorschau_drehen(img, pfad, exiftool)
     img = richtig_drehen(img)
     if img.mode != "RGB":
@@ -610,7 +623,7 @@ class ClipModell(_GeraetMitRueckfall):
                     erg[t] = self._text_cache[t]
         fehlend = list(dict.fromkeys(t for t in texte if t not in erg))
         if fehlend:
-            neu = self._mit_rueckfall(lambda: self._texte(fehlend))
+            neu = self._mit_rueckfall(lambda: self._geprueft(self._texte(fehlend)))
             erg.update(zip(fehlend, neu))
             with self._text_cache_lock:
                 for t, v in zip(fehlend, neu):
@@ -800,6 +813,7 @@ class GesichtsModell:
 
     kennung = GESICHT_KENNUNG
     dimension = 512
+    _gpu_fehler = ""
 
     def __init__(self, min_groesse: int = 32, min_score: float = 0.6, eingabe: int = 640,
                  beschleunigung: str = "cpu"):
@@ -840,8 +854,11 @@ class GesichtsModell:
             self.geraet_name = "DirectML (Finden), Prozessor (Wiedererkennen)"
         elif "rec" in self._auf_gpu:
             self.geraet_name = "Prozessor (Finden), DirectML (Wiedererkennen)"
-        elif not self.geraet_name.startswith("CPU ("):
+        else:
             self.geraet_name = "CPU (Prozessor)"
+        if self._gpu_fehler:  # auch wenn nur eins der beiden Modelle ausweichen musste (siehe rueckfall_vergessen)
+            self.geraet_name = (f"CPU (Grafikkarte fehlgeschlagen: {self._gpu_fehler})" if not self._auf_gpu
+                                else f"{self.geraet_name}, Grafikkarte fehlgeschlagen: {self._gpu_fehler}")
 
     def _dml_versuchen(self) -> None:
         """Gesichter auf der Grafikkarte (onnxruntime-directml, nur AMD/Intel-Installation), für Finden (SCRFD)
@@ -890,14 +907,18 @@ class GesichtsModell:
         s = getattr(self, sitzung)
         name = self.det_in if sitzung == "det" else self.rec_in
         try:
-            return s.run(None, {name: eingabe})
+            erg = s.run(None, {name: eingabe})
+            if sitzung in self._auf_gpu and not all(np.isfinite(a).all() for a in erg):
+                # Treiber rechnet still falsch: sonst galten die Bilder als "ohne Gesichter" und blieben es
+                raise RuntimeError("ungültige Ergebnisse (NaN)")
+            return erg
         except Exception as e:
             if sitzung not in self._auf_gpu:
                 raise
             log.warning("Gesichter auf der Grafikkarte fehlgeschlagen, weiter auf dem Prozessor: %s", e)
             setattr(self, sitzung, self._sitzung(self._dateien[0 if sitzung == "det" else 1]))
             self._auf_gpu.discard(sitzung)
-            self.geraet_name = f"CPU (Grafikkarte fehlgeschlagen: {str(e)[:120]})"
+            self._gpu_fehler = str(e)[:120]
             self._name_setzen()
             return getattr(self, sitzung).run(None, {name: eingabe})
 
@@ -993,6 +1014,32 @@ class GesichtsModell:
 
 # ------------------------------------------------------------------ OCR
 
+LANG_AB = 2.5           # Höhe zu Breite, ab der ein Bild in Abschnitten gelesen wird
+LANG_MAX_PIXEL = 80_000_000
+
+
+def ist_lang(breite: int | None, hoehe: int | None) -> bool:
+    return bool(breite and hoehe and hoehe > 2000 and hoehe > LANG_AB * breite and breite * hoehe <= LANG_MAX_PIXEL)
+
+
+def abschnitte(img: Image.Image) -> list[Image.Image]:
+    """Hohes Bild quer zerschneiden, möglichst dort, wo keine Schrift steht (gleichmäßige Pixelzeilen)."""
+    b, h = img.size
+    schritt = max(400, int(b * 1.5))
+    grau = np.asarray(img.convert("L"))
+    teile, oben = [], 0
+    while h - oben > schritt * 1.3:
+        ziel, spiel = oben + schritt, schritt // 5
+        unruhe = grau[ziel - spiel:ziel + spiel].std(axis=1)
+        # unter den ruhigsten Zeilen die nächste zur Wunschstelle
+        ruhig = np.flatnonzero(unruhe <= unruhe.min() + 1)
+        schnitt = ziel - spiel + int(ruhig[np.argmin(np.abs(ruhig - spiel))])
+        teile.append(img.crop((0, oben, b, schnitt)))
+        oben = schnitt
+    teile.append(img.crop((0, oben, b, h)))
+    return teile
+
+
 class OCR:
     """Texterkennung. Unter Windows wird die eingebaute Windows-Texterkennung
     genutzt (gut für Deutsch), sonst RapidOCR (läuft überall, Umlaute schwächer)."""
@@ -1062,6 +1109,11 @@ class OCR:
         else:
             text = self._rapid_lesen(img)
         return " ".join((text or "").split())
+
+    def lesen_lang(self, img: Image.Image) -> str:
+        """Lange Bildschirmfotos (Chatverlauf, ganze Webseite) in Abschnitten lesen. Auf 2000 Pixel Höhe
+        verkleinert ist ihre Schrift nicht mehr lesbar."""
+        return " ".join(t for t in (self.lesen(teil) for teil in abschnitte(img)) if t)
 
     def _rapid_lesen(self, img: Image.Image) -> str:
         res, _ = self._rapid(np.asarray(img.convert("RGB")))

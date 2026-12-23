@@ -420,6 +420,11 @@ class Indexer:
         self._haengt_jetzt: set[str] = set()  # Dateien, an denen exiftool in diesem Lauf hängen blieb
         self._ausgesetzt: set[str] = set()  # Schritte, die in diesem Lauf wegen Fehlern ausgesetzt sind
         self.nach_lauf = []  # Callbacks, z. B. Personen zuordnen
+        self.nach_umzug = []  # Callbacks mit [(Bild, alter, neuer Pfad)], wenn Dateien im Explorer verschoben wurden
+        self._quellen_stand: list[str] = []  # Bilder-Ordner beim letzten Einlesen
+        self._scan_stand: dict[str, tuple[int, float]] = {}  # (Größe, mtime) der neuen Dateien aus der Dateisuche
+        self._rest: set[int] = set()  # nach einem Durchgang noch offen
+        self._lang_spaeter: set[int] = set()  # ausführliche Beschreibung in diesem Lauf gescheitert
         self.nach_metadaten = []  # Callbacks nach dem Einlesen, z. B. Ortsnamen zu GPS-Daten
         # liefert einen Grund (Text), solange kein Lauf starten darf (z. B. Sortieren verschiebt gerade Dateien)
         self.sperre = None
@@ -458,28 +463,23 @@ class Indexer:
         self._haengt_jetzt = set()
         self._ausgesetzt = set()
         self._rueckfall_geprueft = False
+        self._lang_spaeter, self._rest = set(), set()
         try:
             self._bildmodell_pruefen()
-            self.dateien_einlesen()
-            if not self._stop.is_set():
-                self._setze(phase="orte", fertig=0, gesamt=0, meldung="Ortsnamen zu den GPS-Daten ...")
-                for cb in self.nach_metadaten:
-                    cb()
-            if not self._stop.is_set():
-                self.analysieren(schritte)
-            # Während des Laufs zum Neu-Analysieren vorgemerkte Bilder gleich mitnehmen,
-            # statt sie bis zum nächsten Indexlauf liegen zu lassen
-            for _ in range(3):
-                if self._stop.is_set() or not self._offen_ohne_fehlende(self._zuletzt_aktiv or None):
+            for runde in range(5):
+                # Was während des Laufs dazukommt (neuer Bilder-Ordner, "Neu analysieren", "Neu beschreiben"), gleich
+                # mitnehmen: ein Start ist solange nicht möglich, es blieb sonst still bis zum nächsten Lauf liegen.
+                # Die ausführlichen Beschreibungen am Ende eines Durchgangs können Stunden dauern
+                if runde == 0 or set(self.e["quellen"]) - set(self._quellen_stand):
+                    self._einlesen_mit_orten()
+                elif not self._offen_ids() - self._rest and not self._lang_noch_offen():
                     break
-                self.analysieren(schritte)
+                self._durchgang(schritte)
+                if self._stop.is_set():
+                    break
             if weg := len(self._fehlt - self._gesperrt):
                 self._fehler(f"{_zahl(weg)} Bilder nicht gefunden (Laufwerk getrennt?). "
                              f"Sie werden beim nächsten Lauf analysiert, wenn sie wieder da sind.")
-            if not self._stop.is_set():
-                self.satzvektoren_nachtragen()
-            if not self._stop.is_set() and self.e["beschreibung"]["ausfuehrlich"]["aktiv"]:
-                self.ausfuehrlich_beschreiben()
             self._setze(phase="einordnen", meldung="Bilder werden eingeordnet ...")
             alle_neu_einordnen(self.db, self.e, self.m)
             for cb in self.nach_lauf:
@@ -492,6 +492,40 @@ class Indexer:
             self.status["fehler"].append(traceback.format_exc(limit=3))
         finally:
             self._setze(laeuft=False)
+
+    def _einlesen_mit_orten(self):
+        self.dateien_einlesen()
+        if not self._stop.is_set():
+            self._setze(phase="orte", fertig=0, gesamt=0, meldung="Ortsnamen zu den GPS-Daten ...")
+            for cb in self.nach_metadaten:
+                cb()
+
+    def _durchgang(self, schritte):
+        if not self._stop.is_set():
+            self.analysieren(schritte)
+        # währenddessen zum Neu-Analysieren vorgemerkte Bilder noch vor den langsamen Beschreibungen
+        for _ in range(3):
+            if self._stop.is_set() or not self._offen_ohne_fehlende(self._zuletzt_aktiv or None):
+                break
+            self.analysieren(schritte)
+        self._rest = self._offen_ids()  # daran scheitert ein Modell: nicht in jedem Durchgang wieder versuchen
+        if not self._stop.is_set():
+            self.satzvektoren_nachtragen()
+        if not self._stop.is_set() and self.e["beschreibung"]["ausfuehrlich"]["aktiv"]:
+            self.ausfuehrlich_beschreiben()
+
+    def _offen_ids(self) -> set[int]:
+        return {z["id"] for z in self._offen_ohne_fehlende(self._zuletzt_aktiv or None)}
+
+    def _lang_offen(self) -> list:
+        return [z for z in self.db.abfrage("SELECT id, pfad FROM bilder WHERE schritt_lang=0 AND schritt_clip=1 "
+                                           "AND fehler IS NULL ORDER BY datum DESC")
+                if z["id"] not in self._lang_spaeter]
+
+    def _lang_noch_offen(self) -> bool:
+        a = self.e["beschreibung"]["ausfuehrlich"]
+        return bool(a["aktiv"] and "lang" not in self._ausgesetzt and modelle.ausfuehrlich_vorhanden(a["modell"])
+                    and any(z["id"] not in self._fehlt for z in self._lang_offen()))
 
     def _bildmodell_pruefen(self):
         """Wurde in den Einstellungen ein anderes Bildmodell gewählt, passen die gespeicherten
@@ -523,7 +557,9 @@ class Indexer:
         # Bilder-Ordner, die wirklich durchsucht wurden. Nur dort darf ausgetragen werden: wurde die Platte erst
         # nach der Suche angesteckt, galt sie beim zweiten Nachsehen als da, und alle ihre Bilder flogen raus
         erreichbar: list[str] = []
-        for q in self.e["quellen"]:
+        self._quellen_stand = list(self.e["quellen"])
+        self._vorschau_nochmal()
+        for q in self._quellen_stand:
             if self._stop.is_set():
                 return
             qp = Path(q)
@@ -554,8 +590,6 @@ class Indexer:
         if unlesbar:
             self._fehler(f"{_zahl(len(unlesbar))} Ordner/Dateien ließen sich nicht lesen und wurden übersprungen, "
                          f"z. B. {unlesbar[0]}")
-        if weg:
-            bilder_entfernen(self.db, weg)
 
         # Kopien, die das Programm selbst in einen Zielordner innerhalb der Quellen gelegt hat,
         # nicht als neue Bilder aufnehmen (sonst ist danach alles doppelt im Index)
@@ -567,6 +601,12 @@ class Indexer:
         # aussortierte Dubletten im Quarantäne-Ordner nicht wieder aufnehmen
         quarantaene = str(quarantaene_ordner(self.e))
         gefunden = [t for t in gefunden if not _unter(str(t[0]), [quarantaene])]
+
+        if weg:
+            umgezogen = self._verschobene_finden(bekannt, set(weg), gefunden)
+            weg = sorted(set(weg) - umgezogen)
+        if weg:
+            bilder_entfernen(self.db, weg)
 
         # Größe und Änderungszeit stammen schon aus der Dateisuche (kein zweiter Zugriff je Datei)
         neu_oder_geaendert, zeitumstellung = [], []
@@ -582,12 +622,15 @@ class Indexer:
         if zeitumstellung:
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)
-        del bekannt, vorhanden
+        neu_pfade = {str(p) for p in neu_oder_geaendert}
+        self._scan_stand = {str(p): (g, m) for p, g, m in gefunden if str(p) in neu_pfade}
+        del bekannt, vorhanden, neu_pfade
         gesamt = len(neu_oder_geaendert)
         self._setze(phase="metadaten", gesamt=gesamt, fertig=0,
                     meldung=f"{_zahl(len(gefunden))} Dateien, {_zahl(gesamt)} neu oder geändert. Lese Metadaten ...")
         if gesamt:
             self._metadaten_lesen(neu_oder_geaendert)
+        self._scan_stand = {}
         if not self._stop.is_set():
             self._haengende_nochmal({str(p) for p, _, _ in gefunden})
         if not self._stop.is_set():
@@ -596,6 +639,58 @@ class Indexer:
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
                 r["id"] for r in self.db.abfrage("SELECT id FROM bilder WHERE suchtext IS NULL OR suchtext=''"))
+
+    def _verschobene_finden(self, bekannt: dict, weg: set[int], gefunden: list) -> set[int]:
+        """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit
+        demselben Namen, derselben Größe und Änderungszeit. Den Pfad im Index anpassen, statt das Bild auszutragen
+        (Personen und von Hand gesetzte Kategorien gingen verloren, und alles würde neu analysiert).
+        Nur eindeutige Paare: zuerst mit gleichem Namen des Ordners, dann allein nach der Datei.
+        ``bekannt`` wird angepasst; liefert die Bildnummern."""
+        def schluessel(pfad: str, groesse, mtime, mit_ordner: bool):
+            p = Path(pfad)
+            return (p.name.lower(), p.parent.name.lower() if mit_ordner else "", groesse, int(mtime))
+
+        alt = {pfad: (g, m) for pfad, (i, g, m) in bekannt.items() if i in weg and g and m}
+        neu = {str(p): (g, m) for p, g, m in gefunden if str(p) not in bekannt} if alt else {}
+        paare: list[tuple[str, str]] = []
+        for mit_ordner in (True, False):
+            gruppen: dict[tuple, tuple[list, list]] = {}
+            for seite, dateien in enumerate((alt, neu)):
+                for pfad, (g, m) in dateien.items():
+                    gruppen.setdefault(schluessel(pfad, g, m, mit_ordner), ([], []))[seite].append(pfad)
+            for a, n in gruppen.values():
+                if len(a) == 1 and len(n) == 1:
+                    paare.append((a[0], n[0]))
+                    del alt[a[0]], neu[n[0]]
+        if not paare:
+            return set()
+        umzug = [(bekannt[a][0], a, n) for a, n in paare]
+        with self.db.verbindung() as v:
+            v.executemany("UPDATE bilder SET pfad=? WHERE id=?", [(n, i) for i, _, n in umzug])
+        for a, n in paare:
+            bekannt[n] = bekannt.pop(a)
+        self.db.suchtext_aktualisieren_viele(i for i, _, _ in umzug)  # enthält den Ordner
+        log.info("%d verschobene Dateien wiedererkannt, z. B. %s -> %s", len(umzug), umzug[0][1], umzug[0][2])
+        for cb in self.nach_umzug:
+            cb(umzug)
+        return {i for i, _, _ in umzug}
+
+    def _vorschau_nochmal(self) -> None:
+        """RAW-Bilder, die nur an fehlendem exiftool scheiterten, neu einlesen, sobald es da ist (exiftool-nachladen.bat):
+        die Dateien ändern sich dabei nicht, sie blieben sonst für immer als Fehler stehen. Einmalig auch solche
+        "ohne Vorschau": bis Runde 6 scheiterten so auch gesperrte Dateien und Pfade mit besonderen Zeichen."""
+        if not metadata.exiftool_verfuegbar():
+            return
+        einmalig = self.db.meta("raw_vorschau_nochmal") != "1"
+        with self.db.verbindung() as v:
+            v.execute("UPDATE bilder SET mtime=0, fehler=NULL WHERE fehler LIKE ?", (f"{modelle.NICHT_UNTERSTUETZT}%",))
+            if einmalig:
+                v.execute("UPDATE bilder SET fehler=NULL WHERE fehler LIKE ?", (f"{modelle.KEINE_VORSCHAU}%",))
+                # lange Bildschirmfotos wurden stark verkleinert gelesen (siehe modelle.OCR.lesen_lang)
+                v.execute("UPDATE bilder SET schritt_ocr=0 WHERE schritt_ocr=1 AND hoehe>2000 AND hoehe>?*breite",
+                          (modelle.LANG_AB,))
+        if einmalig:
+            self.db.meta_setzen("raw_vorschau_nochmal", "1")
 
     def _schreibweise_angleichen(self, bekannt: dict, gefunden: list) -> dict:
         """Windows unterscheidet Groß- und Kleinschreibung nicht: wurde ein Ordner nur in der Schreibweise geändert
@@ -728,6 +823,9 @@ class Indexer:
                     st = info.pfad.stat()
                 except OSError:  # inzwischen gelöscht oder Laufwerk weg
                     continue
+                # Stand der Dateisuche, also von vor dem Lesen: wurde die Datei währenddessen noch geschrieben (Kopieren
+                # läuft, Bildbearbeitung), galten sonst halb gelesene Metadaten für immer als aktuell
+                groesse, mtime = self._scan_stand.get(str(info.pfad), (st.st_size, st.st_mtime))
                 if info.haengt:
                     self._haengt_jetzt.add(str(info.pfad))
                     self._fehler(f"Metadaten {info.pfad.name}: Datei reagiert nicht (z. B. nur in der Cloud "
@@ -743,7 +841,7 @@ class Indexer:
                           gps_lon=excluded.gps_lon, breite=excluded.breite, hoehe=excluded.hoehe,
                           schlagwoerter=excluded.schlagwoerter, clip=NULL, schritt_clip=0, schritt_ocr=0,
                           schritt_gesichter=0, schritt_beschreibung=0, schritt_lang=0, fehler=excluded.fehler""",
-                              (str(info.pfad), st.st_size, st.st_mtime,
+                              (str(info.pfad), groesse, mtime,
                                info.datum.isoformat(sep=" ") if info.datum else None, info.datum_quelle,
                                info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                                info.breite, info.hoehe, ", ".join(info.schlagwoerter),
@@ -1093,7 +1191,7 @@ class Indexer:
             if lohnt:
                 try:
                     with self.drossel.arbeit(self._stop), zeiten.messen("ocr"):
-                        text = ocr.lesen(img)
+                        text = self._text_lesen(ocr, pfad, img)
                 except Exception as ex:
                     # Wie bei Gesichtern: früher galt das Bild trotzdem als gelesen (ohne Text). Lief die
                     # Texterkennung gar nicht (Sprachpaket, Treiber), blieb so der ganze Index ohne Text.
@@ -1104,6 +1202,17 @@ class Indexer:
                 self._als_erledigt("schritt_ocr", folge.erfolg())
             with self.db.verbindung() as v:
                 v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
+
+    def _text_lesen(self, ocr, pfad: Path, img) -> str:
+        if img.height > modelle.LANG_AB * img.width and hasattr(ocr, "lesen_lang"):
+            try:
+                voll = modelle.bild_laden(pfad)
+            except (OSError, ValueError, MemoryError) as ex:
+                log.info("%s nicht in voller Größe gelesen: %s", pfad.name, ex)
+            else:
+                if modelle.ist_lang(*voll.size):
+                    return ocr.lesen_lang(voll)
+        return ocr.lesen(img)
 
     # ---------------------------------------------------------- Schritt 3 (optional)
 
@@ -1145,9 +1254,8 @@ class Indexer:
         """Ausführliche Beschreibungen, als eigener Durchgang nach der normalen Analyse: so ist die Suche
         schnell fertig, und auf der Grafikkarte liegt nur dieses Modell neben dem Bildmodell."""
         a = self.e["beschreibung"]["ausfuehrlich"]
-        offen = self.db.abfrage("SELECT id, pfad FROM bilder WHERE schritt_lang=0 AND schritt_clip=1 "
-                                "AND fehler IS NULL ORDER BY datum DESC")
-        if not offen:
+        offen = self._lang_offen()
+        if not offen or "lang" in self._ausgesetzt:
             return
         if not modelle.ausfuehrlich_vorhanden(a["modell"]):
             gestartet = self.m.download.starten(a["modell"])
@@ -1159,6 +1267,7 @@ class Indexer:
                     meldung=f"Ausführliche Beschreibungen für {len(offen)} Bilder: Modell wird geladen ...")
         besch = self.m.ausfuehrlich()
         if besch is None:
+            self._ausgesetzt.add("lang")
             self._fehler(f"Ausführliche Beschreibungen übersprungen: {self.m.fehler.get('ausfuehrlich')}")
             return
         clip = self.m.clip()
@@ -1181,6 +1290,7 @@ class Indexer:
                     except Exception as ex:  # Datei kaputt: nicht bei jedem Lauf neu versuchen
                         self._fehler(f"Ausführliche Beschreibung {Path(z['pfad']).name}: {ex}")
                         if modelle.voruebergehend(ex) or not _datei_da(z["pfad"]):
+                            self._lang_spaeter.add(z["id"])
                             continue  # gesperrt oder Laufwerk getrennt: beim nächsten Lauf nachholen
                         with self.db.verbindung() as v:
                             v.execute("UPDATE bilder SET schritt_lang=1 WHERE id=?", (z["id"],))
@@ -1203,6 +1313,7 @@ class Indexer:
                     self.db.suchtext_aktualisieren(z["id"])
                     erledigt += 1
                 if folge.aus:  # Modell läuft gar nicht: nicht 10.000 Bilder lang probieren
+                    self._ausgesetzt.add("lang")
                     self._fehler("Ausführliche Beschreibungen angehalten (3 Fehler nacheinander).")
                     return
                 dauer = time.time() - t0
@@ -1225,6 +1336,7 @@ class Indexer:
         except Exception as ex:
             if len(geladen) == 1:
                 self._fehler(f"Ausführliche Beschreibung {Path(geladen[0][0]['pfad']).name}: {ex}")
+                self._lang_spaeter.add(geladen[0][0]["id"])
                 folge.fehler([geladen[0][0]["id"]])
                 return []
         erg = []

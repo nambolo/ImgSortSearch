@@ -171,6 +171,18 @@ _EXIF_FELDER = [
 ]
 
 
+class _Zahl(float):
+    """Kommazahl von exiftool, die ihre Schreibweise behält: das Schlagwort "1.10" wurde sonst zu "1.1"."""
+
+    def __new__(cls, text):
+        z = super().__new__(cls, text)
+        z.text = text
+        return z
+
+    def __str__(self):
+        return self.text
+
+
 class ExiftoolLeser:
     """Ein dauerhaft laufendes exiftool (-stay_open) zum Lesen vieler Dateien.
 
@@ -283,7 +295,7 @@ class ExiftoolLeser:
             ausgabe.append(zeile)
         text = b"".join(ausgabe).decode("utf-8", "replace")
         try:
-            return (json.loads(text) if text.strip() else []), -1
+            return (json.loads(text, parse_float=_Zahl) if text.strip() else []), -1
         except ValueError:
             return [], -1
 
