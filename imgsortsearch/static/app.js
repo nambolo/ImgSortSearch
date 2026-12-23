@@ -1608,7 +1608,7 @@ async function pdAktion(pfad, daten, meldung) {
     await ladePersonen();  // aktualisiert auch die offene Gesichter-Ansicht
   } catch (e) { personenFehler(e); }
 }
-$("#pd-nicht").onclick = () => pdAktion("/api/gesichter/nicht-diese-person", {}, "Entfernt. Ähnliche Gesichter werden dieser Person nicht mehr zugeordnet.");
+$("#pd-nicht").onclick = () => pdAktion("/api/gesichter/nicht-diese-person", { person: PD.id }, "Entfernt. Ähnliche Gesichter werden dieser Person nicht mehr zugeordnet.");
 $("#pd-kein").onclick = () => pdAktion("/api/gesichter/kein-gesicht", {}, "Als „kein Gesicht“ markiert");
 $("#pd-ziel").onchange = async (e) => {
   const wert = e.target.value;
