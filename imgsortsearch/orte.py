@@ -38,8 +38,9 @@ KACHEL_ALTER_TAGE = 30        # danach bei Verbindung neu laden, sonst die alte 
 BENUTZER_KENNUNG = f"ImgSortSearch/{__version__} (+https://github.com/nambolo/imgsortsearch)"
 
 # erhöhen, wenn sich die Ortssuche ändert: dann werden die Orte aller Bilder einmal neu bestimmt (2: Bezirke wie "Lyon 03"
-# zählen zu ihrer Stadt; 3: Stadt nur im selben Land, gebräuchliche Namen für Länder und Regionen)
-ORTE_STAND = "3"
+# zählen zu ihrer Stadt; 3: Stadt nur im selben Land, gebräuchliche Namen für Länder und Regionen; 4: deutsche Namen
+# weiterer Städte)
+ORTE_STAND = "4"
 
 # Die Liste nennt Länder amtlich ("Korea, Republik", "Russische Föderation"): "Südkorea" und "Russland" fanden nichts, und
 # die Karte, die das Land hinter dem letzten Komma liest, zeigte "Republik"
@@ -78,6 +79,31 @@ REGION_NAMEN = {
     "TR.12": "Bingöl", "TR.43": "Kütahya",
     "US.CA": "Kalifornien"}
 
+# Städte, die die Liste nur englisch oder in Landessprache kennt: "Kapstadt", "Marrakesch" und "Damaskus" fanden nichts
+ORT_NAMEN = {
+    ("Addis Ababa", "ET"): "Addis Abeba", ("Algiers", "DZ"): "Algier", ("Aqaba", "JO"): "Akaba",
+    ("Brunico", "IT"): "Bruneck", ("Cape Town", "ZA"): "Kapstadt", ("Damascus", "SY"): "Damaskus",
+    ("Dar es Salaam", "TZ"): "Daressalam", ("Dunkirk", "FR"): "Dünkirchen", ("Havana", "CU"): "Havanna",
+    ("Ho Chi Minh City", "VN"): "Ho-Chi-Minh-Stadt", ("Hong Kong", "HK"): "Hongkong", ("Irákleion", "GR"): "Heraklion",
+    ("Kolkata", "IN"): "Kalkutta", ("Marrakesh", "MA"): "Marrakesch", ("Muscat", "OM"): "Maskat",
+    ("Nicosia", "CY"): "Nikosia", ("Nijmegen", "NL"): "Nimwegen", ("Ostend", "BE"): "Ostende", ("Pátra", "GR"): "Patras",
+    ("Sharm el-Sheikh", "EG"): "Scharm El-Scheich", ("Singapore", "SG"): "Singapur", ("Siracusa", "IT"): "Syrakus",
+    ("Taipei", "TW"): "Taipeh", ("Tbilisi", "GE"): "Tiflis", ("Tehran", "IR"): "Teheran", ("Tripoli", "LY"): "Tripolis",
+    ("Vatican City", "VA"): "Vatikanstadt", ("Vipiteno", "IT"): "Sterzing", ("Windhoek", "NA"): "Windhuk",
+    ("Yerevan", "AM"): "Eriwan", ("Zaragoza", "ES"): "Saragossa"}
+# weitere Namen, unter denen man die Stadt sucht
+ORT_SUCHE = {
+    ("Bratislava", "SK"): "Pressburg", ("Chisinau", "MD"): "Kischinau", ("Cluj-Napoca", "RO"): "Klausenburg",
+    ("Colmar", "FR"): "Kolmar", ("Delhi", "IN"): "Neu-Delhi", ("Guangzhou", "CN"): "Kanton",
+    ("Ho Chi Minh City", "VN"): "Saigon", ("Kaliningrad", "RU"): "Königsberg", ("Kharkiv", "UA"): "Charkiw Charkow",
+    ("Košice", "SK"): "Kaschau", ("Mariánské Lázně", "CZ"): "Marienbad", ("Marrakesh", "MA"): "Marrakech",
+    ("Mumbai", "IN"): "Bombay", ("Olomouc", "CZ"): "Olmütz", ("Shanghai", "CN"): "Schanghai",
+    ("Sibiu", "RO"): "Hermannstadt", ("Timişoara", "RO"): "Temeswar", ("Vatican City", "VA"): "Vatikan",
+    ("Vilnius", "LT"): "Wilna"}
+# Stadtteile von Dubai mit eigener hoher Einwohnerzahl, deren Abstand zum Mittelpunkt Dubais in der Liste (weit draußen
+# in der Wüste) zu groß ist, um sie daran zu erkennen: der Burj Khalifa lag "bei Dayrah"
+KEINE_STADT = {("Dayrah", "AE"), ("Jebel Ali", "AE")}
+
 
 # ------------------------------------------------------------------ Ortsnamen
 
@@ -96,12 +122,14 @@ class Ortsliste:
                     continue
                 lat.append(float(t[0]))
                 lon.append(float(t[1]))
-                namen.append(t[2])
+                schluessel = (t[2], t[3])
+                namen.append(ORT_NAMEN.get(schluessel, t[2]))
                 cc.append(t[3])
                 region.append(t[4])
                 ew.append(int(t[5] or 0))
-                alt.append(t[6])
-                teil.append(len(t) > 7 and t[7] == "1")  # Stadtteil (Bogenhausen, Kreuzberg)
+                alt.append(" ".join(x for x in (t[2] if schluessel in ORT_NAMEN else "", t[6],
+                                                ORT_SUCHE.get(schluessel, "")) if x))
+                teil.append(len(t) > 7 and t[7] == "1" or schluessel in KEINE_STADT)  # Stadtteil (Bogenhausen, Kreuzberg)
         tabellen = json.loads((ordner / "regionen.json").read_text("utf-8"))
         self.laender: dict[str, str] = tabellen["laender"]
         self.regionen: dict[str, str] = tabellen["regionen"]
