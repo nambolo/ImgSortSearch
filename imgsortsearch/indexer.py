@@ -24,7 +24,7 @@ from .drossel import Drossel
 from .datenbank import Datenbank, fehler_text, ist_beschaedigt, mit_umlaut_e, neue_nummern, normalisiere, ohne_umlaut_e, \
     saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
-from .sicherung import WIEDERHERGESTELLT
+from .sicherung import WIEDERHERGESTELLT, einsortierte_eintragen
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -656,6 +656,7 @@ class Indexer:
         # Bilder-Ordner ineinander (D:\Fotos und D:\Fotos\2023): jede Datei nur einmal, sonst wurden ihre
         # Metadaten doppelt gelesen und die Anzahl doppelt gemeldet
         gefunden = list({os.path.normcase(str(t[0])): t for t in gefunden}.values())
+        einsortierte_eintragen(self.db, self.e)
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
         zielordner = self._zielordner_durchsuchen(bekannt, erreichbar, gefunden, unlesbar)
