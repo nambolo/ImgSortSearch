@@ -416,6 +416,9 @@ def _gruendlich(d: bytes) -> dict:
             img.verify()  # PNG: Prüfsummen der Abschnitte
         with Image.open(io.BytesIO(d)) as img:
             img.load()
+        if fmt == "gif" and not _gif_vollstaendig(d):
+            # die ersten Bilder einer abgeschnittenen Animation lassen sich noch lesen
+            return _befund("abgeschnitten", "Ende der Animation fehlt", {"art": "versuch"})
     except Image.DecompressionBombError:
         return _befund("ok", "Sehr großes Bild, nicht entschlüsselt")
     except MemoryError:
@@ -426,6 +429,36 @@ def _gruendlich(d: bytes) -> dict:
             art = "abgeschnitten"
         return _befund(art, _text(ex), {"art": "versuch"})
     return _befund("ok")
+
+
+def _gif_vollstaendig(d: bytes) -> bool:
+    """Geht die Blöcke durch: Kommt nach den Bildern das Ende (0x3B), oder bricht die Datei mitten in einem ab?
+    Nur das fehlende Endezeichen allein zählt nicht, manche Programme lassen es weg."""
+    def farben(flags):
+        return 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+
+    n = len(d)
+    if n < 13:
+        return False
+    pos = 13 + farben(d[10])
+    while pos < n:
+        art = d[pos]
+        if art == 0x3B:
+            return True
+        if art == 0x21:  # Erweiterung
+            pos += 2
+        elif art == 0x2C:  # Bild: Kopf, eigene Farbtabelle, Codegröße
+            if pos + 10 > n:
+                return False
+            pos += 11 + farben(d[pos + 9])
+        else:
+            return True  # Fremdbytes hinter den Bildern: kein Zeichen für eine abgeschnittene Datei
+        while pos < n and d[pos]:
+            pos += 1 + d[pos]
+        if pos >= n:
+            return False
+        pos += 1
+    return pos == n
 
 
 def _fehlerart(ex: Exception) -> str:
@@ -808,6 +841,16 @@ def ersatz_finden(db: Datenbank, kaputte: list, kaputt_ids: set[int]) -> dict[in
         if b["datum"] in zeit_gesucht and b["datum_quelle"] == "exif":
             kandidaten_zeit.setdefault(b["datum"], []).append(b)
     geprueft = {r["bild_id"]: r["befund"] for r in db.abfrage("SELECT bild_id, befund FROM dateipruefung")}
+    da: dict[int, bool] = {}
+
+    def ist_da(b) -> bool:
+        if b["id"] not in da:
+            try:
+                da[b["id"]] = Path(b["pfad"]).is_file()
+            except OSError:
+                da[b["id"]] = False
+        return da[b["id"]]
+
     erg = {}
     for z in kaputte:
         exif_zeit = z["datum"] if z["datum_quelle"] == "exif" else None
@@ -816,16 +859,18 @@ def ersatz_finden(db: Datenbank, kaputte: list, kaputt_ids: set[int]) -> dict[in
             b_zeit = b["datum"] if b["datum_quelle"] == "exif" else None
             if exif_zeit and b_zeit and exif_zeit != b_zeit:
                 continue
+            if not ist_da(b):  # im Explorer gelöscht: sonst verdeckte sie eine andere heile Fassung
+                continue
             sicher = bool(exif_zeit and b_zeit)
             beste = _besser(beste, b, "gleicher Name und Aufnahmezeit" if sicher else "gleicher Dateiname", sicher)
         if exif_zeit:
             for b in kandidaten_zeit.get(exif_zeit, []):
                 if z["kamera"] and b["kamera"] and z["kamera"] != b["kamera"]:
                     continue
-                if not (z["kamera"] or b["kamera"]):
+                if not (z["kamera"] or b["kamera"]) or not ist_da(b):
                     continue
                 beste = _besser(beste, b, "gleiche Kamera und Aufnahmezeit", False)
-        if beste and Path(beste[0]["pfad"]).is_file() and geprueft.get(beste[0]["id"]) not in BEFUNDE:
+        if beste and geprueft.get(beste[0]["id"]) not in BEFUNDE:
             b = beste[0]
             erg[z["bild_id"]] = {"id": b["id"], "pfad": b["pfad"], "name": Path(b["pfad"]).name,
                                  "ordner": str(Path(b["pfad"]).parent), "groesse": b["groesse"] or 0,

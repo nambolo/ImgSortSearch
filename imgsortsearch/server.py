@@ -1600,9 +1600,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # nur als erledigt markieren, wenn nichts gescheitert ist (z. B. Datei in einem Bildbetrachter
             # offen, Laufwerk abgezogen): sonst bleibt der Knopf, ein zweiter Versuch holt den Rest zurück
             # (und nicht, wenn gar nichts zurückkam, z. B. Papierkorb geleert oder Laufwerk fehlt)
-            if not erg.get("fehlgeschlagen") and erg["anzahl"]:
+            # Fand ein zweiter Versuch nichts mehr zu tun, weil der erste alles übrige schon zurückgelegt hatte, ist
+            # der Lauf auch erledigt: sonst blieb er für immer offen und hielt frühere Läufe auf
+            if not erg.get("fehlgeschlagen") and (erg["anzahl"] or erg["schon_zurueck"]):
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
+                sortieren.merker_loeschen(Path(r["datei"]))
                 try:
                     ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
                 except OSError:
@@ -1687,18 +1690,23 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.dubletten_stop.clear()
             z.dubletten.status.update(laeuft=True, phase="start", fertig=0, gesamt=0, meldung="Wird gestartet ...")
 
+        def ablegen(erg):
+            # Noch während „läuft“: vorher sprang der Status zuerst auf fertig, und die Oberfläche holte in dem
+            # Moment das alte Ergebnis ab
+            if erg["abgebrochen"] and not z.dubletten_geladen:
+                # seit dem Start noch nicht gelesen: das gespeicherte Ergebnis nicht mit einem leeren ersetzen
+                z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
+            z.dubletten_geladen = True
+            if not erg["abgebrochen"] or z.dubletten_ergebnis is None:
+                dubletten.pfade_auffrischen(z.db, erg)
+                z.dubletten_ergebnis = erg
+                dubletten_merken()
+
         def lauf():
             try:
+                z.dubletten.ablegen = ablegen
                 with z.dubletten.drossel.hintergrund():
-                    erg = z.dubletten.ausfuehren()
-                if erg["abgebrochen"] and not z.dubletten_geladen:
-                    # seit dem Start noch nicht gelesen: das gespeicherte Ergebnis nicht mit einem leeren ersetzen
-                    z.dubletten_ergebnis = dubletten.ergebnis_laden(z.dubletten_datei, z.db)
-                z.dubletten_geladen = True
-                if not erg["abgebrochen"] or z.dubletten_ergebnis is None:
-                    dubletten.pfade_auffrischen(z.db, erg)
-                    z.dubletten_ergebnis = erg
-                    dubletten_merken()
+                    z.dubletten.ausfuehren()
             except Exception as ex:
                 log.exception("Dublettensuche fehlgeschlagen")
                 z.dubletten.status.update(laeuft=False, phase="fehler", meldung=f"Fehler: {ex}")
@@ -1776,14 +1784,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             da, veraendert, vermisst = False, None, None
             for r in z.db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b)):
                 e = erwartet.get(r["id"])
-                if not Path(r["pfad"]).is_file():
+                if not sortieren.vorhanden(r["pfad"]):
                     vermisst = r["pfad"]
                     if _wirklich_weg(r["pfad"]):
                         fehlen.add(r["id"])
                     continue
                 if e is not None and e["pfad"] != r["pfad"]:
                     continue
-                if e is not None and Path(r["pfad"]).stat().st_size != e["groesse"]:
+                stand = sortieren._stand(Path(r["pfad"]))
+                if stand is None:  # gerade nicht lesbar (Plattenfehler, keine Rechte): lieber nichts aussortieren
+                    vermisst = r["pfad"]
+                    continue
+                if e is not None and stand[0] != e["groesse"]:
                     veraendert = r["pfad"]
                     continue
                 da = True
@@ -2111,7 +2123,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def _wirklich_weg(pfad: str) -> bool:
         """Datei gelöscht oder verschoben, nicht nur das Laufwerk abgezogen."""
-        return not Path(pfad).exists() and dateipruefung.erreichbar(pfad, z.e["quellen"])
+        return not sortieren.vorhanden(pfad) and dateipruefung.erreichbar(pfad, z.e["quellen"])
 
     def _pfade_von(ids) -> dict[int, str]:
         """Bildnummer -> Pfad, in Blöcken (SQLite unter Windows nimmt höchstens 32766 Werte je Abfrage)."""
@@ -2141,7 +2153,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def _schon_gerettet() -> dict[str, str]:
         """Original -> Rettungskopie aus früheren „Retten“-Läufen, solange die Kopie noch da ist."""
-        return {quelle: ziel for quelle, ziel in _gerettet_paare().items() if Path(ziel).exists()}
+        return {quelle: ziel for quelle, ziel in _gerettet_paare().items() if sortieren.vorhanden(ziel)}
 
     def _gerettet_paare() -> dict[str, str]:
         """Original -> Rettungskopie nach den Protokollen, mit den Pfaden nach späterem Sortieren."""

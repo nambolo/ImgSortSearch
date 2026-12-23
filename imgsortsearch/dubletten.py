@@ -29,7 +29,7 @@ from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
 from .sortieren import (MARKER, ProtokollFehler, _hash, _laufwerk_da, _sidecars, _verschieben, fehler_text,
-                        ordner_anlegen)
+                        ordner_anlegen, vorhanden)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -84,6 +84,8 @@ class Suche:
         self.vorschau_pfad = vorschau_pfad
         self.stop = stop
         self.drossel = OHNE  # Rechner schonen: setzt der Server (Pausen nach jedem Bild)
+        # bekommt das Ergebnis, bevor der Status auf fertig springt: die Oberfläche holt es dann sofort ab
+        self.ablegen = None
         self.status = {"laeuft": False, "phase": "", "fertig": 0, "gesamt": 0, "meldung": ""}
 
     def _abbruch(self) -> bool:
@@ -269,7 +271,7 @@ class Suche:
             if self._abbruch():
                 return None
             self.status.update(fertig=n)
-            ids = [i for i in ids if Path(info[i]["pfad"]).exists()]
+            ids = [i for i in ids if vorhanden(info[i]["pfad"])]
             if len(ids) < 2:
                 continue
             shas = {cache[i]["sha1"] for i in ids}
@@ -285,11 +287,14 @@ class Suche:
 
     def _fertig(self, gruppen):
         abgebrochen = gruppen is None
+        erg = {"gruppen": gruppen or [], "zeit": datetime.now().isoformat(timespec="seconds"),
+               "abgebrochen": abgebrochen}
+        if self.ablegen:
+            self.ablegen(erg)
         self.status.update(laeuft=False, phase="angehalten" if abgebrochen else "fertig",
                            meldung="Angehalten." if abgebrochen else
                            (f"{len(gruppen)} Gruppen gefunden." if gruppen else "Keine Dubletten gefunden."))
-        return {"gruppen": gruppen or [], "zeit": datetime.now().isoformat(timespec="seconds"),
-                "abgebrochen": abgebrochen}
+        return erg
 
 
 def _seitenverhaeltnis(z) -> float:
@@ -651,7 +656,7 @@ def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
         ids = [b["id"] for b in g["bilder"]
                if b["id"] in pfade and pfade[b["id"]] == b["pfad"]
                # externe Platte beim Start nicht angesteckt: die Bilder sind nicht weg, ihre Gruppen behalten
-               and (Path(b["pfad"]).is_file() or not _laufwerk_da(Path(b["pfad"])))]
+               and (vorhanden(b["pfad"]) or not _laufwerk_da(Path(b["pfad"])))]
         if len(ids) < 2:
             continue
         if len(ids) != len(g["bilder"]):
