@@ -799,12 +799,21 @@ def _namen_woerter(db: Datenbank, anfrage: str):
         return [], {}, "", False
     # Wörter, die bei irgendeiner Person ein ganzer Name sind: "Jan" meint dann Jan, nicht auch Jana und Janine
     exakt = {i for i, w in enumerate(woerter) if any(w in name for _, name in personen)}
+    # "Anna Lena" meint auch Anna-Lena: gibt es außerdem eine Anna, zählte "Anna" nur für sie, und nichts wurde gefunden
+    getrennt: dict[int, set[int]] = {}
+    for pid, name in personen:
+        for teile in (n.split("-") for n in name if "-" in n):
+            for i in range(len(woerter) - len(teile) + 1):
+                if woerter[i:i + len(teile)] == teile:
+                    getrennt.setdefault(pid, set()).update(range(i, i + len(teile)))
+    exakt = exakt.union(*getrennt.values())
     treffer, je_wort = [], {}
     for pid, name in personen:
         if not name:
             continue
         passend = {i for i, w in enumerate(woerter)
                    if w in name or (i not in exakt and len(w) >= 3 and any(n.startswith(w) for n in name))}
+        passend |= getrennt.get(pid, set())
         if passend:
             treffer.append(pid)
             for i in passend:

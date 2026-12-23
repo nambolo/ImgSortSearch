@@ -1135,7 +1135,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def personen_pruefen(*ids) -> None:
         """Gibt es diese Personen noch? Nach einem Neugruppieren (läuft nach jedem Indexlauf von selbst)
         oder Zusammenführen kann die angezeigte Liste veraltet sein: dann eine verständliche Meldung
-        statt eines Serverfehlers oder einer Änderung, die still ins Leere geht."""
+        statt eines Serverfehlers oder einer Änderung, die still ins Leere geht.
+        Vor einer Änderung mit z.db.schreib_lock aufrufen und die Sperre bis zu ihrem Ende halten: sonst löst ein
+        gerade endendes Neugruppieren die Person zwischen Prüfen und Ändern auf."""
         ids = {int(i) for i in ids}
         if not ids:
             return
@@ -1147,8 +1149,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personen/{person_id}/name")
     def person_benennen(person_id: int, daten: dict = Body(...)):
-        personen_pruefen(person_id)
-        return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
+        with z.db.schreib_lock:
+            personen_pruefen(person_id)
+            return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
 
     vorschlag_cache: dict = {}
 
@@ -1163,21 +1166,24 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personen/vorschlag")
     def personen_vorschlag_anwenden(daten: dict = Body(...)):
-        personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
-        ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
-                                           [int(i) for i in daten.get("nein", [])])
+        with z.db.schreib_lock:
+            personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
+            ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
+                                               [int(i) for i in daten.get("nein", [])])
         return {"ziel": ziel}
 
     @app.post("/api/personen/verschieden")
     def personen_verschieden(daten: dict = Body(...)):
-        personen_pruefen(daten["a"], daten["b"])
-        personen.verschieden_merken(z.db, int(daten["a"]), int(daten["b"]))
+        with z.db.schreib_lock:
+            personen_pruefen(daten["a"], daten["b"])
+            personen.verschieden_merken(z.db, int(daten["a"]), int(daten["b"]))
         return {"ok": True}
 
     @app.post("/api/personen/zusammenfuehren")
     def person_zusammen(daten: dict = Body(...)):
-        personen_pruefen(daten["ziel"], *daten["quellen"])
-        ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
+        with z.db.schreib_lock:
+            personen_pruefen(daten["ziel"], *daten["quellen"])
+            ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
         return {"ok": True, "ziel": ziel}
 
     @app.get("/api/personen/{person_id}/gesichter")
@@ -1205,16 +1211,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/nicht-diese-person")
     def gesichter_ablehnen(daten: dict = Body(...)):
-        ids = _gesicht_ids(daten)
-        if daten.get("person"):
-            # Nach einem Neugruppieren gehört ein Gesicht der offenen Ansicht womöglich schon jemand anderem: es würde
-            # sonst dort abgelehnt, bei der Person, zu der es richtig gehört
-            da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE person_id=? AND id IN (SELECT value FROM "
-                           "json_each(?))", (int(daten["person"]), json.dumps(ids)))["n"]
-            if da < len(set(ids)):
-                raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
-                                         "neu laden und es noch einmal versuchen.")
-        personen.nicht_diese_person(z.db, ids)
+        with z.db.schreib_lock:  # wie bei personen_pruefen: zwischen Prüfen und Ändern darf nichts dazwischenkommen
+            ids = _gesicht_ids(daten)
+            if daten.get("person"):
+                # Nach einem Neugruppieren gehört ein Gesicht der offenen Ansicht womöglich schon jemand anderem: es
+                # würde sonst dort abgelehnt, bei der Person, zu der es richtig gehört
+                da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE person_id=? AND id IN (SELECT value FROM "
+                               "json_each(?))", (int(daten["person"]), json.dumps(ids)))["n"]
+                if da < len(set(ids)):
+                    raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
+                                             "neu laden und es noch einmal versuchen.")
+            personen.nicht_diese_person(z.db, ids)
         return {"ok": True}
 
     def _regeln_mit_gesichtern_anwenden():
@@ -1224,16 +1231,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
-        personen.kein_gesicht(z.db, _gesicht_ids(daten))
+        with z.db.schreib_lock:
+            personen.kein_gesicht(z.db, _gesicht_ids(daten))
         _regeln_mit_gesichtern_anwenden()
         return {"ok": True}
 
     @app.post("/api/gesichter/zuweisen")
     def gesichter_zuweisen(daten: dict = Body(...)):
-        if int(daten.get("person") or 0):
-            personen_pruefen(daten["person"])
-        pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
-                                daten.get("name", ""))
+        with z.db.schreib_lock:
+            if int(daten.get("person") or 0):
+                personen_pruefen(daten["person"])
+            pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
+                                    daten.get("name", ""))
         _regeln_mit_gesichtern_anwenden()
         return {"person": pid}
 
@@ -1302,7 +1311,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """``s["beschreibung"]``: beste (ausführlich, sonst kurz) | kurz | keine. ``ids``: nur diese Bilder."""
         wahl = (s or {}).get("beschreibung", "beste")
         if ids is not None:
-            ids = [int(i) for i in ids]  # nicht kürzen: sonst blieben bei sehr vielen markierten Bildern still welche aus
+            # nicht kürzen: sonst blieben bei sehr vielen markierten Bildern still welche aus. Doppelte nur einmal
+            ids = list(dict.fromkeys(int(i) for i in ids))
             zeilen = []
             for start in range(0, len(ids), 500):
                 teil = ids[start:start + 500]
@@ -1814,6 +1824,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
         weg, behalten, ausgelassen, fertig_nr = [], set(), [], []
+        ungleich: set[int] = set()  # aus exakt gleichen Gruppen, seit der Suche bearbeitet
+        exakt = {g["nr"] for g in (z.dubletten_ergebnis or {}).get("gruppen", []) if g["art"] == "exakt"}
         schon_weg = 0  # Gruppen, die es im Ergebnis nicht mehr gibt
         fehlen = set()  # Dateien, die es nicht mehr gibt (z. B. im Explorer gelöscht)
         bekannt = {g["nr"]: {b["id"] for b in g["bilder"]} for g in (z.dubletten_ergebnis or {}).get("gruppen", [])}
@@ -1844,7 +1856,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # SQLite neu, dann gehörte sie einer fremden Datei und alle Exemplare kämen weg.
             # Ebenso darf es seit der Suche nicht verändert sein (zugeschnitten, abgeschnitten, ersetzt): sonst
             # kämen die unveränderten Fassungen weg, und nur die veränderte bliebe.
-            da, veraendert, vermisst = False, None, None
+            da, veraendert, vermisst = None, None, None
             for r in z.db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b)):
                 e = erwartet.get(r["id"])
                 if not sortieren.vorhanden(r["pfad"]):
@@ -1861,8 +1873,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if e is not None and stand[0] != e["groesse"]:
                     veraendert = r["pfad"]
                     continue
-                da = True
-            if not da:
+                da = r["id"]
+            if da is None:
                 # nur diese Gruppe auslassen: bei tausenden Gruppen scheiterte sonst alles an einer
                 ausgelassen.append(f"Bild zum Behalten seit der Suche verändert, Gruppe bleibt unverändert: {veraendert}"
                                    if veraendert else "Das Bild zum Behalten ist nicht mehr da, aus dieser Gruppe wurde "
@@ -1870,6 +1882,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 continue
             behalten |= b
             weg += [int(i) for i in g.get("weg", [])]
+            if g.get("nr") in exakt:
+                # gleich groß, aber anderer Inhalt (z. B. Bewertung im Explorer, gleich lange Beschreibung)
+                ungleich |= dubletten.nicht_mehr_gleich(z.db, da, [int(i) for i in g.get("weg", [])])
             fertig_nr.append(g)
         if schon_weg:
             ausgelassen.append("Schon bereinigt oder nicht mehr vorhanden: "
@@ -1886,6 +1901,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         erwartet_alle = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
                          for bb in gg["bilder"]}
         weg, veraltet = _wie_bei_der_suche([i for i in weg if i not in behalten])
+        veraltet += [f"Seit der Suche verändert, bleibt liegen: {p}"
+                     for p in _pfade_von([i for i in weg if i in ungleich]).values()]
+        weg = [i for i in weg if i not in ungleich]
         veraltet = ausgelassen + veraltet
         quarantaene = quarantaene_ordner(z.e)
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
