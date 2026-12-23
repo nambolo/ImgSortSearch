@@ -36,6 +36,8 @@ VORLADEN_STAPEL = 2
 METADATEN_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))
 METADATEN_STAPEL = 200
 HAENGT = "Datei reagiert nicht beim Lesen"  # steht in bilder.fehler
+DATUM_STAND = "datum_nachgeholt2"  # Eintrag in meta; neuer Name, wenn metadata.py mehr Datumsangaben erkennt
+LEER_AB = 10  # so viele Bilder auf einen Schlag weg, und der Bilder-Ordner ist ganz leer: nicht austragen
 HAENGT_ZEITLIMIT = 15.0  # Sekunden beim erneuten Versuch in einem späteren Lauf
 
 
@@ -673,6 +675,8 @@ class Indexer:
             weg = sorted(set(weg) - umgezogen)
             gefunden += [t for t in im_ziel if str(t[0]) in bekannt]
         if weg:
+            weg = self._leere_ordner_behalten(bekannt, weg, erreichbar)
+        if weg:
             bilder_entfernen(self.db, weg)
 
         # Größe und Änderungszeit stammen schon aus der Dateisuche (kein zweiter Zugriff je Datei)
@@ -712,6 +716,24 @@ class Indexer:
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
                 r["id"] for r in self.db.abfrage("SELECT id FROM bilder WHERE suchtext IS NULL OR suchtext=''"))
+
+    def _leere_ordner_behalten(self, bekannt: dict, weg: list[int], erreichbar: list[str]) -> list[int]:
+        """Ein Bilder-Ordner ist noch da, aber völlig leer (Platte im NAS oder am Router abgezogen, Laufwerk nicht
+        eingehängt, Synchronisierung hakt): seine Bilder behalten. Sonst waren sie samt Namen, Personen und
+        Kategorien von Hand aus dem Index verschwunden. Liefert, was wirklich ausgetragen werden darf."""
+        leer = [q for q in erreichbar if metadata.ist_leer(Path(q))]
+        if not leer:
+            return weg
+        voll = [q for q in erreichbar if q not in leer]  # Ordner ineinander: der obere ist da, dann fehlt wirklich etwas
+        weg_set, behalten = set(weg), set()
+        for q in leer:
+            ids = {i for pfad, (i, _, _) in bekannt.items() if i in weg_set and _unter(pfad, [q]) and not _unter(pfad, voll)}
+            if len(ids) >= LEER_AB:
+                behalten |= ids
+                self._fehler(f"Der Bilder-Ordner {q} ist leer, {_zahl(len(ids))} Bilder daraus bleiben im Index "
+                             f"(Laufwerk nicht angeschlossen?). Wurden sie wirklich gelöscht, den Ordner in den "
+                             f"Einstellungen entfernen.")
+        return [i for i in weg if i not in behalten]
 
     def _zielordner_durchsuchen(self, bekannt: dict, erreichbar: list[str], gefunden: list, unlesbar: list) -> list[str]:
         """In einen Zielordner außerhalb der Bilder-Ordner einsortierte Bilder stehen weiter im Index. Diesen Ordner sah
@@ -842,16 +864,16 @@ class Indexer:
 
     def _datum_offen(self, bekannt: dict, unveraendert: set[str], alle_da: bool) -> list[tuple[int, str]] | None:
         """Einmalig: Bilder, die bisher nur das Datum der Datei oder des Dateinamens haben. Seit Runde 5 und 7 werden
-        mehr Angaben erkannt (Fotos vor 1980, Datum ohne Uhrzeit, Windows-Kamera, Facebook ...), unveränderte Dateien
+        mehr Angaben erkannt (Fotos vor 1980, Datum ohne Uhrzeit, nur Jahr oder Monat, Facebook ...), unveränderte Dateien
         liest der Index sonst aber nie wieder. None: nichts (mehr) zu tun."""
-        if self.db.meta("datum_nachgeholt") == "fertig" or not metadata.exiftool_verfuegbar():
+        if self.db.meta(DATUM_STAND) == "fertig" or not metadata.exiftool_verfuegbar():
             return None
         if not bekannt:  # neuer Index: wird gleich alles mit den jetzigen Regeln gelesen
-            self.db.meta_setzen("datum_nachgeholt", "fertig")
+            self.db.meta_setzen(DATUM_STAND, "fertig")
             return None
         if not alle_da:  # Laufwerk gerade nicht angeschlossen: beim nächsten Lauf
             return None
-        ab = int(self.db.meta("datum_nachgeholt") or 0)  # nach einem Anhalten dort weitermachen
+        ab = int(self.db.meta(DATUM_STAND) or 0)  # nach einem Anhalten dort weitermachen
         return [(r["id"], r["pfad"]) for r in self.db.abfrage(
             "SELECT id, pfad FROM bilder WHERE datum_quelle IN ('dateidatum', 'dateiname') AND id>? "
             "AND COALESCE(fehler, '') NOT IN (?, ?) ORDER BY id", (ab, HAENGT, WIEDERHERGESTELLT))
@@ -871,8 +893,8 @@ class Indexer:
                                   f"Aufnahmedaten werden einmalig nachgelesen ({_zahl(start)} von {_zahl(len(offen))})")
             if self._stop.is_set():
                 return
-            self.db.meta_setzen("datum_nachgeholt", str(teil[-1][0]))
-        self.db.meta_setzen("datum_nachgeholt", "fertig")
+            self.db.meta_setzen(DATUM_STAND, str(teil[-1][0]))
+        self.db.meta_setzen(DATUM_STAND, "fertig")
 
     def _raw_drehung_nachholen(self) -> None:
         """Einmalig: hochkant aufgenommene RAW-Bilder lagen bisher quer (siehe modelle.bild_laden), samt Vorschau,
@@ -1329,7 +1351,7 @@ class Indexer:
                 textlastig = r["textlastig"] or 0
             pfad = Path(z["pfad"])
             lohnt = (e["ocr"]["modus"] == "alle" or textlastig >= 0.5
-                     or pfad.suffix.lower() in TEXT_ENDUNGEN or "screenshot" in pfad.name.lower())
+                     or pfad.suffix.lower() in TEXT_ENDUNGEN or any(w in pfad.name.lower() for w in ("screenshot", "bildschirmfoto")))
             if lohnt:
                 try:
                     with self.drossel.arbeit(self._stop), zeiten.messen("ocr"):

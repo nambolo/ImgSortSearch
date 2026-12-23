@@ -71,6 +71,15 @@ def _eigene_dateien(namen: set[str]) -> bool:
     return ("index.sqlite" in namen and bool(namen & {"vorschau", "einstellungen.json"})) or "pyvenv.cfg" in namen
 
 
+def ist_leer(ordner: Path) -> bool:
+    """Gar nichts drin außer dem, was Windows selbst anlegt? (nicht: lässt sich nicht lesen)"""
+    try:
+        return all(d.name.startswith(".") or d.name.lower() in _SYSTEM_ORDNER | {"desktop.ini", "thumbs.db"}
+                   for d in os.scandir(ordner))
+    except OSError:
+        return False
+
+
 def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
                           unlesbar: list[str] | None = None) -> list[tuple[Path, int, float]]:
     """Wie ``finde_bilder``, liefert aber gleich Größe und Änderungszeit mit: (Pfad, Größe, mtime).
@@ -127,7 +136,11 @@ def finde_bilder_mit_stat(quelle: Path, videos: bool = False, gefunden=None,
 # ---------------------------------------------------------------- Datum
 
 # Uhrzeit fehlt bei Scans oft ("1965:07:20"): dann 00:00:00, das gilt überall als "nur der Tag ist bekannt"
-_EXIF_DATUM = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?")
+# Alte Kameras und Scan-Programme halten sich nicht an "JJJJ:MM:TT hh:mm:ss": "2003/02/03", "2003: 2: 3  4: 5: 6"
+_EXIF_DATUM = re.compile(r"(?<!\d)(\d{4})[:\-/.] ?(\d{1,2})[:\-/.] ?(\d{1,2})(?!\d)"
+                         r"(?:(?:T| {1,2})(\d{1,2})[:.\-] ?(\d{1,2})(?:[:.\-] ?(\d{1,2}))?(?!\d))?")
+# Nur Jahr oder Monat bekannt ("1965", "1965:07"): so tragen Lightroom und Photoshop es bei eingescannten Fotos ein
+_EXIF_TEILDATUM = re.compile(r"\s*(\d{4})(?:[:\-/.](\d{2}))?[:\-/. ]*$")
 # Kameras ohne gestellte Uhr schreiben den Nullpunkt ihrer Zeitrechnung (mit Zeitzone auch den Tag davor)
 _NULLDATEN = {(1900, 1, 1), (1903, 12, 31), (1904, 1, 1), (1969, 12, 31), (1970, 1, 1), (1979, 12, 31)}
 FRUEHESTES_JAHR = 1839  # erstes Foto
@@ -145,28 +158,70 @@ _NAME_MUSTER = [re.compile(m, re.IGNORECASE) for m in (
     r"(?P<h>\d)[.:](?P<min>\d{2})[.:](?P<s>\d{2})(?!\d)(?:\s*(?P<ampm>[AP]M)\b)?",
     # nur der Tag: IMG-20230514-WA0001 (WhatsApp), 2023-05-14, 14.05.2023
     r"(?<!\d)(?P<j>20\d{2})(?P<m>\d{2})(?P<t>\d{2})(?!\d)",
-    r"(?<!\d)(?P<j>20\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?!\d)",
-    r"(?<!\d)(?P<t>\d{2})\.(?P<m>\d{2})\.(?P<j>20\d{2})(?!\d)",
+    r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<x>[\-_.])(?P<m>\d{2})(?P=x)(?P<t>\d{2})(?!\d)",
+    r"(?<!\d)(?P<t>\d{2})\.(?P<m>\d{2})\.(?P<j>20\d{2}|19\d{2})(?!\d)",
 )]
 # Millisekunden seit 1970: FB_IMG_1684061234567 (Facebook), mmexport1684061234567 (WeChat), 1684061234567
 _NAME_MILLISEKUNDEN = re.compile(r"(?<!\d)(1\d{12})(?!\d)")
 
 
 def parse_exif_datum(wert) -> datetime | None:
+    return _exif_datum(wert)[0]
+
+
+def _exif_datum(wert) -> tuple[datetime | None, str]:
+    """(Datum, "" | "monat" | "jahr"): das zweite sagt, dass nur Monat oder Jahr bekannt sind (dann der Erste)."""
+    if isinstance(wert, int) and not isinstance(wert, bool):  # exiftool liefert ein bloßes Jahr als Zahl
+        wert = str(wert)
     if not wert or not isinstance(wert, str):
-        return None
+        return None, ""
     m = _EXIF_DATUM.search(wert)
     if not m:
-        return None
+        m = _EXIF_TEILDATUM.match(wert)
+        jahr, monat, tag, zeit = (int(m[1]), int(m[2] or 0), 0, ()) if m else (0, 0, 0, ())
+    else:
+        jahr, monat, tag = (int(g) for g in m.groups()[:3])
+        zeit = tuple(int(g or 0) for g in m.groups()[3:])
+    if not FRUEHESTES_JAHR <= jahr:
+        return None, ""
+    if not monat or not tag:  # auch "1965:00:00 00:00:00"
+        if jahr > datetime.now().year + 1 or monat > 12:
+            return None, ""
+        return datetime(jahr, monat or 1, 1), "monat" if monat else "jahr"
     try:
-        dt = datetime(*(int(g or 0) for g in m.groups()))
+        dt = datetime(jahr, monat, tag)
     except ValueError:
-        return None
+        return None, ""
+    try:
+        dt = datetime(jahr, monat, tag, *zeit[:2], min(zeit[2], 59)) if zeit else dt
+    except ValueError:
+        pass  # Uhrzeit unmöglich (24:00:00): der Tag stimmt trotzdem
     # Früher galt alles vor 1980 als falsch: eingescannte alte Fotos mit eingetragenem Datum bekamen dann das
     # Dateidatum (den Tag des Scannens), auch wenn man es hier im Programm eingetragen hatte
-    if dt.year < FRUEHESTES_JAHR or (dt.year, dt.month, dt.day) in _NULLDATEN:
-        return None
-    return dt
+    if (dt.year, dt.month, dt.day) in _NULLDATEN:
+        return None, ""
+    return dt, ""
+
+
+def _bestes_datum(werte) -> datetime | None:
+    """Das erste gültige Datum. Ist davon nur Jahr, Monat oder Tag bekannt, gilt ein späteres genaueres, das dazu
+    passt (sonst nicht: das genaue ist bei eingescannten Fotos meist der Tag des Scannens)."""
+    erstes, grob = None, ""
+    for wert in werte:
+        dt, teil = _exif_datum(wert)
+        if not dt:
+            continue
+        if not teil and dt.time() == datetime.min.time():
+            teil = "tag"
+        if erstes is None:
+            erstes, grob = dt, teil
+            if not teil:
+                return dt
+        elif not teil and (dt.year == erstes.year if grob == "jahr" else
+                           (dt.year, dt.month) == (erstes.year, erstes.month) if grob == "monat" else
+                           dt.date() == erstes.date()):
+            return dt
+    return erstes
 
 
 def datum_aus_dateiname(name: str) -> datetime | None:
@@ -183,7 +238,8 @@ def datum_aus_dateiname(name: str) -> datetime | None:
             dt = datetime(int(g["j"]), int(g["m"]), int(g["t"]), stunde, int(g.get("min") or 0), int(g.get("s") or 0))
         except ValueError:
             continue
-        if 1990 <= dt.year <= jetzt.year + 1:
+        # "1965-07-20 Oma.jpg", "Scan 20.07.1965": mit Trennzeichen eindeutig ein Datum, acht bloße Ziffern nicht
+        if (1990 if m.group(0)[:8].isdigit() else 1900) <= dt.year <= jetzt.year + 1:
             return dt
     m = _NAME_MILLISEKUNDEN.search(name)
     if m:
@@ -407,12 +463,12 @@ def _als_liste(wert) -> list[str]:
 
 
 def _aus_exiftool(info: BildInfo, d: dict) -> None:
-    # DateCreated: eingescannte Fotos, deren Datum in Lightroom, Photoshop oder Picasa eingetragen wurde
-    for feld in ("DateTimeOriginal", "CreateDate", "MediaCreateDate", "DateTimeCreated", "DateCreated"):
-        dt = parse_exif_datum(d.get(feld))
-        if dt:
-            info.datum, info.datum_quelle = dt, "exif"
-            break
+    # DateCreated: eingescannte Fotos, deren Datum in Lightroom, Photoshop oder Picasa eingetragen wurde. Vor
+    # CreateDate, denn dort steht bei ihnen der Tag des Scannens
+    dt = _bestes_datum(d.get(feld) for feld in ("DateTimeOriginal", "DateTimeCreated", "DateCreated",
+                                                "CreateDate", "MediaCreateDate"))
+    if dt:
+        info.datum, info.datum_quelle = dt, "exif"
     info.hersteller = str(d.get("Make", "") or "")
     info.modell = str(d.get("Model", "") or "")
     info.software = str(d.get("Software", "") or "")
@@ -471,15 +527,10 @@ def _exif_auswerten(info: BildInfo, exif) -> None:
     info.modell = str(exif.get(272, "") or "").strip("\x00 ")
     info.software = str(exif.get(305, "") or "").strip("\x00 ")
     sub = exif.get_ifd(0x8769)
-    for tag in (36867, 36868):  # DateTimeOriginal, DateTimeDigitized
-        dt = parse_exif_datum(sub.get(tag))
-        if dt:
-            info.datum, info.datum_quelle = dt, "exif"
-            break
-    if not info.datum:
-        dt = parse_exif_datum(exif.get(306))
-        if dt:
-            info.datum, info.datum_quelle = dt, "exif"
+    # DateTimeOriginal, DateTimeDigitized, zuletzt die letzte Änderung
+    dt = _bestes_datum(sub.get(tag) for tag in (36867, 36868)) or parse_exif_datum(exif.get(306))
+    if dt:
+        info.datum, info.datum_quelle = dt, "exif"
     gps = exif.get_ifd(0x8825)
     if gps and 2 in gps and 4 in gps:
         lat = _gps_zu_grad(gps.get(2), gps.get(1, "N"))
