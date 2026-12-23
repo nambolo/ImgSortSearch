@@ -240,7 +240,7 @@ async function status() {
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
       ladeFilter().catch(() => {}).then(() => {
-        if (!S.bildSuche) suchen(false, true);
+        personNochDa().catch(() => {}).then(ergebnisNeu);
         // offene Karte: neue Fotos und Jahre zeigen (nach ladeFilter, von dort kommt die Jahresauswahl)
         if ($("#ansicht-karte").classList.contains("aktiv")) window.ladeKarte().catch(() => {});
       });
@@ -374,7 +374,8 @@ function suchParameter(offset, limit = 240) {
 
 let suchNr = 0;
 let frischOffen = false;  // neue Suche (nicht nur aufgefrischt) unterwegs, Antwort steht noch aus
-let tipp;  // Wartezeit nach dem Tippen im Suchfeld
+let tipp = 0;  // Wartezeit nach dem Tippen im Suchfeld, 0: nichts steht aus
+function tippAus() { const offen = !!tipp; clearTimeout(tipp); tipp = 0; return offen; }
 function fotoSucheBeenden() {
   S.bildSuche = null;
   S.fotoAnfrage = S.fotoLaeuft = null;
@@ -390,8 +391,9 @@ function filterParameter() {
 }
 
 // Suche per Foto (ähnliche Bilder oder Person): die Datei bleibt gemerkt, damit Filter die Treffer eingrenzen können
-async function fotoSuche(anfrage) {
-  clearTimeout(tipp);  // eben noch getippt: die verzögerte Textsuche würde die Fotosuche gleich wieder ersetzen
+// behalten: nur auffrischen, Auswahl und Position bleiben
+async function fotoSuche(anfrage, behalten = false) {
+  tippAus();  // eben noch getippt: die verzögerte Textsuche würde die Fotosuche gleich wieder ersetzen
   const neu = anfrage !== S.fotoAnfrage;
   if (neu) sortierungAnpassen(true);
   const fd = new FormData();
@@ -412,7 +414,7 @@ async function fotoSuche(anfrage) {
     S.person = S.aehnlich = null;
     $("#f-person-chip").hidden = $("#f-aehnlich-chip").hidden = true;
   }
-  zeigeTreffer(r.gesamt, r.bilder, anfrage.text);
+  zeigeTreffer(r.gesamt, r.bilder, anfrage.text, behalten);
   S.fotoAnfrage = anfrage;
   return r;
 }
@@ -423,6 +425,8 @@ function fotoSucheGescheitert() { if (!S.bildSuche) suchen(false, true); }
 
 // Ein Filter hat sich geändert: eine laufende Suche per Foto bleibt bestehen und wird nur eingegrenzt
 function filterGeaendert() {
+  // eben noch getippt: der neue Text zählt, nicht das Foto oder „Ähnlich wie“ von vorher
+  if (tippAus()) { aehnlichBeiText(); suchen(); return; }
   const foto = S.fotoLaeuft || (S.bildSuche && S.fotoAnfrage);
   if (foto) fotoSuche(foto).catch((e) => { fotoSucheGescheitert(); toast(e.message, true); });
   else suchen();
@@ -438,6 +442,7 @@ async function suchen(weiter = false, behalten = false) {
     behalten = false;  // die neue Suche wird nur neu gestellt: trotzdem oben anfangen, alte Auswahl weg
   }
   if (!weiter) frischOffen = !behalten;
+  if (!weiter && !behalten) tippAus();  // diese Suche nimmt den eben getippten Text schon mit
   if (!weiter) fotoSucheBeenden();
   const nr = ++suchNr;
   const offset = weiter ? S.bilder.length : 0;
@@ -452,11 +457,7 @@ async function suchen(weiter = false, behalten = false) {
       const schon = new Set(S.bilder.map((b) => b.id));
       S.bilder = S.bilder.concat(r.bilder.filter((b) => !schon.has(b.id)));
     } else S.bilder = r.bilder;
-    const da = new Set(S.bilder.map((b) => b.id));
-    if (!weiter && behalten) {
-      S.gewaehlt = new Set([...S.gewaehlt].filter((i) => da.has(i)));
-      if (!da.has(S.fokus)) S.fokus = S.bilder[0]?.id ?? null;
-    } else if (!weiter) neueTreffer();
+    if (!weiter) { if (behalten) trefferBehalten(); else neueTreffer(); }
     zeichneErgebnis();
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } catch (e) {
@@ -466,6 +467,13 @@ async function suchen(weiter = false, behalten = false) {
     // „Ähnliche“ zu einem noch nicht analysierten Bild: Filter weg, sonst stünde er über den alten Treffern
     if (!weiter && S.aehnlich) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; suchen(); }
   }
+}
+
+// Aufgefrischt: Auswahl behalten, soweit die Bilder noch da sind
+function trefferBehalten() {
+  const da = new Set(S.bilder.map((b) => b.id));
+  S.gewaehlt = new Set([...S.gewaehlt].filter((i) => da.has(i)));
+  if (!da.has(S.fokus)) S.fokus = S.bilder[0]?.id ?? null;
 }
 
 // Andere Suche: Auswahl weg und oben anfangen, sonst stünde man mitten in den neuen Treffern und sähe die besten nicht
@@ -485,13 +493,13 @@ function chip(feld, text, titel, weg) {
   $("button", c).onclick = weg;
 }
 
-function zeigeTreffer(gesamt, bilder, text) {
+function zeigeTreffer(gesamt, bilder, text, behalten = false) {
   ++suchNr;  // eine noch laufende normale Suche darf das Ergebnis nicht mehr überschreiben
   frischOffen = false;
   S.bildSuche = text;
   chip("#f-foto-chip", text, "Zurück zur normalen Suche", () => suchen());
   S.gesamt = gesamt; S.bilder = bilder;
-  neueTreffer();
+  if (behalten) trefferBehalten(); else neueTreffer();
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
 }
@@ -1017,15 +1025,19 @@ async function kopieren(nur) {
   if (!ids.length) { if (S.bilder.length) toast("Erst Bilder markieren, dann kopieren."); return; }
   try {
     const r = await api("/api/bilder/kopieren", { json: { ids } });
-    toast(`${r.kopiert} Datei(en) kopiert. Im Explorer mit Strg+V einfügen.`);
+    toast(`${r.kopiert.toLocaleString("de")} Datei(en) kopiert. Im Explorer mit Strg+V einfügen.`
+      + (r.fehlen ? ` ${anzahlText(r.fehlen, "Datei ist", "Dateien sind")} nicht mehr da.` : "")
+      + (r.zuviel ? ` Mehr als ${(5000).toLocaleString("de")} auf einmal gehen nicht, ${r.zuviel.toLocaleString("de")} fehlen.` : ""), !!(r.fehlen || r.zuviel));
   } catch (e) { toast(e.message, true); }
 }
 
+let detailNr = 0;
 async function zeigeDetail(id) {
-  const d = $("#detail");
+  const d = $("#detail"), nr = ++detailNr;
   try {
     const b = await api(`/api/bild/${id}`);
-    if (S.fokus !== id) return;
+    // auch beim selben Bild zählt nur die letzte Anfrage: schnell umgewählt, stand sonst wieder die alte Kategorie da
+    if (S.fokus !== id || nr !== detailNr) return;
     // anderes Bild: oben anfangen, sonst sähe man nur dessen Text. Dasselbe Bild (z. B. neue Kategorie): Stelle halten
     if (d.dataset.bild !== String(id)) d.scrollTop = 0;
     d.dataset.bild = id;
@@ -1085,7 +1097,7 @@ async function zeigeDetail(id) {
     $$(".detail-info .kat-knopf[data-kat]").forEach((k) => k.onclick = () => kategorieSetzen([id], k.dataset.kat || null));
     $$(".detail-info .kat-knopf[data-zusatz]").forEach((k) => k.onclick = () => zusatzSetzen([id], k.dataset.zusatz, k.dataset.an === "1"));
     if ($("#d-zusatz-auto")) $("#d-zusatz-auto").onclick = () => zusatzAutomatisch(id, Object.keys(b.zusatz_hand).filter((k) => S.zusatz.includes(k)));
-  } catch (e) { if (S.fokus === id) d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
+  } catch (e) { if (S.fokus === id && nr === detailNr) d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
 }
 
 function aehnlicheZeigen(id, name) {
@@ -1140,6 +1152,15 @@ function personFilter(id, name) {
   zeige("suche");
   suchen();
 }
+// Der Indexlauf gruppiert Gesichter neu: gibt es die gefilterte (unbenannte) Gruppe nicht mehr, bliebe die Suche ohne Grund leer
+async function personNochDa() {
+  const id = S.person;
+  if (!id) return;
+  const { personen } = await api("/api/personen");
+  if (S.person !== id || personen.some((x) => x.id === id)) return;
+  S.person = null;
+  $("#f-person-chip").hidden = true;
+}
 function personChip(name) {
   S.personName = name || "";
   chip("#f-person-chip", `Person: ${name || "unbenannt"}`, "Filter entfernen", () => { S.person = null; $("#f-person-chip").hidden = true; suchen(); });
@@ -1166,8 +1187,8 @@ $$("#ansicht-umschalter button").forEach((b) => b.onclick = () => {
 
 // Wer bei „Ähnlich wie …“ etwas eintippt, will danach suchen: der Ähnlich-Filter würde den Text sonst still übergehen
 function aehnlichBeiText() { if (S.aehnlich && $("#q").value.trim()) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; } }
-$("#q").addEventListener("input", () => { clearTimeout(tipp); tipp = setTimeout(() => { aehnlichBeiText(); suchen(); }, 350); });
-$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(tipp); aehnlichBeiText(); suchen(); } });
+$("#q").addEventListener("input", () => { tippAus(); tipp = setTimeout(() => { tipp = 0; aehnlichBeiText(); suchen(); }, 350); });
+$("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") { tippAus(); aehnlichBeiText(); suchen(); } });
 ["#art", "#f-kategorie", "#f-thema", "#f-jahr", "#f-kamera", "#f-ort", "#f-sort"].forEach((s) => $(s).addEventListener("change", () => filterGeaendert()));
 function kachelGroesse() { document.documentElement.style.setProperty("--kachel", $("#groesse").value + "px"); }
 $("#groesse").value = localStorage.getItem("kachel") || 180;  // gewählte Größe über den Neustart behalten
@@ -1216,8 +1237,14 @@ document.addEventListener("keydown", (e) => {
   }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
-  const imFeld = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
-  if (imFeld) return;
+  const feld = document.activeElement;
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(feld.tagName)) {
+    // Nach der Wahl eines Filters oder der Vorschaugröße bleibt der Fokus dort. Mit Strg+A, Strg+C sind trotzdem die
+    // Bilder gemeint (sonst markierte Strg+A den Text der ganzen Seite). Pfeiltasten gehören weiter dem Feld.
+    const regler = feld.type === "range", strg = (e.ctrlKey || e.metaKey) && ["a", "c"].includes(e.key.toLowerCase());
+    if (!(strg && (regler || feld.tagName === "SELECT")) && !(regler && e.key === "Escape")) return;
+    feld.blur();
+  }
   if (e.key === "Escape" && S.gewaehlt.size) { S.gewaehlt.clear(); aktualisiereAuswahl(); return; }  // wie ✕ in der Auswahlleiste
   // markierten Text (Pfad, erkannter Text ...) normal kopieren statt der Bilddateien
   const textMarkiert = String(window.getSelection() || "").trim() !== "";
@@ -1248,7 +1275,9 @@ document.addEventListener("keydown", (e) => {
         });
         return;
       }
-      i = Math.min(ids.length - 1, Math.max(0, i + schritt));
+      // hoch in der ersten und runter in der letzten Reihe: stehen bleiben statt in eine andere Spalte zu springen
+      const reihe = (x) => Math.floor(x / spalten);
+      if (i + schritt >= 0 && (i + schritt < ids.length || reihe(i) < reihe(ids.length - 1))) i = Math.min(ids.length - 1, i + schritt);
     }
     pfeilZu(i, e);
   }
@@ -2030,7 +2059,7 @@ async function ladeProtokolle() {
 // Eine Suche per Foto nicht verwerfen, sondern neu stellen.
 function ergebnisNeu() {
   if (S.fotoLaeuft) return;  // gleich kommen ohnehin neue Treffer
-  if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
+  if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage, true).catch(() => suchen());
   else suchen(false, true);
 }
 
