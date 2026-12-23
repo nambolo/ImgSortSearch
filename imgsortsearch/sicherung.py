@@ -193,9 +193,9 @@ def _heil(index: Path) -> bool:
 
 
 def _fehlt(index: Path) -> bool:
-    """Keine Index-Datei, oder eine leere (0 Byte nach einem Stromausfall): SQLite legte still einen neuen Index an."""
-    wal = index.with_name(index.name + "-wal")
-    return (not index.exists() or not index.stat().st_size) and not (wal.exists() and wal.stat().st_size)
+    """Keine Index-Datei, oder eine leere (0 Byte nach einem Stromausfall): SQLite legte still einen neuen Index an.
+    Auch, wenn nach einem Absturz noch die -wal-Datei daneben liegt: ohne Index-Datei wirft SQLite sie weg."""
+    return not index.exists() or not index.stat().st_size
 
 
 def index_oeffnen(ordner: Path) -> tuple[Datenbank, Sicherung]:
@@ -256,7 +256,9 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
     if alte:
         ablage = index.parent / f"index-defekt-{datetime.now():%Y%m%d-%H%M%S}"
         ablage.mkdir(exist_ok=True)
-        for p in sorted(alte, key=lambda p: p.name == index.name):  # die Index-Datei selbst zuletzt
+        # die Index-Datei zuerst: nach einem Abbruch mittendrin fehlt sie, und der nächste Start beginnt von vorn. Blieb
+        # sie als letzte liegen, war der Merker für den Schaden schon weg, und sie galt wieder als heil
+        for p in sorted(alte, key=lambda p: p.name != index.name):
             _ersetzen(p, ablage / p.name)
     _ersetzen(neu, index)
 
