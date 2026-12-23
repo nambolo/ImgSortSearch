@@ -281,6 +281,7 @@ async function status() {
       if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
     if (S.indexLief && !i.laeuft) {
+      sortierVorschauVeraltet(1, "lief der Index");
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
@@ -297,6 +298,7 @@ async function status() {
     S.indexLief = i.laeuft;
     // Nach geänderten Einstellungen neu eingeordnet (dauert bei vielen Bildern): Kategorien in der Liste nachführen
     if (S.einordnungen !== undefined && s.einordnungen !== S.einordnungen) {
+      sortierVorschauVeraltet(1, NEU_EINGEORDNET);
       trefferAuffrischen().then(() => {  // auch die offene Karte: ihr Kategoriefilter zeigte sonst die alte Einordnung
         if ($("#ansicht-karte").classList.contains("aktiv")) return window.ladeKarte();
       }).catch(() => {});
@@ -718,6 +720,7 @@ function auswahlLeiste() {
 async function zusatzSetzen(ids, kat, an) {
   try {
     await api("/api/bilder/zusatz", { json: { ids, kategorie: kat, an } });
+    sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => {
       if (!ids.includes(b.id)) return;
       const z = new Set(b.zusatz || []);
@@ -736,6 +739,7 @@ async function zusatzSetzen(ids, kat, an) {
 async function zusatzAutomatisch(id, namen) {
   try {
     for (const kategorie of namen) await api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } });
+    sortierVorschauVeraltet(namen.length, NEU_EINGEORDNET);
     await bilderNachladen([id]);
     status();
     toast("Zusatzkategorien wieder automatisch");
@@ -871,6 +875,7 @@ function scrolleZuFokus() { const el = $(`.eintrag[data-id="${S.fokus}"]`); if (
 async function kategorieSetzen(ids, kat) {
   try {
     await api("/api/bilder/kategorie", { json: { ids, kategorie: kat } });
+    sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => { if (ids.includes(b.id)) { b.kategorie = kat || b.kategorie; b.manuell = !!kat; } });
     ids.forEach((id) => (kat ? handMerken(id, { kategorie: kat, manuell: true }) : handSeit.delete(id)));
     zeichneErgebnis();
@@ -2093,12 +2098,13 @@ function sortierVorschauPruefen() {
   if (sortierVorschauStand === null) return;
   $("#s-ergebnis-titel").textContent = sortierStand() === sortierVorschauStand ? "Vorschau" : "Vorschau (Einstellungen seitdem geändert)";
 }
-// Bilder der gezeigten Vorschau wurden inzwischen aussortiert
-function sortierVorschauVeraltet(anzahl) {
+// Bilder der gezeigten Vorschau wurden inzwischen aussortiert, neu eingelesen oder anders eingeordnet
+function sortierVorschauVeraltet(anzahl, grund = "wurden Bilder aussortiert") {
   if (!anzahl || sortierVorschauStand === null) return;
   sortierVorschauStand = null;
-  $("#s-ergebnis-titel").textContent = "Vorschau (seitdem wurden Bilder aussortiert)";
+  $("#s-ergebnis-titel").textContent = `Vorschau (seitdem ${grund})`;
 }
+const NEU_EINGEORDNET = "wurden Bilder anders eingeordnet";
 // capture: „Wählen …“ löst ein input-Ereignis aus, das nicht nach oben steigt
 ["input", "change"].forEach((art) => $("#ansicht-sortieren").addEventListener(art, sortierVorschauPruefen, true));
 
@@ -2747,7 +2753,10 @@ function kaputtSpaeter() {  // siehe dubSpaeter
 
 async function ladeKaputt() {
   const nr = ++KD.abruf;
-  const d = await api("/api/dateipruefung");
+  let d = await api("/api/dateipruefung");
+  // Seite während einer Prüfung geöffnet oder neu geladen: die bisherigen Funde einmal holen, sonst blieb die Liste
+  // bis zum Ende der Prüfung (Stunden) leer
+  if (!KD.geladen && d.status.laeuft && !d.arbeitet) d = await api("/api/dateipruefung?liste=true");
   if (nr !== KD.abruf) return;  // siehe ladeDubletten
   if (!d.status.laeuft) vorschauStandSetzen(d.vorschau_stand);
   aussortierZielLaden(d);
@@ -2787,6 +2796,8 @@ function zeigeKaputtStatus(d) {
     $("#k-starten").textContent = KD.haelt ? "Wird angehalten …" : "Anhalten";
     $("#k-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`
       + (st.gefunden ? ` · ${st.gefunden.toLocaleString("de")} auffällig` : "");
+    if (d.dateien) kaputtListe(d.dateien);
+    else kaputtAuswahlZeigen();  // „Aussortieren“ sperren
     KD.timer = setTimeout(() => ladeKaputt().catch(kaputtSpaeter), 1000);
     return;
   }
@@ -2797,15 +2808,20 @@ function zeigeKaputtStatus(d) {
   if (!text) text = !u.geprueft ? "Noch nicht geprüft." : `Zuletzt geprüft ${datumText(u.zeit)}.`
     + (offen > 0 ? ` ${anzahlText(offen, "Bild ist", "Bilder sind")} neu, geändert oder noch nicht dran.` : " Alle Bilder im Index sind geprüft.");
   $("#k-meldung").textContent = text;
-  KD.dateien = d.dateien || [];
-  const ids = new Set(KD.dateien.map((f) => f.id));
-  KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
+  kaputtListe(d.dateien || []);
   const kaputt = KD.dateien.filter((f) => f.schwere === "kaputt").length;
   $("#k-zaehler").innerHTML = u.geprueft ? `
     <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.nur_schnell ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
     <div><b>${kaputt.toLocaleString("de")}</b>kaputt</div>
     <div><b>${(KD.dateien.length - kaputt).toLocaleString("de")}</b>beschädigt</div>
     ${u.uebersprungen ? `<div title="Nur in der Cloud oder gesperrt, beim nächsten Lauf wieder dran"><b>${u.uebersprungen.toLocaleString("de")}</b>nicht prüfbar</div>` : ""}` : "";
+}
+
+function kaputtListe(dateien) {
+  KD.geladen = true;
+  KD.dateien = dateien;
+  const ids = new Set(dateien.map((f) => f.id));
+  KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
   zeichneKaputt();
 }
 
@@ -2871,7 +2887,10 @@ function kaputtAuswahlZeigen() {
   const n = [...KD.wahl].filter((i) => sichtbar.has(i)).length;
   $("#k-alle-wahl").checked = liste.length > 0 && n === liste.length;
   $("#k-wahl-info").textContent = n ? `${n.toLocaleString("de")} gewählt` : "Nichts gewählt";
-  ["#k-ok", "#k-aussortieren"].forEach((s) => $(s).disabled = !n || gesperrt);
+  $("#k-ok").disabled = !n || gesperrt;
+  // während der Prüfung lehnt der Server das Aussortieren ab: nicht erst nach der Rückfrage sagen
+  $("#k-aussortieren").disabled = !n || gesperrt || !!KD.laeuft;
+  $("#k-aussortieren").title = KD.laeuft ? "Erst nach der Prüfung möglich. Sie lässt sich anhalten und später fortsetzen." : "";
   // Retten geht nur bei Dateien, von denen noch etwas lesbar ist
   const rettbar = kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))).length;
   $("#k-retten").disabled = !rettbar || gesperrt;
@@ -2879,6 +2898,14 @@ function kaputtAuswahlZeigen() {
   const gerettet = kaputtGewaehlt().some((i) => KD.dateien.find((x) => x.id === i)?.gerettet);
   $("#k-retten").title = n && !rettbar ? (gerettet ? "Die gewählten Dateien sind schon gerettet oder nicht mehr lesbar"
     : "Von den gewählten Dateien ist nichts mehr lesbar") : "";
+}
+
+// Aus der Liste nehmen. Während einer Prüfung (Stunden) kommt vom Server keine neue: die Dateien blieben sonst
+// angehakt stehen, als wäre nichts passiert
+function kaputtOhne(ids) {
+  ids.forEach((i) => KD.wahl.delete(i));
+  KD.dateien = KD.dateien.filter((x) => !ids.includes(x.id));
+  zeichneKaputt();
 }
 
 function kaputtGewaehlt() { const ids = new Set(kaputtAngezeigt().map((x) => x.id)); return [...KD.wahl].filter((i) => ids.has(i)); }
@@ -2921,6 +2948,9 @@ async function kaputtRetten(ids) {
   try {
     const r = await api("/api/dateipruefung/retten", { json: { ids } });
     kaputtArbeitet("");
+    // während einer Prüfung kommt vom Server keine neue Liste: hier nachführen, sonst bot sie „Retten“ weiter an
+    r.gerettet.forEach((g) => { const x = KD.dateien.find((y) => y.id === g.id); if (x) x.gerettet = g.ziel; });
+    zeichneKaputt();
     const n = r.gerettet.length;
     if (n === 1 && !r.fehler.length) toast(`Gerettet als ${r.gerettet[0].ziel.split(/[\\/]/).pop()}`);
     else if (n) toast(`${n.toLocaleString("de")} Bilder als Kopie gerettet`);
@@ -2938,7 +2968,7 @@ $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
   const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
-  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); ids.forEach((i) => KD.wahl.delete(i)); await ladeKaputt(); } catch (e) { toast(e.message, true); }
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); kaputtOhne(ids); await ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
 $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
