@@ -343,7 +343,14 @@ def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
     abgelehnt = _abgelehnt(db)
     index_von = {int(g): i for i, g in enumerate(d["id"])}
 
-    bleibende = {z["id"] for z in db.abfrage("SELECT id FROM personen WHERE fest=1 OR name IS NOT NULL")}
+    # Ausnahme: Von einer unbenannten Gruppe ist nach "Nicht diese Person" nur ein Bild ohne Bestätigung übrig. Die Liste
+    # zeigt sie nicht mehr (siehe personen_liste), das Gesicht bliebe dort für immer hängen und käme nie zu seiner Person.
+    # Hat der Nutzer sie von jemandem unterschieden ("Keine davon"), bleibt sie: sonst käme das Gesicht doch dorthin.
+    bleibende = {z["id"] for z in db.abfrage(
+        "SELECT id FROM personen p WHERE name IS NOT NULL OR (fest=1 AND ("
+        "(SELECT COUNT(DISTINCT bild_id) FROM gesichter g WHERE g.person_id=p.id AND g.ignoriert=0)<>1 "
+        "OR EXISTS (SELECT 1 FROM gesichter g WHERE g.person_id=p.id AND g.person_fest=1) "
+        "OR EXISTS (SELECT 1 FROM personen_verschieden v WHERE v.a=p.id OR v.b=p.id)))")}
     # 1./2. unbearbeitete Gruppen auflösen, bearbeitete bereinigen
     for i in np.where(~fest & (person > 0))[0]:
         if int(person[i]) not in bleibende:
