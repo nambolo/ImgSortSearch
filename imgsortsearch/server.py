@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -125,6 +126,25 @@ class Zustand:
             self.db.suchtext_auffrischen()
         except Exception:
             log.exception("Suchtext auffrischen fehlgeschlagen")
+        if self.db.meta("einordnen_offen"):  # nach geänderten Einstellungen beim letzten Mal nicht fertig geworden
+            self.neu_einordnen()
+
+    def neu_einordnen(self):
+        """Alle Bilder nach den aktuellen Themen, Zeiten und Regeln einordnen (nach geänderten Einstellungen)."""
+        try:
+            offen = self.db.meta("einordnen_offen")
+            vollstaendig = True
+            if lade_themen(self.db, self.e, self.m, laden=False) is None and self.e["themen"] and self.db.eins(
+                    "SELECT 1 FROM bilder WHERE clip IS NOT NULL LIMIT 1"):
+                # neue Themen brauchen das Modell
+                vollstaendig = lade_themen(self.db, self.e, self.m, laden=True) is not None
+            alle_neu_einordnen(self.db, self.e, self.m)
+            self.einordnungen += 1
+            if offen and vollstaendig:  # währenddessen erneut Geändertes (anderer Wert) bleibt vorgemerkt
+                with self.db.verbindung() as v:
+                    v.execute("DELETE FROM meta WHERE schluessel='einordnen_offen' AND wert=?", (offen,))
+        except Exception:
+            log.exception("Neu einordnen fehlgeschlagen")
 
     def _orte_zuordnen(self, im_lauf: bool = False):
         def fortschritt(fertig, gesamt):
@@ -335,7 +355,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not z.m.download.starten(a["modell"]) and modelle.ausfuehrlich_vorhanden(a["modell"]):
                 z._nach_download(a["modell"])
         if any(k in neu for k in ("kategorien", "arbeitszeit", "inhalt", "schwelle", "regeln", "themen")):
-            threading.Thread(target=_einordnen, daemon=True).start()
+            # Vormerken: wird das Programm vor dem Ende geschlossen, standen die Bilder sonst weiter nach den alten
+            # Einstellungen da, bis zum nächsten Indexlauf
+            z.db.meta_setzen("einordnen_offen", str(time.time_ns()))
+            threading.Thread(target=z.neu_einordnen, daemon=True).start()
         return werte
 
     def _namen_pruefen(neu: dict):
@@ -368,16 +391,6 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             entfernt = bilder_entfernen(z.db, ids)
             _dubletten_ohne(set(ids))
         return {"einstellungen": werte, "entfernt": entfernt}
-
-    def _einordnen():
-        try:
-            if lade_themen(z.db, z.e, z.m, laden=False) is None and z.db.eins(
-                    "SELECT 1 FROM bilder WHERE clip IS NOT NULL LIMIT 1"):
-                lade_themen(z.db, z.e, z.m, laden=True)  # neue Themen brauchen das Modell
-            alle_neu_einordnen(z.db, z.e, z.m)
-            z.einordnungen += 1
-        except Exception:
-            log.exception("Neu einordnen fehlgeschlagen")
 
     @app.post("/api/fenster/vorholen")
     def fenster_vorholen():
@@ -436,7 +449,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/einordnen")
     def einordnen_jetzt():
-        _einordnen()
+        z.neu_einordnen()
         return {"ok": True}
 
     # ------------------------------------------------------------ Bilder & Suche
@@ -524,6 +537,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def bilder(q: str = "", kategorie: str = "", jahr: str = "", kamera: str = "", person: int = 0, thema: str = "",
                aehnlich_zu: int = 0, nur_manuell: bool = False, sortierung: str = "relevanz",
                offset: int = 0, limit: int = 200, art: str = "beides", ort: str = "", bereich: str = ""):
+        # "Anna,Ben" und "Strand;Meer" ohne Leerzeichen sind zwei Begriffe, "12,50" ist einer
+        q = re.sub(r"(?<!\d)[,;](?=\S)|[,;](?=[^\s\d])", lambda m: m[0] + " ", q)
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema, nur_manuell, ort, bereich)
         erlaubt = _filter_ids(wo, par) if aehnlich_zu or q.strip() else None
 
@@ -542,7 +557,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if pids:
                 bilder_p = personen.bilder_mit_namen(z.db, q)
                 if rest and bilder_p:
-                    tb, tp = text_suche_bedingung(rest)
+                    tb, tp = text_suche_bedingung(personen.rest_wie_getippt(q, rest))
                     teil = set()
                     for i in range(0, len(bilder_p), 900):
                         stueck = bilder_p[i:i + 900]
@@ -1161,7 +1176,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _regeln_mit_gesichtern_anwenden():
         """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
         if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
-            threading.Thread(target=_einordnen, daemon=True).start()
+            threading.Thread(target=z.neu_einordnen, daemon=True).start()
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):

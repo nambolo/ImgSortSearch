@@ -14,10 +14,12 @@ Vom Nutzer bestätigte Zuordnungen (``person_fest``) werden nie verändert.
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
-from .datenbank import (Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
-                        normalisiere)
+from .datenbank import (Datenbank, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
+                        normalisiere, ohne_umlaut_e)
 from .modelle import GESICHT_KENNUNG
 
 # Kosinus-Ähnlichkeit für ArcFace (w600k_r50). Gemessen: gleiche Person meist 0,55–0,9,
@@ -232,26 +234,29 @@ def _paar(a: int, b: int) -> tuple[int, int]:
 
 # ------------------------------------------------------------------ Gruppieren
 
+def _brauchbar(zeilen: list) -> tuple[list, np.ndarray]:
+    """(Zeilen, normierte Vektoren) ohne falsch gerechnete Gesichter (NaN): eines davon machte das Zentrum der ganzen
+    Person unbrauchbar (keine Vorschläge mehr, und ihre Gesichter ließen sich nicht mehr anzeigen)."""
+    roh = _blobs_zu_matrix([z["vektor"] for z in zeilen])
+    gut = np.isfinite(roh).all(axis=1) if len(roh) else np.zeros(0, dtype=bool)
+    return [z for z, ok in zip(zeilen, gut) if ok], _norm(roh[gut])
+
+
 def _lade(db: Datenbank):
     zeilen = db.abfrage("SELECT id, bild_id, person_id, person_fest, COALESCE(qualitaet, score, 0) AS q, vektor "
                         "FROM gesichter WHERE ignoriert=0 AND modell=?", (GESICHT_KENNUNG,))
+    # falsch gerechnete Vektoren (NaN) nicht gruppieren: jeder Vergleich damit ist "falsch", das Gesicht käme so zur
+    # erstbesten Person
+    zeilen, mat = _brauchbar(zeilen)
     if not zeilen:
         return None
-    # falsch gerechnete Vektoren (NaN) nicht gruppieren: jeder Vergleich damit ist "falsch", das Gesicht käme so zur
-    # erstbesten Person und machte auch deren Zentrum unbrauchbar
-    roh = _blobs_zu_matrix([z["vektor"] for z in zeilen])
-    gut = np.isfinite(roh).all(axis=1)
-    if not gut.all():
-        zeilen, roh = [z for z, ok in zip(zeilen, gut) if ok], roh[gut]
-        if not zeilen:
-            return None
     return {
         "id": np.array([z["id"] for z in zeilen], dtype=np.int64),
         "bild": np.array([z["bild_id"] for z in zeilen], dtype=np.int64),
         "person": np.array([z["person_id"] or 0 for z in zeilen], dtype=np.int64),
         "fest": np.array([bool(z["person_fest"]) for z in zeilen]),
         "q": np.array([z["q"] for z in zeilen], dtype=np.float32),
-        "mat": _norm(roh),
+        "mat": mat,
     }
 
 
@@ -470,9 +475,8 @@ def vorschlaege(db: Datenbank, einstellungen: dict | None = None, limit: int = 8
     zeilen = db.abfrage("SELECT g.person_id, g.vektor FROM gesichter g "
                         "WHERE g.person_id IS NOT NULL AND g.ignoriert=0 AND g.modell=?", (GESICHT_KENNUNG,))
     summen: dict[int, np.ndarray] = {}
+    zeilen, mat = _brauchbar(zeilen)
     if zeilen:  # alle Gesichter auf einmal (bei 100.000 Gesichtern einzeln über eine Sekunde)
-        mat = _blobs_zu_matrix([z["vektor"] for z in zeilen])
-        mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
         pids_roh = np.array([z["person_id"] for z in zeilen], dtype=np.int64)
         ordnung = np.argsort(pids_roh, kind="stable")
         eindeutig, start = np.unique(pids_roh[ordnung], return_index=True)
@@ -577,10 +581,9 @@ def person_gesichter(db: Datenbank, person_id: int, limit: int = 600) -> list[di
                         "WHERE person_id=? AND ignoriert=0", (person_id,))
     if not zeilen:
         return []
-    aktuell = [z for z in zeilen if z["modell"] == GESICHT_KENNUNG]
+    aktuell, mat = _brauchbar([z for z in zeilen if z["modell"] == GESICHT_KENNUNG])
     sims = {}
     if aktuell:
-        mat = _norm(np.stack([blob_zu_vektor(z["vektor"]) for z in aktuell]))
         fest = np.array([bool(z["person_fest"]) for z in aktuell])
         zentrum = _norm((mat[fest] if fest.any() else mat).mean(0))
         sims = {z["id"]: float(s) for z, s in zip(aktuell, mat @ zentrum)}
@@ -608,14 +611,16 @@ def _person_mit_namen(db: Datenbank, name: str, ausser: int = 0):
 
 def umbenennen(db: Datenbank, person_id: int, name: str) -> int:
     name = " ".join((name or "").split()) or None
-    # gibt es schon eine Person mit diesem Namen: zusammenführen
-    vorhanden = _person_mit_namen(db, name, person_id) if name else None
-    if vorhanden:
-        zusammenfuehren(db, vorhanden[0], [person_id])
-        return vorhanden[0]
-    with db.verbindung() as con:
-        con.execute("UPDATE personen SET name=? WHERE id=?", (name, person_id))
-        _festhalten(con, person_id)
+    # Nachsehen und Eintragen unter einer Sperre: zwei schnell nacheinander gleich benannte Gruppen wurden sonst zwei
+    # Personen mit demselben Namen
+    with db.schreib_lock:
+        # gibt es schon eine Person mit diesem Namen: zusammenführen
+        vorhanden = _person_mit_namen(db, name, person_id) if name else None
+        if vorhanden:
+            return zusammenfuehren(db, vorhanden[0], [person_id])
+        with db.verbindung() as con:
+            con.execute("UPDATE personen SET name=? WHERE id=?", (name, person_id))
+            _festhalten(con, person_id)
     db.suchtext_aktualisieren_viele(_bilder_von(db, [person_id]))
     return person_id
 
@@ -624,8 +629,6 @@ def _vertreter(db: Datenbank, person_id: int, anzahl: int = 5) -> list[int]:
     """Die Gesichter, die eine Person am besten darstellen (nahe am Zentrum, gute Qualität)."""
     zeilen = db.abfrage("SELECT id, vektor, person_fest, COALESCE(qualitaet, score, 0) AS q FROM gesichter "
                         "WHERE person_id=? AND ignoriert=0 AND modell=?", (person_id, GESICHT_KENNUNG))
-    if not zeilen:
-        return []
     if len(zeilen) > 3000:
         # sehr große Personen (oft man selbst, 20.000+ Gesichter): eine Stichprobe genügt, um die typischen
         # Gesichter zu finden; alle zu gruppieren dauerte Sekunden. Bestätigte Gesichter bleiben alle dabei.
@@ -634,7 +637,9 @@ def _vertreter(db: Datenbank, person_id: int, anzahl: int = 5) -> list[int]:
         auswahl = np.random.default_rng(int(person_id)).choice(len(rest), max(0, 3000 - len(fest)), replace=False) \
             if len(rest) > 3000 - len(fest) else range(len(rest))
         zeilen = fest[:3000] + [rest[i] for i in sorted(auswahl)]
-    mat = _norm(_blobs_zu_matrix([z["vektor"] for z in zeilen]))
+    zeilen, mat = _brauchbar(zeilen)
+    if not zeilen:
+        return []
     ok, zentren = _kern(mat, np.array([bool(z["person_fest"]) for z in zeilen]), schwellen())
     naehe = (mat @ np.stack(zentren).T).max(axis=1) + 0.2 * np.array([z["q"] for z in zeilen])
     reihe = [i for i in np.argsort(-naehe) if ok[i]]
@@ -749,6 +754,9 @@ def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None
 FUELLWOERTER = {"und", "mit", "am", "im", "in", "an", "auf", "bei", "beim"}
 
 
+_NAMEN_TRENNER = re.compile(r"[-+&/]")
+
+
 def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
     """Personen, deren Name in der Suchanfrage steckt, und der Rest der Anfrage.
 
@@ -778,9 +786,14 @@ def _namen_woerter(db: Datenbank, anfrage: str):
                 for z in db.abfrage("SELECT id, name FROM personen p WHERE name IS NOT NULL AND EXISTS "
                                     "(SELECT 1 FROM gesichter g WHERE g.person_id=p.id)")]
     namen = {n for _, name in personen for n in name}
-    # "Hans-Peter" meint auch "Hans Peter" (umgekehrt findet es schon der Wortanfang)
-    woerter = [t for w in woerter for t in (w.split("-") if w not in namen and "-" in w
-                                            and all(t in namen for t in w.split("-")) else [w])]
+    # "Hans-Peter" meint auch "Hans Peter" (umgekehrt findet es schon der Wortanfang), "Anna+Ben" beide
+    woerter = [t for w in woerter for t in (_NAMEN_TRENNER.split(w) if w not in namen
+                                            and all(t in namen for t in _NAMEN_TRENNER.split(w)) else [w])]
+    # "Mueller" meint auch Müller, und "Müller" jemanden, der als "Mueller" eingetragen ist
+    schreibweisen: dict[str, str] = {}
+    for n in sorted(namen):
+        schreibweisen.setdefault(ohne_umlaut_e(n), n)
+    woerter = [w if w in namen else schreibweisen.get(ohne_umlaut_e(w), w) for w in woerter]
     woerter = [w for w in woerter if w in namen or (w not in FUELLWOERTER and any(c.isalnum() for c in w))]
     if not woerter:
         return [], {}, "", False
