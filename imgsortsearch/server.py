@@ -200,6 +200,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
 
+    @app.get("/api/index/nachholen")
+    def index_nachholen():
+        return {"anzahl": z.indexer.nachzuholen(), "laeuft": z.indexer.status["laeuft"]}
+
     @app.get("/api/version")
     def version():
         return programm_version()

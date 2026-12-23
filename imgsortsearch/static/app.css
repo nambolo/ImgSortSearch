@@ -67,8 +67,10 @@ input[type=range] { accent-color: var(--akzent); }
 .feld { display: flex; flex-direction: column; gap: 5px; margin: 12px 0; flex: 1; }
 .feld label { color: var(--text2); font-size: 13px; }
 .feld small, .hinweis { color: var(--text3); font-size: 12.5px; }
-.schalter { display: flex; align-items: center; gap: 10px; margin: 10px 0; cursor: pointer; user-select: none; }
-.schalter input { display: none; }
+.schalter { position: relative; display: flex; align-items: center; gap: 10px; margin: 10px 0; cursor: pointer; user-select: none; }
+/* unsichtbar, aber mit der Tastatur erreichbar */
+.schalter input { position: absolute; left: 0; top: 0; width: 38px; height: 22px; margin: 0; padding: 0; opacity: 0; pointer-events: none; }
+.schalter input:focus-visible + span { box-shadow: 0 0 0 3px rgba(139,92,246,.55); }
 .schalter span { width: 38px; height: 22px; border-radius: 20px; background: #2b3246; position: relative; transition: .2s; flex: none; }
 .schalter span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #cfd4e2; transition: .2s; }
 .schalter input:checked + span { background: var(--verlauf); }
@@ -280,7 +282,8 @@ body:has(#meta:not([hidden])) .toast { right: auto; left: 22px; }
 #ansicht-karte .leiste { justify-content: space-between; flex-wrap: wrap; }
 #ansicht-karte .leiste select { padding: 6px 9px; font-size: 13px; }
 #k-bereich.aktiv { border-color: var(--akzent2); background: rgba(34,211,238,.15); }
-.landkarte-huelle { flex: 1; min-height: 0; position: relative; border-radius: 14px; overflow: hidden; border: 1px solid var(--linie); }
+/* eigene Ebene: sonst lägen Karte und Fotoleiste über Vollbild, Dialogen und Meldungen */
+.landkarte-huelle { isolation: isolate; flex: 1; min-height: 0; position: relative; border-radius: 14px; overflow: hidden; border: 1px solid var(--linie); }
 #landkarte { position: absolute; inset: 0; background: #1b2638; }
 #landkarte.auswahl { cursor: crosshair; }
 .landkarte-hinweis { position: absolute; left: 56px; top: 10px; z-index: 500; max-width: 420px; background: rgba(15,17,21,.88); border: 1px solid var(--linie); border-radius: 10px; padding: 8px 12px; font-size: 12.5px; color: var(--text2); }
@@ -298,7 +301,7 @@ body:has(#meta:not([hidden])) .toast { right: auto; left: 22px; }
 .foto-punkt { border-radius: 50%; border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.55); background: #333 center/cover no-repeat; }
 .foto-gruppe { position: relative; border-radius: 12px; border: 2px solid #fff; box-shadow: 0 3px 10px rgba(0,0,0,.6); background: #333 center/cover no-repeat; }
 .foto-gruppe b { position: absolute; right: -9px; top: -9px; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 11px; background: var(--verlauf); color: #fff; font-size: 12px; line-height: 22px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
-.mini-karte { height: 180px; border-radius: 10px; overflow: hidden; border: 1px solid var(--linie); position: relative; }
+.mini-karte { isolation: isolate; height: 180px; border-radius: 10px; overflow: hidden; border: 1px solid var(--linie); position: relative; }
 .mini-karte .leaflet-control-attribution { font-size: 10px; }
 .ort-link { cursor: pointer; color: var(--akzent2); }
 .ort-link:hover { text-decoration: underline; }
