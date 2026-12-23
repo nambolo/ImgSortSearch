@@ -52,6 +52,28 @@ def _fertig(tmp: Path, ziel: Path) -> None:
     tmp.replace(ziel)
 
 
+def genullte_entfernen() -> int:
+    """Dateien im Zwischenspeicher von HuggingFace (Bildmodell, Beschreibung, Übersetzer) löschen, die nach einem Stromausfall
+    leer oder voller Nullen sind: sie galten für immer als geladen. Liefert die Anzahl; sie werden dann neu geladen."""
+    n = 0
+    for name in ("clip", "hf"):
+        for pfad in (modell_ordner() / name).glob("models--*/**/*"):
+            if ".no_exist" in pfad.parts or not pfad.is_file():  # .no_exist: absichtlich leere Merker
+                continue
+            try:
+                with open(pfad, "rb") as f:
+                    if any(f.read(64)):
+                        continue
+                if pfad.is_symlink():  # Linux: Verweis auf blobs/
+                    pfad.resolve().unlink(missing_ok=True)
+                pfad.unlink(missing_ok=True)
+                log.warning("Modelldatei beschädigt, wird neu geladen: %s", pfad)
+                n += 1
+            except OSError as ex:
+                log.warning("Beschädigte Modelldatei %s nicht gelöscht: %s", pfad, ex)
+    return n
+
+
 def lade_datei(urls: list[str], ziel: Path, stopp: threading.Event | None = None) -> Path:
     """Lädt eine Datei (erste Quelle, die klappt). Ein abgebrochener Download bleibt als ``.part``
     liegen und wird beim nächsten Versuch fortgesetzt statt von vorn begonnen."""

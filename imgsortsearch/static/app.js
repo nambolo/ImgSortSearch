@@ -254,6 +254,8 @@ async function status() {
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
+      // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“
+      if ($("#ansicht-kaputt").classList.contains("aktiv")) ladeKaputt().catch(() => {});
       ladeFilter().catch(() => {}).then(() => {
         personNochDa().catch(() => {}).then(ergebnisNeu);
         // offene Karte: neue Fotos und Jahre zeigen (nach ladeFilter, von dort kommt die Jahresauswahl)
@@ -2054,12 +2056,23 @@ $("#s-anhalten").onclick = async () => {
   } catch (e) { toast(e.message, true); }
 };
 
+let protokollNr = 0, protokollTimer = null, protokollHtml = null;
 async function ladeProtokolle() {
+  const nr = ++protokollNr;
+  clearTimeout(protokollTimer);
   const r = await api("/api/protokolle");
-  $("#protokolle").innerHTML = r.protokolle.length ? r.protokolle.map((p) =>
+  if (nr !== protokollNr) return;  // inzwischen neu abgefragt
+  // Aussortieren, Retten oder Rückgängig läuft: weiterfragen, bis das Ergebnis dasteht (Sortieren meldet status())
+  if (r.protokolle.some((p) => p.aussortieren || p.zurueck_laeuft)) {
+    protokollTimer = setTimeout(() => { if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle().catch(() => {}); }, 1000);
+  }
+  const html = r.protokolle.length ? r.protokolle.map((p) =>
     `<div class="protokoll ${p.rueckgaengig ? "zurueck" : ""}"><div><b>${esc(datumText(p.zeit))}</b><br><span class="hinweis">${esc(p.beschreibung.replace(/\b1 Dateien$/, "1 Datei"))}</span></div>
-      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : S.zurueckLaeuft === p.id ? "<span class='hinweis'>Wird zurückgenommen …</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
+      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : p.zurueck_laeuft || S.zurueckLaeuft === p.id ? "<span class='hinweis'>Wird zurückgenommen …</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
     : `<div class="hinweis">Noch keine Läufe.</div>`;
+  if (html === protokollHtml) return;  // unverändert: Fokus und Klicks nicht verlieren
+  protokollHtml = html;
+  $("#protokolle").innerHTML = html;
   $$("#protokolle [data-p]").forEach((b) => b.onclick = async () => {
     // Doppelklick: sonst kam dieselbe Rückfrage zweimal hintereinander. Bei großen Läufen dauert das Nachsehen.
     if (S.zurueckFrage) return;
@@ -2191,7 +2204,7 @@ function dubSpaeter() {
 async function ladeDubletten() {
   const nr = ++D.abruf;
   let d = await api("/api/dubletten");
-  if (D.anzeigen && !d.status.laeuft && d.ergebnis) d = await api("/api/dubletten?gruppen=true");
+  if (D.anzeigen && !d.status.laeuft && !d.arbeitet && d.ergebnis) d = await api("/api/dubletten?gruppen=true");
   if (nr !== D.abruf) return;  // inzwischen neu abgefragt: diese Antwort zeigte wieder den alten Stand
   aussortierZielLaden(d);
   zeigeDublettenStatus(d);
@@ -2226,6 +2239,18 @@ function zeigeDublettenStatus(d) {
   $("#d-balken-box").hidden = !st.laeuft;
   $("#d-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
   D.sucht = st.laeuft;
+  const lief = D.fremd;
+  D.fremd = (!st.laeuft && d.arbeitet) || "";
+  if (D.arbeitet || D.fremd) {
+    // Es wird aussortiert, gerettet oder zurückgenommen, auch nach dem Neuladen der Seite oder in einem zweiten
+    // Fenster: sonst stand hier das Ergebnis von vorher mit freien Knöpfen, und nichts änderte sich mehr
+    $("#d-suchen").disabled = true;
+    $("#d-anzeigen").hidden = true;
+    dubSperren();
+    D.timer = setTimeout(() => ladeDubletten().catch(dubSpaeter), 1000);
+    return;
+  }
+  if (lief) ergebnisNeu();
   if (st.laeuft) {
     dubSperren();
     $("#d-anzeigen").hidden = true;  // erst nach der Suche wieder, dann mit dem neuen Ergebnis
@@ -2256,7 +2281,7 @@ function zeigeDublettenStatus(d) {
         + (e.anzahl === 0 ? " Neue Dubletten findet „Erneut suchen“." : " Zum Durchsehen „Ergebnis anzeigen“ klicken."))
       + (e.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     $("#d-zaehler").innerHTML = e.anzahl != null ? `
-      <div><b>${e.anzahl.toLocaleString("de")}</b>Gruppen</div>
+      <div><b>${e.anzahl.toLocaleString("de")}</b>${e.anzahl === 1 ? "Gruppe" : "Gruppen"}</div>
       <div><b>${e.exakt.toLocaleString("de")}</b>exakt gleich</div>
       <div><b>${(e.anzahl - e.exakt).toLocaleString("de")}</b>ähnlich</div>` : "";
     $("#d-anzeigen").disabled = false;
@@ -2395,7 +2420,7 @@ function zeichneDubletten() {
   const wegAlle = gr.flatMap($("#d-filter").value === "ordner" ? dubWegOrdner : dubWeg);
   const exakt = D.gruppen.filter((g) => g.art === "exakt").length;
   $("#d-zaehler").innerHTML = D.gruppen.length ? `
-    <div><b>${D.gruppen.length.toLocaleString("de")}</b>Gruppen</div>
+    <div><b>${D.gruppen.length.toLocaleString("de")}</b>${D.gruppen.length === 1 ? "Gruppe" : "Gruppen"}</div>
     <div><b>${exakt.toLocaleString("de")}</b>exakt gleich</div>
     <div><b>${(D.gruppen.length - exakt).toLocaleString("de")}</b>ähnlich</div>
     <div><b>${gbText(wegAlle.reduce((s, b) => s + b.groesse, 0))}</b>frei durch Aussortieren</div>` : "";
@@ -2425,7 +2450,7 @@ function zeichneDubletten() {
       <div class="d-kopf"><div><span class="d-art ${g.art}">${g.art === "exakt" ? "Exakt gleich" : "Ähnlich"}</span>
         <span class="hinweis">Vorschlag behalten: ${esc(g.gruende.join(", "))}</span></div>
         <div class="zeile"><span class="hinweis">${weg.length} aussortieren · ${gbText(weg.reduce((s, b) => s + b.groesse, 0))}</span>
-          <button class="knopf" data-bereinigen="${g.nr}" ${weg.length && k.size && !D.arbeitet && !D.sucht ? "" : "disabled"}>Gruppe bereinigen</button></div></div>
+          <button class="knopf" data-bereinigen="${g.nr}" ${weg.length && k.size && !D.arbeitet && !D.fremd && !D.sucht ? "" : "disabled"}>Gruppe bereinigen</button></div></div>
       <div class="d-bilder">${g.bilder.map((b) => {
         const beh = k.has(b.id);
         const px = (b.breite || 0) * (b.hoehe || 0);
@@ -2439,15 +2464,15 @@ function zeichneDubletten() {
           <div class="d-status"><span>${beh ? "✓ Behalten" : "✕ Aussortieren"}</span><button data-explorer="${b.id}" title="Im Explorer zeigen">Ordner öffnen</button></div>
         </div>`;
       }).join("")}</div></div>`;
-  }).join("") + (gr.length > zeigen.length ? `<div class="hinweis">… und ${gr.length - zeigen.length} weitere Gruppen. „Alle angezeigten bereinigen“ gilt auch für diese.</div>` : "");
+  }).join("") + (gr.length > zeigen.length ? `<div class="hinweis">… und ${anzahlText(gr.length - zeigen.length, "weitere Gruppe", "weitere Gruppen")}. „Alle angezeigten bereinigen“ gilt auch dafür.</div>` : "");
 }
 
 // während des Aussortierens (dauert bei vielen Dateien oder auf ein anderes Laufwerk): Knöpfe sperren
 // Ebenso während einer neuen Suche: der Server lehnt es dann ab, und danach gelten andere Gruppen.
 function dubSperren() {
-  if (!D.arbeitet && !D.sucht) return;
+  if (!D.arbeitet && !D.fremd && !D.sucht) return;
   $$("#d-alle, #d-ordner-bereinigen, #d-gruppen [data-bereinigen]").forEach((b) => b.disabled = true);
-  if (D.arbeitet) $("#d-meldung").textContent = "Dateien werden aussortiert …";
+  if (D.arbeitet || D.fremd) $("#d-meldung").textContent = D.fremd || "Dateien werden aussortiert …";
 }
 
 $("#d-filter").onchange = zeichneDubletten;
@@ -2485,6 +2510,10 @@ $("#d-gruppen").addEventListener("click", (ev) => {
   if (!kachel) return;
   const g = D.gruppen.find((x) => x.nr === +kachel.closest(".d-gruppe").dataset.nr);
   const k = D.wahl.get(g.nr), id = +kachel.dataset.id;
+  // Doppelklick: groß ansehen. Nicht über „dblclick“: der erste Klick zeichnet die Kacheln neu, danach meldet der
+  // Browser keinen Doppelklick mehr. Der zweite Klick stellt zugleich die Auswahl von vorher wieder her.
+  if (ev.detail === 2 && D.klick === id) vollbildZeigen(`/api/ansicht/${id}?kante=3000`);
+  D.klick = id;
   if (k.has(id)) {
     if (k.size === 1) { if (ev.detail < 2) toast("Mindestens ein Bild der Gruppe bleibt erhalten."); return; }
     k.delete(id);
@@ -2499,11 +2528,6 @@ $("#d-gruppen").addEventListener("keydown", (ev) => {
   const id = ev.target.dataset.id, nr = ev.target.closest(".d-gruppe").dataset.nr;
   ev.target.click();
   $(`#d-gruppen [data-nr="${nr}"] .d-bild[data-id="${id}"]`)?.focus({ preventScroll: true });  // neu gezeichnet
-});
-$("#d-gruppen").addEventListener("dblclick", (ev) => {
-  const kachel = ev.target.closest(".d-bild");
-  if (!kachel) return;
-  vollbildZeigen(`/api/ansicht/${kachel.dataset.id}?kante=3000`);
 });
 
 // teil: nur die Kopien in gewählten Ordnern aussortieren. Bleiben in einer Gruppe danach noch mehrere
@@ -2610,6 +2634,16 @@ function zeigeKaputtStatus(d) {
   $("#k-starten").disabled = !!KD.haelt;
   $("#k-balken-box").hidden = !st.laeuft;
   $("#k-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
+  const lief = KD.fremd;
+  KD.fremd = (!st.laeuft && d.arbeitet) || "";
+  if (KD.arbeitet || KD.fremd) {  // siehe zeigeDublettenStatus
+    $("#k-starten").disabled = true;
+    $("#k-meldung").textContent = KD.arbeitet || KD.fremd;
+    kaputtAuswahlZeigen();
+    KD.timer = setTimeout(() => ladeKaputt().catch(kaputtSpaeter), 1000);
+    return;
+  }
+  if (lief) ergebnisNeu();
   if (st.laeuft) {
     $("#k-starten").textContent = KD.haelt ? "Wird angehalten …" : "Anhalten";
     $("#k-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`
@@ -2623,7 +2657,7 @@ function zeigeKaputtStatus(d) {
   let text = st.phase === "fehler" ? st.meldung : st.phase === "angehalten" ? st.meldung : "";
   if (!text) text = !u.geprueft ? "Noch nicht geprüft." : `Zuletzt geprüft ${datumText(u.zeit)}.`
     + (offen > 0 ? ` ${anzahlText(offen, "Bild ist", "Bilder sind")} neu, geändert oder noch nicht dran.` : " Alle Bilder im Index sind geprüft.");
-  $("#k-meldung").textContent = KD.arbeitet || text;
+  $("#k-meldung").textContent = text;
   KD.dateien = d.dateien || [];
   const ids = new Set(KD.dateien.map((f) => f.id));
   KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
@@ -2688,7 +2722,7 @@ function zeichneKaputt() {
 // Haken, Rahmen und Knöpfe an die Auswahl anpassen, ohne die Liste neu zu zeichnen: sonst verlöre der Haken bei
 // jedem Klick den Tastaturfokus, und alle Vorschaubilder würden neu geladen
 function kaputtAuswahlZeigen() {
-  const liste = kaputtAngezeigt();
+  const liste = kaputtAngezeigt(), gesperrt = !!(KD.arbeitet || KD.fremd);
   $$("#k-liste .k-zeile").forEach((z) => {
     const an = KD.wahl.has(+z.dataset.id);
     z.classList.toggle("gewaehlt", an);
@@ -2698,11 +2732,11 @@ function kaputtAuswahlZeigen() {
   const n = [...KD.wahl].filter((i) => sichtbar.has(i)).length;
   $("#k-alle-wahl").checked = liste.length > 0 && n === liste.length;
   $("#k-wahl-info").textContent = n ? `${n.toLocaleString("de")} gewählt` : "Nichts gewählt";
-  ["#k-ok", "#k-aussortieren"].forEach((s) => $(s).disabled = !n || !!KD.arbeitet);
+  ["#k-ok", "#k-aussortieren"].forEach((s) => $(s).disabled = !n || gesperrt);
   // Retten geht nur bei Dateien, von denen noch etwas lesbar ist
   const rettbar = kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))).length;
-  $("#k-retten").disabled = !rettbar || !!KD.arbeitet;
-  $$("#k-liste [data-retten]").forEach((b) => b.disabled = !!KD.arbeitet);
+  $("#k-retten").disabled = !rettbar || gesperrt;
+  $$("#k-liste [data-retten]").forEach((b) => b.disabled = gesperrt);
   const gerettet = kaputtGewaehlt().some((i) => KD.dateien.find((x) => x.id === i)?.gerettet);
   $("#k-retten").title = n && !rettbar ? (gerettet ? "Die gewählten Dateien sind schon gerettet oder nicht mehr lesbar"
     : "Von den gewählten Dateien ist nichts mehr lesbar") : "";
