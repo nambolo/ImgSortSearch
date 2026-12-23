@@ -561,13 +561,15 @@ def _bilder_von(db: Datenbank, person_ids) -> list[int]:
 
 
 def personen_liste(db: Datenbank, min_anzahl: int = 2) -> list[dict]:
+    """Personen ab ``min_anzahl`` Bildern, dazu alle benannten und alle mit von Hand bestätigten Gesichtern: die
+    fasst das Neugruppieren nicht an, ohne Namen wären sie sonst nirgends mehr zu sehen."""
     zeilen = db.abfrage("""
         SELECT p.id, p.name, COUNT(DISTINCT g.bild_id) AS bilder,
                (SELECT g2.id FROM gesichter g2 WHERE g2.person_id = p.id AND g2.ignoriert = 0
                 ORDER BY g2.person_fest DESC, COALESCE(g2.qualitaet, 0) DESC, g2.score DESC, g2.w DESC LIMIT 1)
                AS titel_gesicht
         FROM personen p JOIN gesichter g ON g.person_id = p.id AND g.ignoriert = 0
-        GROUP BY p.id HAVING bilder >= ? OR p.name IS NOT NULL
+        GROUP BY p.id HAVING bilder >= ? OR p.name IS NOT NULL OR MAX(g.person_fest) = 1
         ORDER BY (p.name IS NULL), p.name COLLATE NOCASE, bilder DESC""", (min_anzahl,))
     # SQLite stellt Umlaute hinter z: "Özlem" gehört zu O, nicht ans Ende
     return sorted((dict(z) for z in zeilen), key=lambda p: (p["name"] is None, normalisiere(p["name"] or "")))
