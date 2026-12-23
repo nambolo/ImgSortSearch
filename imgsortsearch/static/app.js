@@ -250,14 +250,16 @@ async function status() {
       ladeProtokolle();
       // umbenannt oder verschoben: Suchergebnis und Detailansicht zeigten sonst weiter die alten Namen und Pfade
       if (e.pfade_geaendert) ergebnisNeu();
+      if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
     if (S.indexLief && !i.laeuft) {
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
-      // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“
-      if ($("#ansicht-kaputt").classList.contains("aktiv")) ladeKaputt().catch(() => {});
+      // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“.
+      // Gelöschte Bilder sind aus den Dublettengruppen gefallen
+      aussortierAnsichtNeu();
       ladeFilter().catch(() => {}).then(() => {
         personNochDa().catch(() => {}).then(ergebnisNeu);
         // offene Karte: neue Fotos und Jahre zeigen (nach ladeFilter, von dort kommt die Jahresauswahl)
@@ -1998,6 +2000,12 @@ function sortierVorschauPruefen() {
   if (sortierVorschauStand === null) return;
   $("#s-ergebnis-titel").textContent = sortierStand() === sortierVorschauStand ? "Vorschau" : "Vorschau (Einstellungen seitdem geändert)";
 }
+// Bilder der gezeigten Vorschau wurden inzwischen aussortiert
+function sortierVorschauVeraltet(anzahl) {
+  if (!anzahl || sortierVorschauStand === null) return;
+  sortierVorschauStand = null;
+  $("#s-ergebnis-titel").textContent = "Vorschau (seitdem wurden Bilder aussortiert)";
+}
 // capture: „Wählen …“ löst ein input-Ereignis aus, das nicht nach oben steigt
 ["input", "change"].forEach((art) => $("#ansicht-sortieren").addEventListener(art, sortierVorschauPruefen, true));
 
@@ -2178,6 +2186,13 @@ async function trefferAuffrischen() {
   if (await ladeFilter().catch(() => false)) filterGeaendert(); else ergebnisNeu();
 }
 
+// Indexlauf oder Sortieren fertig, während Dubletten oder Kaputte Dateien offen sind: Liste mit neuen Pfaden holen.
+// Mit den alten Ordnern traf „Gewählte Ordner bereinigen“ nur noch einen Teil der angekündigten Dateien
+function aussortierAnsichtNeu() {
+  if ($("#ansicht-dubletten").classList.contains("aktiv")) ladeDubletten().catch(() => {});
+  if ($("#ansicht-kaputt").classList.contains("aktiv")) ladeKaputt().catch(() => {});
+}
+
 // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
 // Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
 function ergebnisOhne(ids) {
@@ -2324,6 +2339,7 @@ function zeigeDublettenStatus(d) {
       + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "")
       + (d.ergebnis.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     D.gruppen = d.ergebnis.gruppen;
+    D.zurueckgelegt = !!d.ergebnis.zurueckgelegt;
     // Auswahl merken, solange die Gruppe noch da ist. Ein neues Suchergebnis vergibt die Nummern neu: dann von
     // vorn. Erst hier leeren, nicht beim Start der Suche: bis dahin sind die alten Gruppen noch bedienbar.
     if (D.stand !== d.ergebnis.zeit) { D.wahl = new Map(); D.stand = d.ergebnis.zeit; }
@@ -2458,7 +2474,7 @@ function zeichneDubletten() {
   dubSperren();
   if (!D.gruppen.length) {
     // nach dem Bereinigen der letzten Gruppe hieß es, es seien keine gefunden worden
-    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${D.hatte === D.stand ? "Alle Gruppen sind erledigt. Neue Dubletten findet „Erneut suchen“." : "Keine Dubletten gefunden."}</div>`;
+    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${D.zurueckgelegt ? "Keine Gruppen mehr in der Liste. Die zurückgelegten Dateien findet „Erneut suchen“." : D.hatte === D.stand ? "Alle Gruppen sind erledigt. Neue Dubletten findet „Erneut suchen“." : "Keine Dubletten gefunden."}</div>`;
     return;
   }
   if (!gr.length) {
@@ -2588,15 +2604,16 @@ async function dubBereinigen(gruppen, teil = false) {
     const m = r.erledigt.length;
     if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
     else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
-    await ladeDubletten();
+    await ladeDubletten();  // vor der Mitteilung: dahinter stand sonst weiter „Dateien werden aussortiert …“
     if ($("#d-filter").value === "ordner" && !D.ordnerWeg.size) {
       // die gewählten Ordner sind jetzt sauber: sonst bliebe nur „Keine Gruppen in gewählten Ordnern“ stehen
       $("#d-filter").value = "";
       zeichneDubletten();
     }
     ergebnisOhne(r.erledigt);
+    sortierVorschauVeraltet(m);
     status();
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
   } catch (e) {
     D.arbeitet = false;
     toast(e.message, true);
@@ -2690,7 +2707,7 @@ function zeigeKaputtStatus(d) {
   KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
   const kaputt = KD.dateien.filter((f) => f.schwere === "kaputt").length;
   $("#k-zaehler").innerHTML = u.geprueft ? `
-    <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.gruendlich < u.geprueft ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
+    <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.nur_schnell ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
     <div><b>${kaputt.toLocaleString("de")}</b>kaputt</div>
     <div><b>${(KD.dateien.length - kaputt).toLocaleString("de")}</b>beschädigt</div>
     ${u.uebersprungen ? `<div title="Nur in der Cloud oder gesperrt, beim nächsten Lauf wieder dran"><b>${u.uebersprungen.toLocaleString("de")}</b>nicht prüfbar</div>` : ""}` : "";
@@ -2848,14 +2865,15 @@ $("#k-aussortieren").onclick = async () => {
     kaputtArbeitet("");
     const m = r.erledigt.length;
     const heil = r.in_ordnung || 0;  // seit der Prüfung ersetzt oder repariert
-    if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`
-      + (heil ? `. ${heil.toLocaleString("de")} ${heil === 1 ? "ist inzwischen in Ordnung und bleibt" : "sind inzwischen in Ordnung und bleiben"} liegen.` : ""));
-    else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
+    const heilText = heil ? ` ${heil.toLocaleString("de")} ${heil === 1 ? "ist inzwischen in Ordnung und bleibt" : "sind inzwischen in Ordnung und bleiben"} liegen.` : "";
+    if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})${heil ? "." : ""}${heilText}`);
+    else if (r.fehlen) toast(`${anzahlText(r.fehlen, "Datei gibt", "Dateien gibt")} es nicht mehr, aus der Liste genommen.${heilText}`);
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
     ergebnisOhne(r.erledigt);
+    sortierVorschauVeraltet(m);
     status();
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
   } catch (e) {
     kaputtArbeitet("");
     toast(e.message, true);
@@ -2874,7 +2892,7 @@ $("#k-starten").onclick = async (ev) => {
     } else if (!anhalten) {
       const alles = $("#k-alles").checked, modus = $("input[name=k-modus]:checked").value;
       const u = d.ueberblick;
-      if (!alles && u.gesamt && !u.uebersprungen && (modus === "schnell" ? u.geprueft : u.gruendlich) >= u.gesamt) {
+      if (!alles && u.gesamt && !u.uebersprungen && u.geprueft >= u.gesamt && (modus === "schnell" || !u.nur_schnell)) {
         toast("Alle Bilder sind schon geprüft und unverändert. Zum Wiederholen „Alles neu prüfen“ einschalten.");
         return;
       }

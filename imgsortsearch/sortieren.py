@@ -64,7 +64,10 @@ def _fuellen(vorlage: str, werte: dict) -> str:
         return vorlage.format(**werte)
     except (KeyError, IndexError, ValueError, AttributeError, TypeError) as ex:
         erlaubt = ", ".join("{" + k + "}" for k in werte)
-        raise ValueError(f"Ungültige Vorlage '{vorlage}' ({ex}). Erlaubt: {erlaubt}") from None
+        # nicht die englische Meldung von Python zeigen („expected '}' before end of string“)
+        grund = (f"{{{ex.args[0]}}} gibt es nicht" if isinstance(ex, KeyError) and ex.args
+                 else "bitte Klammern und Datumsangabe prüfen")
+        raise ValueError(f"Ungültige Vorlage '{vorlage}': {grund}. Erlaubt: {erlaubt}") from None
 
 
 def _schon_benannt(stamm: str, vorlage: str, werte: dict) -> bool:
