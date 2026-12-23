@@ -118,7 +118,7 @@ def format_erkennen(kopf: bytes) -> str | None:
         return "bmp"
     if kopf[4:8] == b"ftyp":
         return "isobmff"  # HEIC, AVIF, CR3
-    if kopf[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+", b"IIRO", b"IIRS", b"IIU\0") or kopf[:15] == b"FUJIFILMCCD-RAW":
+    if kopf[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+", b"IIRO", b"IIRS", b"MMOR", b"IIU\0") or kopf[:15] == b"FUJIFILMCCD-RAW":
         return "tiff"     # TIFF und die meisten RAW-Formate
     return None
 
@@ -138,7 +138,8 @@ def jpeg_aufbau(d: bytes) -> dict:
     Liefert ``ende`` (Position hinter dem EOI-Marker oder None, wenn er fehlt), ``progressiv``,
     ``stoerung`` (Position eines ungültigen Markers in den Bilddaten) und ``luecken``
     (Nullbyte-Blöcke in den Bilddaten als (start, ende))."""
-    erg = {"ende": None, "progressiv": False, "stoerung": None, "luecken": [], "sos": None}
+    erg = {"ende": None, "progressiv": False, "stoerung": None, "luecken": [], "sos": None,
+           "kanaele": 0, "gelesen": 0}  # Farbkanäle laut Kopf und in den bisherigen Scans
     n = len(d)
     pos = 2
     while pos < n:
@@ -170,6 +171,10 @@ def jpeg_aufbau(d: bytes) -> dict:
             return erg  # Abschnitt reicht über das Dateiende
         if m == 0xC2 or m == 0xC6 or m == 0xCA or m == 0xCE:
             erg["progressiv"] = True
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC) and laenge >= 8:
+            erg["kanaele"] = d[pos + 7]
+        if m == 0xDA and laenge >= 3:
+            erg["gelesen"] += d[pos + 2]
         pos += laenge
         if m == 0xDA:
             if erg["sos"] is None:
@@ -201,7 +206,8 @@ def _scan(d: bytes, pos: int, erg: dict) -> int | None:
             pos = i + 2
             continue
         _luecken(d, start, i, erg)
-        if not _marker_passt(d, i, erg["progressiv"]) and erg["stoerung"] is None:
+        # Auch ein einfaches JPEG kann mehrere Scans haben, je Farbkanal einen (manche Scanner, jpegtran)
+        if not _marker_passt(d, i, erg["progressiv"] or erg["gelesen"] < erg["kanaele"]) and erg["stoerung"] is None:
             erg["stoerung"] = i
             # weiter nach dem nächsten gültigen Marker suchen, damit EOI gefunden wird
             pos = i + 2
@@ -210,14 +216,14 @@ def _scan(d: bytes, pos: int, erg: dict) -> int | None:
         return i
 
 
-def _marker_passt(d: bytes, i: int, progressiv: bool) -> bool:
+def _marker_passt(d: bytes, i: int, mehrere: bool) -> bool:
     """Darf an dieser Stelle in den Bilddaten ein Marker stehen? Ein Bild mit einem einzigen Scan endet
-    mit EOI; ein progressives hat zwischen den Scans Tabellen und weitere Scans, deren Länge genau bis
+    mit EOI; eines mit weiteren Scans (``mehrere``, z. B. progressiv) hat zwischen den Scans Tabellen und weitere Scans, deren Länge genau bis
     zum nächsten Marker reicht."""
     m = d[i + 1]
     if m in (0xD9, 0xDC):
         return True
-    if not progressiv or m not in GUELTIG_ZWISCHEN_SCANS:
+    if not mehrere or m not in GUELTIG_ZWISCHEN_SCANS:
         return False
     if m == 0xDA:  # nächster Scan: Kopf mit 1 bis 4 Farbkanälen, danach folgen gleich die Bilddaten
         return i + 5 < len(d) and 1 <= d[i + 4] <= 4 and int.from_bytes(d[i + 2:i + 4], "big") == 6 + 2 * d[i + 4]
@@ -493,6 +499,35 @@ def _freier_name(ordner: Path, stamm: str, endung: str) -> Path:
     return p
 
 
+def _mit_aufnahmedaten(vorschau: bytes, original: bytes) -> bytes:
+    """Drehung, Aufnahmezeit und Kamera des Originals in die eingebettete Vorschau übernehmen. Sie hat selbst meist
+    keine EXIF-Daten: Hochformat-Fotos lagen als gerettete Vorschau auf der Seite, und das Datum fehlte."""
+    try:
+        with Image.open(io.BytesIO(vorschau)) as t:
+            if t.getexif():
+                return vorschau
+        with Image.open(io.BytesIO(original)) as o:  # liest nur den Dateikopf
+            alt = o.getexif()
+        neu = Image.Exif()
+        for tag in (0x010F, 0x0110, 0x0112, 0x0132):  # Hersteller, Modell, Drehung, Änderungszeit
+            if tag in alt:
+                neu[tag] = alt[tag]
+        zeiten = {k: v for k, v in alt.get_ifd(0x8769).items() if k in (0x9003, 0x9004, 0x9010, 0x9011)}
+        if zeiten:
+            neu[0x8769] = zeiten
+        if not len(neu):
+            return vorschau
+        daten = neu.tobytes()
+        if not daten.startswith(b"Exif\0\0"):
+            daten = b"Exif\0\0" + daten
+        fertig = vorschau[:2] + b"\xff\xe1" + (len(daten) + 2).to_bytes(2, "big") + daten + vorschau[2:]
+        with Image.open(io.BytesIO(fertig)) as t:
+            t.load()
+        return fertig
+    except Exception:  # EXIF selbst kaputt: Vorschau unverändert retten
+        return vorschau
+
+
 def retten(pfad: Path) -> dict:
     """Speichert den lesbaren Teil eines kaputten Bildes als neue Datei neben dem Original
     (``name_repariert.jpg`` bzw. ``name_vorschau.jpg``). Das Original wird nur gelesen.
@@ -511,7 +546,7 @@ def retten(pfad: Path) -> dict:
             vorschau = eingebettete_vorschau(d)
             if vorschau:
                 ziel = _freier_name(pfad.parent, f"{pfad.stem}_vorschau", ".jpg")
-                _neu_schreiben(ziel, vorschau)
+                _neu_schreiben(ziel, _mit_aufnahmedaten(vorschau, d))
                 _zeit_uebernehmen(pfad, ziel)
                 with Image.open(io.BytesIO(vorschau)) as t:
                     return {"ziel": str(ziel), "art": "vorschau", "breite": t.width, "hoehe": t.height}
@@ -530,7 +565,7 @@ def retten(pfad: Path) -> dict:
         raise ValueError("Nichts Lesbares mehr in der Datei.")
     exif = img.info.get("exif")
     icc = img.info.get("icc_profile")
-    if img.mode not in ("1", "L", "LA", "P", "PA", "RGB", "RGBA", "RGBX", "I", "I;16", "I;16B"):
+    if img.mode not in ("1", "L", "LA", "P", "PA", "RGB", "RGBA", "I", "I;16", "I;16B"):
         img = img.convert("RGB")  # z. B. CMYK, Lab: PNG kennt das nicht ...
         icc = None                # ... und das alte Farbprofil passt nicht mehr zu RGB
     if fmt in ("jpeg", "isobmff"):

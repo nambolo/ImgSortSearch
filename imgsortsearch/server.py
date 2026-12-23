@@ -724,6 +724,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                       (st.st_size, st.st_mtime, info.datum.isoformat(sep=" ") if info.datum else None,
                        info.datum_quelle, info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                        ", ".join(info.schlagwoerter), bild_id))
+            _pruefsumme_vergessen(v, [bild_id])
         z.db.suchtext_aktualisieren_viele([bild_id])
         # Ortsname zu geänderten GPS-Daten und Einordnung nach dem neuen Datum (Arbeitszeit) gleich
         # nachführen: sonst stimmten Karte, Ortsfilter und Kategorie erst nach dem nächsten Indexlauf
@@ -1236,6 +1237,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 raise HTTPException(409, "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten, "
                                          "dann sortieren.")
             _nicht_bei_dublettensuche()
+            _nicht_bei_dateipruefung()
             s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
             _sortier_ziel_pruefen(s)
             # schon hier setzen: sonst sieht die Oberfläche kurz "läuft nicht" und zeigt ein altes Ergebnis
@@ -1250,9 +1252,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise
         z.sortier_status.update(gesamt=len(auftraege))
         beschreibung = _lauf_text(s)
-        prot_id = []
+        prot_id, prot_datei = [], []
 
         def angelegt(datei):
+            prot_datei.append(datei)
             # gleich eintragen: auch ein abgebrochener Lauf (Fenster zu) lässt sich rückgängig machen
             with z.db.verbindung() as v:
                 c = v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
@@ -1281,6 +1284,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 log.exception("Sortieren fehlgeschlagen")
                 st["ergebnis"] = {"fehler": [str(ex)], "pfade_geaendert": bool(z.pfad_umzug)}
             finally:
+                try:
+                    if prot_id and not Path(prot_datei[0]).exists():  # nichts geändert, kein Protokoll
+                        with z.db.verbindung() as v:
+                            v.execute("DELETE FROM protokolle WHERE id=?", (prot_id[0],))
+                except Exception:
+                    log.exception("Lauf ohne Änderungen nicht ausgetragen")
                 try:
                     _dubletten_umziehen()
                 except Exception:
@@ -1316,11 +1325,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _pfade_aktualisieren(aenderungen):
         """(bild_id, alter Pfad, neuer Pfad). Das Bild wird über den alten Pfad gefunden, nicht über die
         Nummer: nach einem Zurücksetzen des Index gehört die Nummer womöglich einem anderen Bild."""
-        geaendert, veraltet = [], []
+        geaendert, veraltet, neuer_inhalt = [], [], []
         if not aenderungen:
             return
         with z.db.verbindung() as v:
             for _bild_id, alt, pfad in aenderungen:
+                if pfad == alt:  # vor stat(): beim Rückgängig ist die Datei hier oft schon weitergewandert
+                    r = v.execute("SELECT id FROM bilder WHERE pfad=?", (alt,)).fetchone()
+                    if r:
+                        neuer_inhalt.append(r[0])
                 try:
                     st = Path(pfad).stat()
                 except OSError:  # Datei inzwischen weg: der nächste Indexlauf räumt auf
@@ -1345,9 +1358,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 geaendert.append(r[0])
                 if pfad != alt:
                     z.pfad_umzug.append((r[0], alt, pfad))
+            _pruefsumme_vergessen(v, neuer_inhalt)
         if veraltet:
             bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
+
+    def _pruefsumme_vergessen(v, ids: list[int]) -> None:
+        """Metadaten in der Datei geändert: oft bleiben Größe und Zeit dabei gleich (exiftool -P, gleich langer Text).
+        Die Dublettensuche nahm dann die alte Prüfsumme und meldete zwei verschiedene Dateien als exakt gleich."""
+        if ids and v.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dubletten_cache'").fetchone():
+            v.executemany("UPDATE dubletten_cache SET sha1=NULL WHERE bild_id=?", [(i,) for i in ids])
 
     # ------------------------------------------------------------ Index zurücksetzen
 
@@ -1407,6 +1427,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 raise HTTPException(409, "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten, "
                                          "dann rückgängig machen.")
             _nicht_bei_dublettensuche()
+            _nicht_bei_dateipruefung()
             return _rueckgaengig(pid, True)
         finally:
             z.aussortieren_lock.release()
@@ -1415,19 +1436,23 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = z.db.eins("SELECT * FROM protokolle WHERE id=?", (pid,))
         if not r:
             raise HTTPException(404)
+        if r["rueckgaengig"]:  # z. B. in einem zweiten Fenster: nicht noch einmal, sonst träfe es spätere Läufe
+            raise HTTPException(400, "Dieser Lauf ist schon rückgängig gemacht.")
         if echt:
             dubletten_auffrischen()  # vor dem Zurücklegen, siehe sortieren_start
+        spaetere = z.db.abfrage("SELECT * FROM protokolle WHERE id>? AND COALESCE(rueckgaengig,0)=0 "
+                                "ORDER BY id DESC", (pid,))
         try:
-            erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt, abbrechen=z.beenden.is_set)
+            erg = sortieren.rueckgaengig(Path(r["datei"]), echt=echt, abbrechen=z.beenden.is_set,
+                                         spaetere=[Path(x["datei"]) for x in spaetere])
         except FileNotFoundError as ex:
             raise HTTPException(404, str(ex))
         # Ein späterer Lauf hat Dateien dieses Laufs weiterverschoben oder verändert: erst der muss zurück.
         # Ohne den Hinweis galt dieser Lauf als rückgängig gemacht, obwohl nichts zurückkam, und der Knopf war weg.
-        offen = erg.pop("uebersprungen")
-        if offen:
-            for spaeter in z.db.abfrage("SELECT * FROM protokolle WHERE id>? AND COALESCE(rueckgaengig,0)=0 "
-                                        "ORDER BY id DESC", (pid,)):
-                n = sortieren.haengt_an(Path(spaeter["datei"]), offen)
+        offen, geaendert = erg.pop("uebersprungen"), erg.pop("spaeter")
+        if offen or geaendert:
+            for spaeter in spaetere:
+                n = geaendert.get(Path(spaeter["datei"]), 0) + sortieren.haengt_an(Path(spaeter["datei"]), offen)
                 if n:
                     erg["fehlgeschlagen"] += n
                     erg["probleme"].insert(0, f"Fehler bei {_dateien(n)}: Der spätere Lauf „{spaeter['beschreibung']}“ vom "
@@ -1573,6 +1598,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if z.dubletten.status["laeuft"]:
             raise HTTPException(409, "Die Dublettensuche läuft noch.")
         _nicht_beim_sortieren()
+        _nicht_bei_dateipruefung()
         dubletten_auffrischen()
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
         if "quarantaene" in neu:
@@ -1805,6 +1831,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if z.dubletten.status["laeuft"]:
             raise HTTPException(409, "Die Dublettensuche läuft noch. Bitte warten oder sie anhalten.")
 
+    def _nicht_bei_dateipruefung():
+        # verschobene Dateien fände die Prüfung nicht mehr und hielte sie für gelöscht; unter Windows ließe sich eine
+        # Datei, die sie gerade liest, auch nicht verschieben
+        if z.pruefung.status["laeuft"]:
+            raise HTTPException(409, "Die Prüfung auf kaputte Dateien läuft noch. Bitte warten oder sie anhalten "
+                                     "(sie macht später an derselben Stelle weiter).")
+
     def _quarantaene_wert(q) -> str:
         """Den Standardordner nicht mit vollem Pfad speichern (die Oberfläche schickt ihn so): nach dem
         Verschieben des Programmordners landete Aussortiertes sonst weiter am alten Ort."""
@@ -1842,6 +1875,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         modus = daten.get("modus", "gruendlich")
         if modus not in ("schnell", "gruendlich"):
             raise HTTPException(400, "Unbekannte Prüfart")
+        if z.dateien_sperre():  # Dateien wandern gerade, siehe _nicht_bei_dateipruefung
+            raise HTTPException(409, z.dateien_sperre())
         z.pruef_stop.clear()
         z.pruefung.status.update(laeuft=True, phase="start", fertig=0, gesamt=0, gefunden=0, modus=modus,
                                  meldung="Wird gestartet ...")
