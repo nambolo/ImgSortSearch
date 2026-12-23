@@ -82,7 +82,7 @@ class Sicherung:
                 con.execute("CREATE TABLE gesicht_abgelehnt AS SELECT * FROM q.gesicht_abgelehnt")
                 con.execute("CREATE TABLE protokolle AS SELECT * FROM q.protokolle")
                 con.execute("CREATE TABLE meta AS SELECT * FROM q.meta WHERE schluessel IN "
-                            "('daten_ordner', 'nummer_personen', 'nummer_gesichter')")
+                            "('daten_ordner', 'nummer_personen', 'nummer_gesichter', 'nummer_bilder')")
                 if con.execute("SELECT 1 FROM q.sqlite_master WHERE name='dateipruefung'").fetchone():
                     con.execute("CREATE TABLE dateipruefung AS SELECT * FROM q.dateipruefung WHERE befund='ok_manuell'")
                 else:

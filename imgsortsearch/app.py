@@ -152,8 +152,12 @@ def _zeigen_oder_uebernehmen(warten: float = 75.0):
         sperre = _instanz_sperren()
         if sperre is not None:
             return sperre
+        if _gemerkter_port() == FEHLER_OFFEN:  # sonst hieß es nach langem Warten, das Fenster öffne sich von selbst
+            fehler_melden("ImgSortSearch konnte vorhin nicht starten, und die Meldung dazu ist noch offen (womöglich hinter "
+                          "anderen Fenstern).\n\nBitte dort nachlesen, die Meldung schließen und dann erneut starten.")
+            return None
         if time.monotonic() > ende:
-            if _startet_noch():
+            if _gemerkter_port() == 0:
                 # z. B. Umbau eines großen Index nach einem Update: hier ja nicht zum Task-Manager raten
                 logging.getLogger(__name__).warning("Das andere ImgSortSearch startet noch")
                 fehler_melden("ImgSortSearch startet gerade noch. Nach einem Update kann das bei vielen Bildern einige "
@@ -185,6 +189,8 @@ def starten() -> int:
         return main()
     except Exception as ex:
         logging.getLogger(__name__).exception("Start fehlgeschlagen")
+        if _gemerkter_port() == 0:  # sonst gehört die Datei einem anderen, laufenden Programm
+            _instanz_merken(FEHLER_OFFEN)
         fehler_melden(f"ImgSortSearch konnte nicht starten:\n{type(ex).__name__}: {ex}\n\n{_abhilfe(ex)}")
         return 1
 
@@ -235,11 +241,14 @@ def _instanz_sperren():
     return f
 
 
-def _startet_noch() -> bool:
+FEHLER_OFFEN = -1  # statt des Ports: der Start ist gescheitert, die Meldung dazu steht noch auf dem Bildschirm
+
+
+def _gemerkter_port() -> int | None:
     try:
-        return json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"] == 0
+        return json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"]
     except (OSError, ValueError, KeyError, TypeError):
-        return False
+        return None
 
 
 def _instanz_merken(port: int) -> None:
@@ -257,7 +266,7 @@ def _vorhandenes_zeigen(warten: float = 20.0) -> bool:
     while True:
         try:
             port = int(json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"])
-            if not port:
+            if port <= 0:
                 raise ConnectionError("startet noch")
             url = f"http://127.0.0.1:{port}/"
             anfrage = urllib.request.Request(url + "api/fenster/vorholen", data=b"", method="POST",
