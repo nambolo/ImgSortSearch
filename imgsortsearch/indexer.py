@@ -798,18 +798,25 @@ class Indexer:
     def _zielordner_durchsuchen(self, bekannt: dict, erreichbar: list[str], gefunden: list, unlesbar: list) -> list[str]:
         """In einen Zielordner außerhalb der Bilder-Ordner einsortierte Bilder stehen weiter im Index. Diesen Ordner sah
         sich kein Lauf an: dort im Explorer gelöschte Bilder blieben für immer in der Suche, verschobene waren nicht mehr
-        zu öffnen, geänderte wurden nie neu eingelesen. Liefert [Zielordner], wenn er durchsucht wurde."""
-        ziel = str((self.e.get("sortieren") or {}).get("ziel") or "").strip()
-        if not ziel or not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
-            return []
-        ziel = str(Path(ziel))
-        if ziel in erreichbar or _unter(ziel, erreichbar) or not any(
-                _unter(p, [ziel]) and not _unter(p, self._quellen_stand) for p in bekannt):
-            return []
+        zu öffnen, geänderte wurden nie neu eingelesen. Dasselbe gilt für Zielordner von früher, nachdem ein anderer
+        gewählt wurde. Liefert die durchsuchten Zielordner."""
+        ziele = [(self.e.get("sortieren") or {}).get("ziel")] + list(self.e.get("fruehere_ziele") or [])
+        ziele = list(dict.fromkeys(str(Path(z)) for z in (str(z or "").strip() for z in ziele) if z))
+        draussen = [p for p in bekannt if not _unter(p, self._quellen_stand)] if ziele else []
         schon = {os.path.normcase(str(t[0])) for t in gefunden}
-        gefunden += [t for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar)
-                     if os.path.normcase(str(t[0])) not in schon and not _unter(str(t[0]), self._quellen_stand)]
-        return [ziel]
+        durchsucht: list[str] = []
+        for ziel in ziele:
+            if not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
+                continue
+            if ziel in erreichbar or _unter(ziel, erreichbar) or not any(_unter(p, [ziel]) for p in draussen):
+                continue
+            for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar):
+                p = os.path.normcase(str(t[0]))
+                if p not in schon and not _unter(str(t[0]), self._quellen_stand):
+                    schon.add(p)  # Zielordner können ineinander liegen
+                    gefunden.append(t)
+            durchsucht.append(ziel)
+        return durchsucht
 
     def _verschobene_finden(self, bekannt: dict, weg: set[int], gefunden: list) -> set[int]:
         """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit

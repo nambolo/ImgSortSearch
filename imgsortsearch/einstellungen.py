@@ -80,6 +80,7 @@ STANDARD = {
         "beschreibung": "beste",         # beste (ausführlich, sonst kurz) | kurz | keine
         "beschreibung_ueberschreiben": False,  # fremde Beschreibungen im Bild (z. B. von Hand) ersetzen
     },
+    "fruehere_ziele": [],                # Zielordner von früher (führt das Programm selbst): dort liegen Bilder aus dem Index
     "dubletten": {
         "ziel": "quarantaene",           # quarantaene | papierkorb
         "quarantaene": "",               # leer = Ordner "dubletten-quarantaene" im Datenordner
@@ -105,6 +106,7 @@ def daten_ordner() -> Path:
 # Listen, deren Einträge das Programm ohne weitere Prüfung benutzt
 _LISTEN = {
     "quellen": lambda x: isinstance(x, str) and bool(x.strip()),
+    "fruehere_ziele": lambda x: isinstance(x, str) and bool(x.strip()),
     "themen": lambda x: isinstance(x, dict) and isinstance(x.get("name"), str) and bool(x["name"].strip()),
     "kategorien": lambda x: isinstance(x, dict) and isinstance(x.get("name"), str) and bool(x["name"].strip()),
     "regeln": lambda x: isinstance(x, dict),
@@ -151,6 +153,21 @@ def _mische(basis: dict, neu: dict, streng: bool = False, vorsatz: str = "") -> 
         elif _endlich(v):
             erg[k] = v
     return erg
+
+
+MAX_FRUEHERE_ZIELE = 30
+
+
+def _ziel_merken(werte: dict, bisher: dict) -> None:
+    """Zielordner geändert: den alten merken. Dorthin verschobene Bilder stehen weiter im Index, der Indexlauf muss den
+    Ordner also weiter ansehen."""
+    alt = str(bisher["sortieren"].get("ziel") or "").strip()
+    neu = str(werte["sortieren"].get("ziel") or "").strip()
+    # aus dem bisherigen Stand, nicht aus der Anfrage: ein zweites Fenster kennt womöglich nur eine ältere Liste
+    liste = list(bisher["fruehere_ziele"])
+    if alt != neu:
+        liste = [z for z in liste if z not in (alt, neu)] + ([alt] if alt else [])
+    werte["fruehere_ziele"] = liste[-MAX_FRUEHERE_ZIELE:]
 
 
 class Einstellungen:
@@ -226,6 +243,7 @@ class Einstellungen:
     def aktualisieren(self, neu: dict) -> dict:
         with self._lock:
             werte = _mische(self.werte, neu, streng=True)
+            _ziel_merken(werte, self.werte)
             try:
                 if self.datei.exists():
                     self._lesen(self.datei)  # eine beschädigte Datei nicht über den heilen Stand davor legen

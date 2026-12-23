@@ -1328,6 +1328,16 @@ def _bild_von(datei: str) -> str:
     return str(p.with_suffix(""))
 
 
+def _im_papierkorb(e: dict, merker: dict) -> bool:
+    """Lässt sich die Datei dieses Eintrags noch aus dem Papierkorb holen? Wurde er geleert, hielt der Lauf, der sie
+    hineingelegt hatte, frühere Läufe für immer auf: „Bitte zuerst den späteren Lauf rückgängig machen“, was nicht ging."""
+    from . import papierkorb
+    if vorhanden(e["ziel"]):
+        return False
+    # Laufwerk abgezogen: samt seinem Papierkorb, die Datei ist nicht weg
+    return not _laufwerk_da(Path(e["ziel"])) or papierkorb.noch_drin(Path(e["ziel"]), _zeitpunkt(e.get("zeit")), merker)
+
+
 def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]]:
     """Bilder dieses Laufs (siehe _bild_von), die spätere Läufe weiterverschoben haben, an deren Platz sie ein
     anderes Bild gelegt haben oder deren Tags sie nach diesem Lauf noch einmal geschrieben haben:
@@ -1357,6 +1367,7 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
         if alt and (st := _stand(Path(z))) and st != alt:
             veraendert.setdefault(tuple(st), set()).add(z)
     erg: dict[Path, set[str]] = {}
+    korb: dict = {}  # Inhalt des Papierkorbs, nur einmal gelesen
     weiter: dict[str, set[Path]] = {}  # jetziger Pfad -> Läufe, die die Datei dorthin gebracht haben
     for datei in protokolle if ziele else ():
         datei = Path(datei)
@@ -1373,7 +1384,7 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
             if op == "verschoben" and e.get("quelle") in wo:
                 wo[ziel] = wo.pop(e["quelle"])
                 weiter[ziel] = weiter.pop(e["quelle"], set()) | {datei}
-            elif op == "papierkorb" and ziel in wo and not vorhanden(ziel):
+            elif op == "papierkorb" and ziel in wo and _im_papierkorb(e, korb):
                 for lauf in weiter.get(ziel, set()) | {datei}:
                     erg.setdefault(lauf, set()).update(wo[ziel])
             if op in ("verschoben", "kopie", "sidecar") and ziel in plaetze and vorhanden(ziel):
@@ -1882,7 +1893,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
 def haengt_an(protokoll: Path, dateien: set[str]) -> int:
     """Wie viele von ``dateien`` hat der (spätere) Lauf in ``protokoll`` weiterbewegt oder verändert, und liegen
     noch so da? Dann muss erst dieser Lauf zurückgenommen werden, bevor ein früherer sie zurückholen kann."""
-    treffer = set()
+    treffer, korb = set(), {}
     try:
         zeilen = _offene_zeilen(protokoll)
     except OSError:
@@ -1896,7 +1907,7 @@ def haengt_an(protokoll: Path, dateien: set[str]) -> int:
         if op == "verschoben" and e.get("quelle") in dateien and vorhanden(e["ziel"]) \
                 and not vorhanden(e["quelle"]):
             treffer.add(e["quelle"])
-        elif op == "papierkorb" and e.get("ziel") in dateien and not vorhanden(e["ziel"]):
+        elif op == "papierkorb" and e.get("ziel") in dateien and _im_papierkorb(e, korb):
             treffer.add(e["ziel"])
         elif op in ("xmp_ergaenzt", "eingebettet") and e.get("ziel") in dateien and vorhanden(e["ziel"]) \
                 and vorhanden(e["sicherung"]):
