@@ -1750,12 +1750,41 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if geaendert:
             dubletten_merken()
 
+    def _dubletten_abgleichen():
+        """Ein Indexlauf hat gelöschte Bilder ausgetragen oder verschobene umgetragen: im Ergebnis nachführen. Sonst
+        blieben ihre Gruppen bis zum Neustart stehen, und das Bereinigen scheiterte jedes Mal wieder daran."""
+        if (not z.dubletten_ergebnis or z.dubletten.status["laeuft"] or z.indexer.status["laeuft"]
+                or z.sortier_status["laeuft"] or z.aussortieren_lock.locked()):
+            return
+        erg = z.dubletten_ergebnis
+        if not any(dubletten.seit_dem_index_anders(z.db, erg)):
+            return
+        if not z.aussortieren_lock.acquire(blocking=False):  # nur zum Ändern sperren, das Bereinigen gäbe sonst 409
+            return
+        try:
+            if z.dubletten_ergebnis is not erg or z.sortier_status["laeuft"]:
+                return
+            weg, umzug = dubletten.seit_dem_index_anders(z.db, erg)
+            for g in erg["gruppen"]:
+                for b in g["bilder"]:
+                    if b["id"] in umzug:
+                        p = Path(umzug[b["id"]])
+                        b.update(pfad=str(p), name=p.name, ordner=str(p.parent))
+            if weg:
+                _dubletten_ohne(weg)
+            else:
+                dubletten_merken()
+        finally:
+            z.aussortieren_lock.release()
+
     @app.get("/api/dubletten")
     def dubletten_lesen(gruppen: bool = False):
         """Ohne ``gruppen`` nur Status und Zahlen (schnell, auch beim Abfragen während der Suche).
         Mit ``gruppen=true`` das ganze Ergebnis; ein gespeichertes wird dabei erst geladen und geprüft."""
         if gruppen:
             dubletten_auffrischen()
+        _dubletten_abgleichen()
+        if gruppen:
             ergebnis = z.dubletten_ergebnis
         elif z.dubletten_ergebnis is not None or z.dubletten_geladen:
             ergebnis = dubletten.zusammenfassung(z.dubletten_ergebnis)
