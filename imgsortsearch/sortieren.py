@@ -13,10 +13,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape as _escape
 
 from .metadata import QUARANTAENE_KENNUNG
 
@@ -217,6 +218,12 @@ def _eigene_alte_tags(hierarchie) -> tuple[list[str], list[str]]:
     return hier, namen
 
 
+def escape(text: str) -> str:
+    """Wie xml.sax.saxutils.escape, ohne Zeichen, die in XML verboten sind (Steuerzeichen, halbe Emojis): mit einem
+    davon war die ganze XMP-Datei für Lightroom und digiKam unlesbar."""
+    return _escape(re.sub("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", " ", text))
+
+
 def xmp_sidecar(a: Auftrag, schlagwoerter: bool = True) -> str:
     bag = "".join(f"<rdf:li>{escape(t)}</rdf:li>" for t in alle_tags(a)) if schlagwoerter else ""
     hier = _hierarchie(a) if schlagwoerter else []
@@ -315,8 +322,9 @@ def _einbetten_argumente(datei: Path, a: Auftrag, sicherung: bool, schlagwoerter
         for f in beschreibung_felder(datei) if beschreibung_in is None else beschreibung_in:
             sprache = "-x-default" if andere_sprachen and f == "XMP-dc:Description" else ""
             args.append(f"-{f}{sprache}={a.beschreibung}")
-    args.append(str(datei))
-    return [" ".join(x.splitlines()) for x in args]  # eine Zeile pro Argument
+    # eine Zeile pro Argument. Nicht den Pfad: splitlines() trennt auch an Zeichen, die in Ordnernamen vorkommen
+    # (U+2028 aus kopierten Webseiten-Titeln), exiftool fand die Datei dann nicht
+    return [" ".join(x.splitlines()) for x in args] + [str(datei)]
 
 
 def _hat_aenderung(args: list[str]) -> bool:
@@ -522,6 +530,15 @@ def _begleiter(pfad: Path, ordner: dict | None = None) -> list[Path]:
 
 
 TEIL_ENDUNG = ".imgsortsearch-teil"
+MAX_PFAD = 259 if sys.platform == "win32" else 0
+
+
+def _zu_lang(ziel: Path, ex: Exception) -> str:
+    """Zusatz zur Fehlermeldung: Windows sagt bei zu langen Pfaden nur „Das System kann den Pfad nicht finden“."""
+    if not MAX_PFAD or not isinstance(ex, OSError) or len(str(ziel)) + len(TEIL_ENDUNG) <= MAX_PFAD:
+        return ""
+    return (f" (Der Zielpfad hat {len(str(ziel))} Zeichen, Windows erlaubt meist nur {MAX_PFAD}. Bitte einen kürzeren "
+            "Zielordner oder ein kürzeres Schema wählen.)")
 
 
 def _loeschen(p: Path) -> None:
@@ -946,7 +963,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         try:
                             xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
                             schreibe({"op": "sidecar", "ziel": str(xmp)})
-                        except OSError:  # Platte voll: keine halbe oder nicht protokollierte XMP-Datei
+                        except (OSError, ValueError):  # Platte voll: keine halbe oder nicht protokollierte XMP-Datei
                             xmp.unlink(missing_ok=True)
                             raise
                         neue_dateien.append(xmp)
@@ -973,8 +990,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                             except RuntimeError as ex:  # z. B. kaputte XMP: das Bild selbst ist trotzdem gut
                                 fehler.append(f"{a.pfad}: Tags nicht in die vorhandene XMP-Datei geschrieben ({ex})")
                         elif _ist_eigene_xmp(xmp):
-                            shutil.copy2(xmp, sich)
-                            xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
+                            if xmp.read_text("utf-8") != xmp_sidecar(a, schlagwoerter):
+                                shutil.copy2(xmp, sich)
+                                xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
                         else:
                             fehler.append(f"{a.pfad}: Neben dem Bild liegt schon eine XMP-Datei (z. B. von Lightroom). "
                                           "Um Tags darin zu ergänzen, wird exiftool gebraucht.")
@@ -982,7 +1000,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                             schreibe({"op": "xmp_ergaenzt", "ziel": str(xmp), "sicherung": str(sich),
                                       "stand": _stand(xmp)})
                         else:
-                            sich.unlink(missing_ok=True)
+                            if sich.exists():  # gleicher Inhalt noch einmal geschrieben: auch die Zeit wie vorher,
+                                shutil.copystat(sich, xmp)  # sonst hält Rückgängig die Datei für bearbeitet
+                                sich.unlink()
                             if neu == a.pfad:  # XMP-Datei war schon auf diesem Stand (oder ließ sich nicht ergänzen)
                                 zaehler["unveraendert"] += 1
                                 continue
@@ -1057,7 +1077,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 break
             except Exception as ex:
                 zaehler["fehler"] += 1
-                fehler.append(f"{a.pfad}: {ex}")
+                fehler.append(f"{a.pfad}: {ex}{_zu_lang(neu, ex)}")
             finally:
                 # Rückgängig löscht nur, was seitdem niemand verändert hat (z. B. in Lightroom bearbeitet).
                 # Auch nach einem Fehler: die Kopie liegt ja da, nur ohne Tags
@@ -1112,17 +1132,36 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
     """Bilder dieses Laufs (siehe _bild_von), die spätere Läufe weiterverschoben haben, an deren Platz sie ein
     anderes Bild gelegt haben oder deren Tags sie nach diesem Lauf noch einmal geschrieben haben:
     späteres Protokoll -> Bilder. Wurde ein nur verschobenes Bild später bearbeitet, zählt das nicht: es kann mit
-    der Bearbeitung zurück."""
-    ziele, beschrieben = set(), set()
+    der Bearbeitung zurück. ``protokolle``: die späteren Läufe, ältester zuerst. Bilder werden über mehrere Läufe
+    hinweg verfolgt (umbenannt, danach aussortiert): sonst sah es aus, als wäre das Bild gelöscht, und dieser Lauf
+    galt als zurückgenommen."""
+    ziele, beschrieben = set(), {}  # beschrieben: Datei -> Stand nach diesem Lauf
+    plaetze: dict[str, str] = {}  # alter Platz -> Bild: dorthin kann es nicht zurück, solange ein anderes da liegt
+    wo: dict[str, set[str]] = {}  # wo eine Datei nach den späteren Läufen liegt -> Bilder dieses Laufs
     for e in eintraege:
-        if e.get("op") in ("verschoben", "eingebettet", "xmp_ergaenzt", "sidecar") and e.get("ziel"):
+        if e.get("op") in ("verschoben", "kopie", "eingebettet", "xmp_ergaenzt", "sidecar") and e.get("ziel"):
             ziele.add(e["ziel"])
-            if e["op"] != "verschoben":
-                beschrieben.add(e["ziel"])
+            wo.setdefault(e["ziel"], set()).add(_bild_von(e["ziel"]))
+            if e["op"] == "verschoben" and e.get("quelle"):
+                plaetze[e["quelle"]] = _bild_von(e["ziel"])
+            if e["op"] == "kopie" and e.get("quelle"):  # die Kopie darf nur weg, solange das Original da ist
+                wo.setdefault(e["quelle"], set()).add(_bild_von(e["ziel"]))
+            if e["op"] not in ("verschoben", "kopie"):
+                beschrieben[e["ziel"]] = e.get("stand") or beschrieben.get(e["ziel"])
+        elif e.get("op") == "stand" and e.get("ziel") in beschrieben:
+            beschrieben[e["ziel"]] = e.get("stand")
+    # Seitdem geänderte: der spätere Lauf kennt die Datei womöglich unter einem anderen Pfad (dazwischen verschoben und
+    # schon wieder zurück), dann verrät ihn der Stand der Datei
+    veraendert: dict[tuple, set[str]] = {}
+    for z, alt in beschrieben.items():
+        if alt and (st := _stand(Path(z))) and st != alt:
+            veraendert.setdefault(tuple(st), set()).add(z)
     erg: dict[Path, set[str]] = {}
+    weiter: dict[str, set[Path]] = {}  # jetziger Pfad -> Läufe, die die Datei dorthin gebracht haben
     for datei in protokolle if ziele else ():
+        datei = Path(datei)
         try:
-            text = Path(datei).read_text("utf-8", errors="replace")
+            text = datei.read_text("utf-8", errors="replace")
         except OSError:
             continue
         for zeile in protokoll_zeilen(text):
@@ -1131,23 +1170,96 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
             except ValueError:
                 continue
             op, ziel = e.get("op"), e.get("ziel")
-            if op in ("verschoben", "kopie"):
-                treffer = {ziel, e.get("quelle") if op == "verschoben" else None} & ziele
+            if op == "verschoben" and e.get("quelle") in wo:
+                wo[ziel] = wo.pop(e["quelle"])
+                weiter[ziel] = weiter.pop(e["quelle"], set()) | {datei}
+            elif op == "papierkorb" and ziel in wo and not Path(ziel).exists():
+                for lauf in weiter.get(ziel, set()) | {datei}:
+                    erg.setdefault(lauf, set()).update(wo[ziel])
+            if op in ("verschoben", "kopie", "sidecar") and ziel in plaetze and Path(ziel).exists():
+                erg.setdefault(datei, set()).add(plaetze[ziel])
+            if op == "verschoben" and e.get("quelle") in plaetze and Path(ziel).exists():
+                # von dort hat der spätere Lauf ein anderes Bild weggeholt: es muss zuerst zurück, sonst ist sein Platz belegt
+                erg.setdefault(datei, set()).add(plaetze[e["quelle"]])
+            if op in ("verschoben", "kopie") and ziel in ziele and Path(ziel).exists():
+                erg.setdefault(datei, set()).add(_bild_von(ziel))
             elif op in ("eingebettet", "xmp_ergaenzt") and Path(e.get("sicherung") or "").is_file():
-                treffer = {ziel} & beschrieben
-            else:
+                treffer = set(veraendert.get(tuple(e.get("stand") or ()), ()))
+                if ziel in beschrieben and Path(ziel).exists():
+                    treffer.add(ziel)
+                if treffer:
+                    erg.setdefault(datei, set()).update(_bild_von(t) for t in treffer)
+    for ziel, laeufe in weiter.items():
+        if Path(ziel).exists():
+            for lauf in laeufe:
+                erg.setdefault(lauf, set()).update(wo[ziel])
+    # jedes Bild nur beim letzten Lauf, der es angefasst hat: der muss als erster zurückgenommen werden
+    gezaehlt: set[str] = set()
+    for datei in reversed([Path(p) for p in protokolle]):
+        if datei in erg:
+            erg[datei] -= gezaehlt
+            gezaehlt |= erg[datei]
+    return {datei: bilder for datei, bilder in erg.items() if bilder}
+
+
+def _fruehere_plaetze(pfad: str, frueher: dict[str, list[str | None]]) -> tuple[list[Path], bool]:
+    """Dateien an den Plätzen, von denen frühere Läufe die Datei nach ``pfad`` gebracht haben. Wurde ein früherer Lauf
+    vor diesem zurückgenommen, liegt sie wieder dort. ``frueher``: siehe _verschiebungen.
+    Zweiter Wert: die Datei hat ein früherer Lauf angelegt (XMP-Datei), beim Rückgängig verschwand sie also."""
+    da, angelegt, gesehen, offen = [], False, {pfad}, list(frueher.get(pfad, []))
+    while offen:
+        p = offen.pop()
+        if p is None:
+            angelegt = True
+        elif p not in gesehen:
+            gesehen.add(p)
+            if Path(p).is_file():
+                da.append(Path(p))
+            offen += frueher.get(p, [])
+    return da, angelegt
+
+
+def _original_gewandert(eintrag: dict, frueher: dict[str, list[str | None]]) -> bool:
+    """Original einer Kopie nicht mehr am Platz: liegt es nach dem Rückgängig eines früheren Laufs wieder an seinem
+    alten? Ohne das blieb die Kopie liegen ("Original fehlt")."""
+    da, angelegt = _fruehere_plaetze(eintrag["quelle"], frueher)
+    stand = eintrag.get("quelle_stand")
+    if not stand:  # XMP-Dateien und Filme haben keinen Eintrag dazu
+        return angelegt or bool(da)
+    # Bild: nur, wenn es nachweislich dasselbe ist
+    return any(stand == _stand(p) or _gleich(p, Path(eintrag["ziel"])) for p in da)
+
+
+def _verschiebungen(protokolle) -> dict[str, list[str | None]]:
+    """Ziel -> Quellen aller Verschiebungen; None steht für eine XMP-Datei, die der Lauf dort angelegt hat."""
+    erg: dict[str, list[str | None]] = {}
+    for datei in protokolle:
+        try:
+            text = Path(datei).read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        for zeile in protokoll_zeilen(text):
+            if '"verschoben"' not in zeile and '"sidecar"' not in zeile:
                 continue
-            if treffer and Path(ziel).exists():
-                erg.setdefault(Path(datei), set()).update(_bild_von(t) for t in treffer)
+            try:
+                e = json.loads(zeile)
+            except ValueError:
+                continue
+            if e.get("op") == "sidecar" and e.get("ziel"):
+                erg.setdefault(e["ziel"], []).append(None)
+            if e.get("op") == "verschoben" and e.get("quelle") and e.get("ziel"):
+                erg.setdefault(e["ziel"], []).append(e["quelle"])
     return erg
 
 
-def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=()) -> dict:
+def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(), fruehere=()) -> dict:
     """Lauf zurücknehmen (oder mit echt=False nur zeigen, was geschähe). ``abbrechen``: Programmende, nach der
     aktuellen Datei aufhören; der Rest zählt als nicht erledigt und lässt sich später zurückholen.
-    ``spaetere``: Protokolle späterer, noch nicht zurückgenommener Läufe. Bilder, die sie noch einmal geändert haben,
+    ``spaetere``: Protokolle späterer, noch nicht zurückgenommener Läufe, ältester zuerst. Bilder, die sie noch einmal geändert haben,
     bleiben liegen, bis der spätere Lauf zurückgenommen ist: sonst landete z. B. ein anderes Bild, das jetzt am
-    Platz des ersten liegt, unter dessen altem Namen. "spaeter" im Ergebnis: Protokoll -> Anzahl solcher Bilder."""
+    Platz des ersten liegt, unter dessen altem Namen. "spaeter" im Ergebnis: Protokoll -> Anzahl solcher Bilder.
+    ``fruehere``: Protokolle früherer Läufe. Wurden sie vor diesem zurückgenommen, liegen Bilder wieder an ihrem alten
+    Platz, siehe _fruehere_plaetze."""
     if not protokoll.exists():
         raise FileNotFoundError(f"Die Protokolldatei gibt es nicht mehr: {protokoll}")
     ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
@@ -1161,6 +1273,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     spaeter = _spaeter_geaendert(eintraege, spaetere)
     belegt = set().union(*spaeter.values())
     gemeldet = set()
+    frueher = None  # erst lesen, wenn es gebraucht wird
     korb: dict = {}  # Inhalt des Papierkorbs, nur einmal gelesen
     # neuere Protokolle nennen die Ordner, die der Lauf angelegt hat: nur die werden (leer) entfernt
     angelegt = [Path(e["ziel"]) for e in eintraege if e.get("op") == "ordner"]
@@ -1178,6 +1291,12 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     def veraendert(ziel: Path) -> bool:
         soll = staende.get(str(ziel))
         return bool(soll) and _stand(ziel) != soll
+
+    def wege() -> dict:
+        nonlocal frueher
+        if frueher is None:
+            frueher = _verschiebungen(fruehere)
+        return frueher
 
     for e in reversed(eintraege):
         op = e.get("op")
@@ -1204,12 +1323,19 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                     gemeldet.add(_bild_von(e["ziel"]))
                     probleme.append(f"Übersprungen (von einem späteren Lauf noch einmal geändert): {ziel}")
                 continue
+            if op in ("eingebettet", "xmp_ergaenzt") and e.get("stand") and not ziel.exists():
+                # Ein früherer Lauf wurde schon zurückgenommen, das Bild (mit den Tags dieses Laufs) liegt wieder am
+                # alten Platz. Ohne das behielt es die Tags, und die Sicherung blieb für immer liegen
+                ziel = next((p for p in _fruehere_plaetze(e["ziel"], wege())[0] if _stand(p) == e["stand"]), ziel)
             if op in ("kopie", "sidecar") and ziel.exists() and veraendert(ziel):
                 probleme.append(f"Übersprungen (seit dem Lauf verändert, bleibt erhalten): {ziel}")
                 uebersprungen.add(str(ziel))
                 continue
             if op == "kopie":
-                if ziel.exists() and Path(e["quelle"]).exists():  # Original muss noch da sein
+                original_da = Path(e["quelle"]).exists()
+                if ziel.exists() and not original_da:
+                    original_da = _original_gewandert(e, wege())
+                if ziel.exists() and original_da:  # Original muss noch da sein
                     schritte.append(f"Kopie löschen: {ziel}")
                     if echt:
                         _loeschen(ziel)
