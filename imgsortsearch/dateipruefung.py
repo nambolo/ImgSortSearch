@@ -471,12 +471,15 @@ def _jpeg_pruefen(d: bytes) -> dict:
     return _befund("ok")
 
 
+MIN_ANTEIL = 0.02  # so viel vom Bild muss lesbar sein, damit sich Retten lohnt
+
+
 def _jpeg_rettung(d: bytes, aufbau: dict, w: int, h: int) -> dict:
     """Was lässt sich von einem kaputten JPEG retten?"""
     try:
         img = _jpeg_lesbarer_teil(d)
         anteil = 1.0 if aufbau["progressiv"] else _anteil_erhalten(img)
-        if anteil >= 0.02:
+        if anteil >= MIN_ANTEIL:
             return {"art": "teilweise", "anteil": round(anteil, 2), "progressiv": aufbau["progressiv"],
                     "breite": w, "hoehe": h}
     except Exception:
@@ -542,7 +545,9 @@ def retten(pfad: Path) -> dict:
             img = _jpeg_lesbarer_teil(d, kante=0)
         except Exception:
             img = None
-        if img is None:
+        # Ein Bild, das fast ganz grau ist, hilft niemandem: dann die eingebettete Vorschau, wie angekündigt
+        # (siehe _jpeg_rettung)
+        if img is None or not jpeg_aufbau(d)["progressiv"] and _anteil_erhalten(img) < MIN_ANTEIL:
             vorschau = eingebettete_vorschau(d)
             if vorschau:
                 ziel = _freier_name(pfad.parent, f"{pfad.stem}_vorschau", ".jpg")
