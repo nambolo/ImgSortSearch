@@ -817,10 +817,12 @@ def ueberblick(db: Datenbank) -> dict:
                 "COALESCE(b.mtime,0))<=1 THEN 1 ELSE 0 END) AS geprueft, "
                 "SUM(CASE WHEN p.modus='gruendlich' AND p.groesse=b.groesse AND ABS(COALESCE(p.mtime,0)-"
                 "COALESCE(b.mtime,0))<=1 THEN 1 ELSE 0 END) AS gruendlich, "
+                # wie in offen(): was schon schnell als kaputt auffiel, wird gründlich nicht noch einmal geprüft
+                "SUM(CASE WHEN p.modus='schnell' AND p.befund='ok' THEN 1 ELSE 0 END) AS nur_schnell, "
                 "SUM(CASE WHEN p.befund IN ('cloud','gesperrt') THEN 1 ELSE 0 END) AS uebersprungen "
                 "FROM bilder b LEFT JOIN dateipruefung p ON p.bild_id=b.id")
     return {"gesamt": r["gesamt"] or 0, "geprueft": r["geprueft"] or 0, "gruendlich": r["gruendlich"] or 0,
-            "uebersprungen": r["uebersprungen"] or 0, "zeit": db.meta("dateipruefung_zeit")}
+            "nur_schnell": r["nur_schnell"] or 0, "uebersprungen": r["uebersprungen"] or 0, "zeit": db.meta("dateipruefung_zeit")}
 
 
 def liste(db: Datenbank) -> list[dict]:
