@@ -22,9 +22,11 @@ function welt() {
 function grundkarte(karte) {
   karte.createPane("welt").style.zIndex = 150;
   const leinwand = L.canvas({ pane: "welt" });
+  let weg = false;  // kleine Karte: beim schnellen Blättern schon wieder entfernt, bevor die Ländergrenzen da sind
+  karte.on("unload", () => { weg = true; });
   welt().then((geo) => {
     // dreimal nebeneinander: über den Pazifik oder am Rand der Weltkarte geht es wie bei den Kartenbildern weiter
-    if (geo) [0, -360, 360].forEach((versatz) => L.geoJSON(geo, { pane: "welt", renderer: leinwand, interactive: false,
+    if (geo && !weg) [0, -360, 360].forEach((versatz) => L.geoJSON(geo, { pane: "welt", renderer: leinwand, interactive: false,
       coordsToLatLng: ([lon, lat]) => L.latLng(lat, lon + versatz),
       style: { color: "#46506b", weight: 1, fillColor: "#2b3346", fillOpacity: 1 } }).addTo(karte));
   });
@@ -89,6 +91,11 @@ function sichtbareLaenge(lon, sicht) {
 }
 function kopienWechseln() {
   const sicht = K.karte.getBounds(), um = [];
+  // ebenso der Rahmen des gewählten Bereichs: sonst stand die Leiste offen, aber der Rahmen war weg
+  if (K.rechteck && !K.auswahlModus) {
+    const b = K.rechteck.getBounds(), v = sicht.intersects(b) ? 0 : 360 * Math.round((sicht.getCenter().lng - b.getCenter().lng) / 360);
+    if (v) K.rechteck.setBounds(L.latLngBounds([b.getSouth(), b.getWest() + v], [b.getNorth(), b.getEast() + v]));
+  }
   K.marker.forEach((m) => {
     const p = m.getLatLng(), lon = sichtbareLaenge(p.lng, sicht);
     if (lon !== p.lng) um.push([m, L.latLng(p.lat, lon)]);
@@ -151,11 +158,12 @@ function kartenParameter() {
   return new URLSearchParams({ kategorie: $("#k-kategorie").value, jahr: $("#k-jahr").value });
 }
 
+// Liefert false, wenn inzwischen neuer geladen wird
 async function ladePunkte(anpassen) {
   // schnell hintereinander gewechselte Filter: nur die letzte Antwort zählt
   const nr = K.ladeNr = (K.ladeNr || 0) + 1;
   const r = await api("/api/karte/punkte?" + kartenParameter());
-  if (nr !== K.ladeNr) return;
+  if (nr !== K.ladeNr) return false;
   K.punkte = r.punkte;
   K.orte = r.orte;
   K.gruppe.clearLayers();
@@ -168,6 +176,7 @@ async function ladePunkte(anpassen) {
     return m;
   });
   K.gruppe.addLayers(neu);
+  K.geladen = true;
   if (!anpassen) kopienWechseln();
   gezeigteAuffrischen();
   $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} ${r.punkte.length === 1 ? "Foto" : "Fotos"} mit Standort`
@@ -179,6 +188,7 @@ async function ladePunkte(anpassen) {
     // nicht K.gruppe.getBounds(): viele Fotos kommen nach und nach in die Gruppe, sie ist hier noch leer
     K.karte.fitBounds(L.latLngBounds(neu.map((m) => m.getLatLng())), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
   }
+  return true;
 }
 
 // Inzwischen aussortierte Fotos aus der offenen Leiste nehmen (und neue im gewählten Rechteck zeigen)
@@ -207,25 +217,32 @@ async function ladeKarte() {
   }
   setTimeout(() => K.karte.invalidateSize(), 0);  // war die Ansicht versteckt, kennt Leaflet die Größe nicht
   const online = !!(S.einst.karte && S.einst.karte.online);
-  if (online !== K.online) { K.online = online; K.kacheln.redraw(); }  // Einstellung geändert
+  if (online !== K.online) { K.online = online; K.kachelnNeu = true; }  // Einstellung geändert
+  if (K.kachelnNeu) K.kacheln.redraw();
   if (K.ziel) {
     // Sprung zu einem bestimmten Foto: Kartenfilter (z. B. anderes Jahr) würden es ausblenden
     $("#k-kategorie").value = "";
     $("#k-jahr").value = "";
     fotosSchliessen();
     if (K.auswahlModus) K.auswahlEnde();
+    K.ladeNr = (K.ladeNr || 0) + 1;  // was noch mit den alten Filtern unterwegs ist, gilt nicht mehr
   }
   const getrennt = K.getrennt;
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
   if (getrennt && !K.getrennt) fehlendeKacheln();  // Verbindung kam wieder, während eine andere Ansicht offen war
+  // Kartenbilder abgeschaltet oder gelöscht: tief hineingezoomt bliebe nur eine graue Fläche
+  if (K.kachelnNeu && !K.online && !K.ziel && K.info && !K.info.kacheln && K.karte.getZoom() > nahZoom()) K.karte.setZoom(nahZoom());
+  K.kachelnNeu = false;
   // beim ersten Mal auf die Fotos einpassen, auch wenn die Karte bis eben noch leer war (Indexlauf)
-  await ladePunkte((!K.geladen || !K.punkte.length) && !K.ziel);
-  K.geladen = true;
+  // von einem neueren Laden überholt: das springt dann auch zum Foto, hier wären die Fotos noch nicht da
+  if (!await ladePunkte((!K.geladen || !K.punkte.length) && !K.ziel)) return;
   if (K.ziel) { const z = K.ziel; K.ziel = null; springeZu(z); }
 }
 window.ladeKarte = ladeKarte;
-window.kartenbilderNeu = () => { if (K.kacheln) K.kacheln.redraw(); };
+// erst beim nächsten Öffnen der Karte neu zeichnen: versteckt lüde sie die eben gelöschten Bilder gleich wieder herunter
+window.kartenbilderNeu = () => { K.kachelnNeu = true; };
 ["#k-kategorie", "#k-jahr"].forEach((s) => $(s).addEventListener("change", () => {
+  K.ziel = null;      // noch nicht ausgeführter Sprung zu einem Foto: der neue Filter gilt
   fotosSchliessen();  // die gezeigten Fotos passen sonst nicht mehr zum Filter
   ladePunkte(true).catch((e) => toast(e.message, true));
 }));
@@ -285,7 +302,7 @@ function zeigeFotos(marker, grenzen) {
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";
   const max = 300;
   $("#k-fotos-gitter").innerHTML = marker.slice(0, max).map((m) =>
-    `<img loading="lazy" src="/api/vorschau/${m.bildId}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
+    `<img loading="lazy" tabindex="0" role="button" src="/api/vorschau/${m.bildId}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
     + (marker.length > max ? `<div class="hinweis">… und ${(marker.length - max).toLocaleString("de")} weitere. „In der Suche zeigen“ zeigt alle.</div>` : "");
   $("#k-fotos").hidden = false;
   $("#k-fotos-gitter").scrollTop = 0;  // sonst begänne die nächste Gruppe dort, wohin die vorige gescrollt war
@@ -295,6 +312,9 @@ $("#k-fotos-gitter").addEventListener("click", (e) => {
   const img = e.target.closest("img[data-id]");
   if (!img) return;
   vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000`);
+});
+$("#k-fotos-gitter").addEventListener("keydown", (e) => {  // mit der Tabulatortaste erreicht: Eingabetaste wie Klick
+  if (e.key === "Enter" && e.target.matches("img[data-id]")) { e.preventDefault(); e.target.click(); }
 });
 function fotosSchliessen() {
   $("#k-fotos").hidden = true;

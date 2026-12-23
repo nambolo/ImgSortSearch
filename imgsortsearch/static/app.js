@@ -131,6 +131,8 @@ function farbe(kat) { return S.farben[kat] || "#475069"; }
 
 /* ------------------------------------------------------------ Navigation */
 
+let grundlagenFertig;
+const grundlagenDa = new Promise((ok) => { grundlagenFertig = ok; });
 function zeige(ansicht) {
   $$("nav button").forEach((b) => b.classList.toggle("aktiv", b.dataset.ansicht === ansicht));
   $$(".ansicht").forEach((a) => a.classList.toggle("aktiv", a.id === "ansicht-" + ansicht));
@@ -142,7 +144,11 @@ function zeige(ansicht) {
     else if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   if (ansicht === "suche") S.detailVeraltet = false;
-  if (laden) Promise.resolve().then(laden).catch((e) => toast(e.message, true));
+  // gleich nach dem Start sind die Einstellungen noch unterwegs: darauf warten, sonst blieb die Karte bis zum
+  // Neuladen kaputt und das Formular der Einstellungen leer
+  if (laden) (S.einst ? Promise.resolve() : grundlagenDa).then(() => {
+    if ($("#ansicht-" + ansicht).classList.contains("aktiv")) return laden();
+  }).catch((e) => toast(e.message, true));
 }
 $$("nav button").forEach((b) => b.addEventListener("click", () => zeige(b.dataset.ansicht)));
 
@@ -248,7 +254,9 @@ async function status() {
     S.indexLief = i.laeuft;
     // Nach geänderten Einstellungen neu eingeordnet (dauert bei vielen Bildern): Kategorien in der Liste nachführen
     if (S.einordnungen !== undefined && s.einordnungen !== S.einordnungen) {
-      trefferAuffrischen();
+      trefferAuffrischen().then(() => {  // auch die offene Karte: ihr Kategoriefilter zeigte sonst die alte Einordnung
+        if ($("#ansicht-karte").classList.contains("aktiv")) return window.ladeKarte();
+      }).catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
     }
     S.einordnungen = s.einordnungen;
@@ -2797,6 +2805,7 @@ $("#k-starten").onclick = async (ev) => {
 
 const TAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 let quellen = [];
+let quellenOffen = 0;        // Ordner, die gerade gespeichert werden: stehen noch nicht in S.einst
 let einstGeaendert = false;  // ungespeicherte Eingaben beim Wechsel der Ansicht nicht verwerfen
 let einstNr = 0;             // zählt Änderungen: was während des Speicherns dazukommt, ist noch nicht gespeichert
 function einstAenderung() { einstGeaendert = true; einstNr++; einstStand(); }
@@ -2850,7 +2859,7 @@ function ladeEinstellungen() {
     return;
   }
   const e = S.einst;
-  quellen = [...e.quellen];
+  if (!quellenOffen) quellen = [...e.quellen];  // sonst verschwände der neue Ordner und beim nächsten Speichern ganz
   zeichneQuellen();
   const az = e.arbeitszeit;
   $("#e-az-aktiv").checked = az.aktiv;
@@ -2911,8 +2920,14 @@ $("#e-index-zuruecksetzen").onclick = async () => {
 // Heruntergeladene Modelle: Größe und ob sie gebraucht werden (nach den gespeicherten Einstellungen)
 let modellListe = null;
 const modelleBehalten = new Set();  // von Hand abgewählt: bleibt es auch, wenn die Liste neu gezeichnet wird
+let modelleNr = 0;
 async function modelleZeigen() {
-  try { modellListe = await api("/api/modelle"); } catch { $("#e-modelle").innerHTML = ""; return; }
+  const nr = ++modelleNr;
+  try {
+    const liste = await api("/api/modelle");
+    if (nr !== modelleNr) return;  // überholt: ein Modell stünde sonst als ungenutzt da, obwohl es gerade gewählt wurde
+    modellListe = liste;
+  } catch { $("#e-modelle").innerHTML = ""; return; }
   const m = [...modellListe.modelle].sort((a, b) => a.gebraucht - b.gebraucht);  // ungenutzte oben
   const frei = m.filter((x) => !x.gebraucht);
   const zeile = (x) => `<label class="modell ${x.gebraucht ? "" : "ungenutzt"}">
@@ -2963,7 +2978,7 @@ $("#e-modelle-entfernen").onclick = async () => {
   modelleZeigen();
 };
 $("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = (+ev.target.value).toLocaleString("de"); };
-$("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); ladeEinstellungen(); toast("Änderungen verworfen"); };
+$("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); $("#e-quelle-neu").value = ""; ladeEinstellungen(); toast("Änderungen verworfen"); };
 // Neuladen oder Schließen mit ungespeicherten Einstellungen oder Themen: der Browser fragt nach
 window.addEventListener("beforeunload", (ev) => { if (einstGeaendert || themenGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
 function zeichneQuellen() {
@@ -2991,7 +3006,7 @@ async function quelleEntfernen(pfad) {
     }
     const erg = await einstReihe(() => api("/api/quellen/entfernen", { json: { pfad, aus_index: ausIndex } }));
     S.einst = erg.einstellungen;
-    quellen = [...S.einst.quellen];
+    quellen = quellen.filter((q) => q !== pfad);  // ein gerade hinzugefügter Ordner bleibt
     if (S.nachholen) await nachholenLaden().catch(() => {});  // zählte die Bilder dieses Ordners noch mit
     await status();
     zeichneQuellen();
@@ -3002,6 +3017,7 @@ async function quelleEntfernen(pfad) {
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
 // Liefert false, wenn der Ordner abgelehnt wurde
 async function quellenSpeichern(neu) {
+  quellenOffen++;
   try {
     S.einst = await einstSenden(() => ({ quellen }));
     await status();
@@ -3019,13 +3035,13 @@ async function quellenSpeichern(neu) {
     if (!$("#e-quelle-neu").value) $("#e-quelle-neu").value = neu;
     toast(e.message, true);
     return false;
-  }
+  } finally { quellenOffen--; }
 }
 async function quelleHinzufuegen() {
   const p = pfadAus("#e-quelle-neu");
   $("#e-quelle-neu").value = "";
-  // derselbe Ordner mit „\“ am Ende oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
-  const norm = (x) => x.replace(/[\\/]+$/, "").toLowerCase();
+  // derselbe Ordner mit „\“ am Ende, „/“ statt „\“ oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
+  const norm = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
   if (!p) return true;
   if (quellen.some((q) => norm(q) === norm(p))) { toast("Dieser Ordner ist schon in der Liste."); return true; }
   quellen.push(p);
@@ -3100,6 +3116,7 @@ async function ladeGrundlagen() {
   S.zusatz = S.einst.kategorien.filter((k) => k.zusatz).map((k) => k.name);
   S.farben = { Unklar: "#64748b" };
   S.einst.kategorien.forEach((k, i) => { S.farben[k.name] = k.farbe || FARBEN[i % FARBEN.length]; });
+  grundlagenFertig();
 }
 
 async function programmBeenden() {
