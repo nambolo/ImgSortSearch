@@ -3166,9 +3166,9 @@ async function quelleEntfernen(pfad) {
     let ausIndex = false;
     if (anzahl > 0) {
       const w = await frage("Bilder-Ordner entfernen",
-        `<p><b>${esc(pfad)}</b></p><p>Im Index sind ${anzahl.toLocaleString("de-DE")} Bilder aus diesem Ordner.
-         Sollen sie auch aus dem Index entfernt werden? Dann tauchen sie in Suche und Sortieren nicht mehr auf.</p>
-         <p>Die Dateien selbst werden nicht angefasst. Behältst du sie im Index, müssen sie beim erneuten
+        `<p><b>${esc(pfad)}</b></p><p>Im Index ${anzahl === 1 ? "ist 1 Bild" : `sind ${bilderText(anzahl)}`} aus diesem Ordner.
+         ${anzahl === 1 ? "Soll es" : "Sollen sie"} auch aus dem Index entfernt werden? In Suche und Sortieren ${anzahl === 1 ? "taucht es" : "tauchen sie"} dann nicht mehr auf.</p>
+         <p>Die Dateien selbst werden nicht angefasst. Was im Index bleibt, muss beim erneuten
          Hinzufügen nicht neu analysiert werden.</p>`,
         "Aus dem Index entfernen", "Im Index behalten");
       if (w === false) return;
@@ -3181,7 +3181,7 @@ async function quelleEntfernen(pfad) {
     await status();
     zeichneQuellen();
     if (ausIndex) trefferAuffrischen();
-    toast(ausIndex ? `Ordner entfernt, ${erg.entfernt.toLocaleString("de-DE")} Bilder aus dem Index genommen` : "Ordner entfernt");
+    toast(ausIndex ? `Ordner entfernt, ${bilderText(erg.entfernt)} aus dem Index genommen` : "Ordner entfernt");
   } catch (e) { toast(e.message, true); }
 }
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
@@ -3192,8 +3192,8 @@ async function quellenSpeichern(neu) {
     S.einst = await einstSenden(() => ({ quellen }));
     await status();
     zeichneQuellen();
-    const fehlt = quellen.filter((q) => S.quellenFehlen.includes(q));
-    if (fehlt.length) toast(`Ordner nicht gefunden: ${fehlt.join(", ")}`, true); else toast("Bilder-Ordner gespeichert");
+    // nur der neue: ein anderer, gerade abgezogener Ordner ist in der Liste ohnehin rot markiert
+    if (S.quellenFehlen.includes(neu)) toast(`Ordner nicht gefunden: ${neu}`, true); else toast("Bilder-Ordner gespeichert");
     return true;
   }
   catch (e) {
