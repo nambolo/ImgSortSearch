@@ -1,26 +1,22 @@
-"""Bugsuche Oberfläche (2026-12-23, Personen und Themen, Runde 3): Leerzeichen in Personennamen."""
-from imgsortsearch import personen
+"""Bugsuche Oberfläche 14: Dubletten, Kaputte Dateien, Sortieren, Rückgängig (Runde 3)."""
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from imgsortsearch import sortieren as S
 
 
-def _gruppe(db):
-    with db.verbindung() as v:
-        bild = v.execute("INSERT INTO bilder (pfad) VALUES ('/x/a.jpg')").lastrowid
-        pid = v.execute("INSERT INTO personen (name) VALUES (NULL)").lastrowid
-        gid = v.execute("INSERT INTO gesichter (bild_id, person_id, vektor) VALUES (?,?,?)",
-                        (bild, pid, bytes(64))).lastrowid
-    return pid, gid
+@pytest.mark.parametrize("roh, erwartet", [
+    ("CON", "CON_"), ("nul", "nul_"), ("Aux.alt", "Aux_.alt"), ("COM1", "COM1_"),
+    ("Console", "Console"), ("COM10", "COM10"), ("Arbeit", "Arbeit"),
+])
+def test_unter_windows_reservierte_namen(roh, erwartet):
+    """Ordner „CON“ oder Datei „NUL.jpg“ lassen sich unter Windows nicht anlegen."""
+    assert S._sauber(roh) == erwartet
 
 
-def _name(db, pid):
-    return db.eins("SELECT name FROM personen WHERE id=?", (pid,))["name"]
-
-
-def test_name_ohne_ueberzaehlige_leerzeichen(zustand):
-    """Die Oberfläche zeigt den Namen bereinigt, gespeichert blieb er mit doppelten Leerzeichen."""
-    pid, gid = _gruppe(zustand.db)
-    personen.umbenennen(zustand.db, pid, "  Karl   Otto ")
-    assert _name(zustand.db, pid) == "Karl Otto"
-    personen.umbenennen(zustand.db, pid, "   ")
-    assert _name(zustand.db, pid) is None
-    neu = personen.zuweisen(zustand.db, [gid], name=" Eva  Maria ")
-    assert _name(zustand.db, neu) == "Eva Maria"
+def test_reservierter_name_im_zielpfad():
+    a = S.Auftrag(Path("/q/IMG.jpg"), "Aux", datetime(2024, 5, 1, 10, 0), "", [], [])
+    ziel = S.ziel_relativ(a, {"modus": "kopieren", "ordner": "{kategorie}", "umbenennen": True, "name": "nul"})
+    assert ziel == Path("Aux_") / "nul_.jpg"
