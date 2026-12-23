@@ -244,8 +244,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def zusatz_liste(r) -> list[str]:
         return [k for k in (r["zusatz"] or "").split(",") if k]
 
+    def bild_stand(r) -> str:
+        """Hängt an den Bildadressen: ändert sich die Datei oder ihre Vorschau (entsteht erst bei der Analyse), ändert
+        sich die Adresse. Sonst zeigte der Browser bis zum Neuladen der Seite weiter das alte Bild."""
+        return f'{int((r["mtime"] or 0) * 1000):x}-{r["groesse"] or 0:x}-{r["schritt_clip"] or 0}'
+
     def kurz(r) -> dict:
-        return {"id": r["id"], "pfad": r["pfad"], "name": Path(r["pfad"]).name, "datum": r["datum"],
+        return {"id": r["id"], "stand": bild_stand(r), "pfad": r["pfad"], "name": Path(r["pfad"]).name, "datum": r["datum"],
                 "kategorie": r["kategorie"], "manuell": r["kategorie_manuell"] is not None,
                 "zusatz": zusatz_liste(r),
                 "sicherheit": r["sicherheit"], "tags": r["tags"] or "", "beschreibung": r["beschreibung"] or "",
@@ -730,6 +735,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = bild_oder_404(bild_id)
         d = {k: r[k] for k in r.keys() if k not in ("clip", "suchtext", "beschreibung_lang_vek")}
         d["name"] = Path(r["pfad"]).name
+        d["stand"] = bild_stand(r)
+        d["aehnlich_moeglich"] = r["clip"] is not None
         d["zusatz"] = zusatz_liste(r)
         d["zusatz_hand"] = {h["kategorie"]: bool(h["an"]) for h in z.db.abfrage(
             "SELECT kategorie, an FROM bild_zusatz WHERE bild_id=?", (bild_id,))}
@@ -824,6 +831,28 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             alle_neu_einordnen(z.db, z.e, z.m, nur=[bild_id])
         except Exception:
             log.exception("Einordnen nach dem Bearbeiten der Metadaten fehlgeschlagen: %s", p)
+        try:
+            _drehung_nachfuehren(bild_id, p)
+        except Exception:
+            log.exception("Vorschau nach dem Bearbeiten der Metadaten nicht erneuert: %s", p)
+
+    def _drehung_nachfuehren(bild_id: int, p: Path) -> None:
+        """Ausrichtung (Orientation) geändert: Vorschau neu, und beim nächsten Indexlauf neu analysieren (Gesichter
+        lägen sonst an der falschen Stelle). exiftool lässt Zeit und oft auch die Größe der Datei gleich, der
+        Indexlauf merkt davon nichts."""
+        alt = vorschau_pfad(bild_id)
+        if not alt.exists():
+            return
+        img = modelle.bild_laden(p, max_kante=800)
+        with Image.open(alt) as v:
+            quer = (v.width > v.height) != (img.width > img.height) and v.width != v.height
+            klein = [np.asarray(x.convert("L").resize((32, 32)), dtype=np.int16) for x in (v, img)]
+        if not quer and np.abs(klein[0] - klein[1]).mean() < 4:  # bis auf Rundung und JPEG-Rauschen gleich
+            return
+        vorschau_erzeugen(bild_id, img)
+        with z.db.verbindung() as v:
+            v.execute("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, schritt_beschreibung=0, "
+                      "schritt_lang=0 WHERE id=?", (bild_id,))
 
     def _bild_antwort(p: Path, request: Request):
         """Zwischengespeichertes Bild mit ETag; der Browser fragt jedes Mal kurz nach (no-cache)."""

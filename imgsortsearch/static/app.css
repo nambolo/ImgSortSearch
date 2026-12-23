@@ -126,7 +126,7 @@ main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; he
 .ergebnis.raster .raster-flaeche { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--kachel), 1fr)); gap: 8px; align-content: start; }
 .ergebnis.liste .liste-flaeche { display: grid; }
 .ergebnis.liste.mit-leiste .liste-flaeche { padding-bottom: var(--leiste, 86px); }
-.ergebnis.raster.mit-leiste .raster-flaeche { padding-bottom: max(80px, var(--leiste, 86px)); }
+.ergebnis.raster.mit-leiste .raster-flaeche { padding-bottom: max(80px, var(--leiste, 86px)); scroll-padding-bottom: var(--leiste, 86px); }
 
 .kachel { position: relative; height: 0; padding-bottom: 100%; border-radius: 10px; overflow: hidden; background: var(--flaeche); cursor: pointer; outline: 2px solid transparent; transition: outline-color .1s, transform .15s; }
 .kachel img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .3s; }
