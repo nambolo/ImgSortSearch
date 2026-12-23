@@ -254,20 +254,30 @@ class Datenbank:
         con = getattr(self._lokal, "con", None)
         if con is None:
             con = sqlite3.connect(self.datei, timeout=30, check_same_thread=False)
-            con.row_factory = sqlite3.Row
-            # Python für Windows bringt SQLite mit höchstens 32766 Werten je Abfrage mit, Linux oft mehr: überall
-            # dieselbe Grenze, damit Tests eine zu große Abfrage (z. B. 40.000 Bildnummern) auch hier finden
             try:
-                grenze = con.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-                con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, min(grenze, 32766))
-            except (AttributeError, sqlite3.Error):  # getlimit gibt es erst ab Python 3.11
-                pass
-            con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA foreign_keys=ON")
-            con.execute("PRAGMA synchronous=NORMAL")
-            con.execute("PRAGMA journal_size_limit=67108864")  # -wal-Datei nach großen Läufen wieder verkleinern
+                self._einrichten(con)
+            except BaseException:
+                # sofort schließen: blieb die Verbindung an der Fehlermeldung hängen, ließ sich eine beschädigte Datei
+                # unter Windows nicht beiseitelegen, und die Wiederherstellung scheiterte bei jedem Start
+                con.close()
+                raise
             self._lokal.con = con
         return con
+
+    @staticmethod
+    def _einrichten(con: sqlite3.Connection) -> None:
+        con.row_factory = sqlite3.Row
+        # Python für Windows bringt SQLite mit höchstens 32766 Werten je Abfrage mit, Linux oft mehr: überall
+        # dieselbe Grenze, damit Tests eine zu große Abfrage (z. B. 40.000 Bildnummern) auch hier finden
+        try:
+            grenze = con.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            con.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, min(grenze, 32766))
+        except (AttributeError, sqlite3.Error):  # getlimit gibt es erst ab Python 3.11
+            pass
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("PRAGMA journal_size_limit=67108864")  # -wal-Datei nach großen Läufen wieder verkleinern
 
     def schliessen(self) -> None:
         """Verbindung dieses Threads schließen."""
