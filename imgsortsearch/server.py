@@ -1104,17 +1104,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     themen_cache: dict = {}
 
     def _themen_zaehlen(themen, ids, mat) -> tuple[dict, dict]:
-        """Je Thema: wie viele Bilder es als wahrscheinlichstes Thema haben, und die 6 deutlichsten.
+        """Je Thema: wie viele Bilder es als Schlagwort haben, und die 6 deutlichsten. Gezählt wie beim Einordnen (bis
+        zu drei Themen je Bild): ein Klick auf die Zahl zeigt genau diese Bilder.
         Blockweise gerechnet: die ganze Matrix als float32 wären bei 260.000 Bildern über 500 MB."""
         anzahl_t = len(themen.themen)
         zaehl = np.zeros(anzahl_t, dtype=np.int64)
         kandidaten = [[] for _ in range(anzahl_t)]  # je Thema (Wahrscheinlichkeit, Index) der besten
         for a in range(0, len(ids), 20000):
             p = themen.wahrscheinlichkeiten(mat[a:a + 20000].astype(np.float32))
-            top = np.argmax(p, axis=1)
-            zaehl += np.bincount(top, minlength=anzahl_t)
-            for j in np.unique(top):
-                treffer = np.where(top == j)[0]
+            ordnung, dabei = themen.schlagwoerter(p)
+            zaehl += np.bincount(ordnung[dabei], minlength=anzahl_t)
+            for j in np.unique(ordnung[dabei]):
+                treffer = np.where(((ordnung == j) & dabei).any(axis=1))[0]
                 beste = treffer[np.argsort(-p[treffer, j])][:6]
                 kandidaten[j] += [(float(p[i, j]), a + int(i)) for i in beste]
         zaehler, beispiele = {}, {}
