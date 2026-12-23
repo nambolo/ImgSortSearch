@@ -1,5 +1,6 @@
 """Bugsuche 2026-12-19: Beschreibungen schreiben, Metadaten-Editor, Einordnen nach geänderten Metadaten."""
 import errno
+import os
 import hashlib
 import shutil
 import time
