@@ -42,7 +42,7 @@ function grundkarte(karte) {
 
 function fotoIcon(id) {
   return L.divIcon({ className: "", iconSize: [38, 38], iconAnchor: [19, 19],
-    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(/api/vorschau/${id})"></div>` });
+    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(${vorschauUrl(id)})"></div>` });
 }
 
 function gruppenIcon(gruppe) {
@@ -50,7 +50,7 @@ function gruppenIcon(gruppe) {
   const groesse = n < 10 ? 46 : n < 100 ? 54 : 62;
   const erstes = gruppe.getAllChildMarkers()[0];
   return L.divIcon({ className: "", iconSize: [groesse, groesse], iconAnchor: [groesse / 2, groesse / 2],
-    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(/api/vorschau/${erstes.bildId})"><b>${n.toLocaleString("de")}</b></div>` });
+    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(${vorschauUrl(erstes.bildId)})"><b>${n.toLocaleString("de")}</b></div>` });
 }
 
 function karteAnlegen() {
@@ -192,6 +192,7 @@ async function ladePunkte(anpassen) {
   }
   if (nr !== K.ladeNr) return false;
   K.filter = filter;
+  vorschauStandSetzen(r.vorschau_stand);
   K.einpassen = false;
   K.gruppeNr = nr;  // was von den vorigen Fotos noch in die Gruppe sollte, entfällt
   K.punkte = r.punkte;
@@ -333,7 +334,7 @@ function zeigeFotos(marker, grenzen) {
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";
   const max = 300;
   $("#k-fotos-gitter").innerHTML = marker.slice(0, max).map((m) =>
-    `<img loading="lazy" tabindex="0" role="button" src="/api/vorschau/${m.bildId}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
+    `<img loading="lazy" tabindex="0" role="button" src="${vorschauUrl(m.bildId)}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
     + (marker.length > max ? `<div class="hinweis">… und ${(marker.length - max).toLocaleString("de")} weitere. „In der Suche zeigen“ zeigt alle.</div>` : "");
   $("#k-fotos").hidden = false;
   $("#k-fotos-gitter").scrollTop = 0;  // sonst begänne die nächste Gruppe dort, wohin die vorige gescrollt war
@@ -342,7 +343,7 @@ function zeigeFotos(marker, grenzen) {
 $("#k-fotos-gitter").addEventListener("click", (e) => {
   const img = e.target.closest("img[data-id]");
   if (!img) return;
-  vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000`);
+  vollbildZeigen(ansichtUrl(img.dataset.id, 3000));
 });
 $("#k-fotos-gitter").addEventListener("keydown", (e) => {  // mit der Tabulatortaste erreicht: Eingabetaste wie Klick
   if (e.key === "Enter" && e.target.matches("img[data-id]")) { e.preventDefault(); e.target.click(); }

@@ -135,6 +135,26 @@ class FehlerFolge:
             return ids
 
 
+class VorschauStand:
+    """Ändert sich, sobald ein schon vorhandenes Vorschaubild ersetzt oder entfernt wird (Datei geändert, Nummer neu
+    vergeben). Die Oberfläche hängt ihn an die Bildadressen, sonst zeigte der Browser bis zum Neuladen das alte Bild."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # mit der Startzeit: nach einem Neustart des Programms darf in einer offenen Seite kein alter Wert wiederkommen
+        self._start, self._nr = f"{time.time_ns() // 1_000_000:x}", 0
+
+    def weiter(self) -> None:
+        with self._lock:
+            self._nr += 1
+
+    def __str__(self) -> str:
+        return f"{self._start}-{self._nr}"
+
+
+vorschau_stand = VorschauStand()
+
+
 def vorschau_pfad(bild_id: int) -> Path:
     p = daten_ordner() / "vorschau" / f"{bild_id // 1000:03d}" / f"{bild_id}.jpg"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +173,7 @@ def caches_entfernen(bild_ids=(), gesicht_ids=()) -> None:
             p.unlink(missing_ok=True)
         except OSError:
             pass
+    vorschau_stand.weiter()
 
 
 def _unter(pfad: str, ordner: list[str]) -> bool:
@@ -217,7 +238,10 @@ def vorschau_erzeugen(bild_id: int, img) -> Path:
     p = vorschau_pfad(bild_id)
     klein = img.copy()
     klein.thumbnail((VORSCHAU_KANTE, VORSCHAU_KANTE))
+    ersetzt = p.exists()
     jpeg_speichern(p, klein, quality=82)
+    if ersetzt:
+        vorschau_stand.weiter()
     return p
 
 
