@@ -954,14 +954,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/bilder/kopieren")
     def in_zwischenablage(daten: dict = Body(...)):
-        ids = [int(i) for i in daten.get("ids", [])][:5000]
+        alle = [int(i) for i in daten.get("ids", [])]
+        ids = alle[:5000]
         pfade = [r["pfad"] for r in z.db.abfrage(
             f"SELECT pfad FROM bilder WHERE id IN ({','.join('?' * len(ids))})", ids)] if ids else []
         try:
-            zwischenablage.dateien_kopieren(pfade)
+            kopiert = zwischenablage.dateien_kopieren(pfade)
         except Exception as ex:
             raise HTTPException(400, str(ex))
-        return {"kopiert": len(pfade)}
+        # gelöschte oder verschobene Dateien nicht als kopiert melden
+        return {"kopiert": kopiert, "fehlen": len(ids) - kopiert, "zuviel": len(alle) - len(ids)}
 
     @app.post("/api/bilder/{bild_id}/explorer")
     def explorer(bild_id: int):
