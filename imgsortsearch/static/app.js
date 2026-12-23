@@ -175,7 +175,7 @@ function personenGeaendert() {
 function zeige(ansicht) {
   $$("nav button").forEach((b) => b.classList.toggle("aktiv", b.dataset.ansicht === ansicht));
   $$(".ansicht").forEach((a) => a.classList.toggle("aktiv", a.id === "ansicht-" + ansicht));
-  const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, kaputt: ladeKaputt, einstellungen: ladeEinstellungen, karte: window.ladeKarte }[ansicht];
+  const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, kaputt: ladeKaputt, einstellungen: einstellungenOeffnen, karte: window.ladeKarte }[ansicht];
   if (ansicht === "suche" && S.personenGeaendert) personenAuffrischen();
   else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   if (ansicht === "suche") S.detailVeraltet = false;
@@ -207,13 +207,13 @@ async function status() {
     knopf.disabled = i.laeuft && S.wirdAngehalten;
     knopf.classList.toggle("primaer", !i.laeuft);
     $("#index-phase").textContent = { suchen: "Suche Dateien", metadaten: "Metadaten", orte: "Ortsnamen", analyse: "Analyse", beschreibung_lang: "Beschreibungen", einordnen: "Einordnen", fertig: "Index", angehalten: "Angehalten", fehler: "Fehler", bereit: "Index" }[i.phase] || "Index";
-    $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : `${s.gesamt.toLocaleString("de")} Bilder`;
+    $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : bilderText(s.gesamt);
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
     if (i.laeuft) S.nachholen = 0;
     const meldung = !i.laeuft && s.neu_einlesen ? "Bilder müssen neu eingelesen werden."
       : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
-      : i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
-      : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.`
+      : i.phase === "angehalten" && s.offen ? `Angehalten. ${bilderText(s.offen)} noch nicht analysiert.`
+      : (i.phase === "angehalten" && offenLang ? `Angehalten. ${bilderText(offenLang)} noch ohne ausführliche Beschreibung.`
         // seit dem letzten Lauf vorgemerkt (z. B. Bild im Metadaten-Fenster gedreht)
         : !i.laeuft && s.offen && i.meldung === "Index ist aktuell." ? "" : i.meldung);
     const fehlen = (s.quellen_fehlen || []).length ? ` ${s.quellen_fehlen.length} Bilder-Ordner nicht gefunden.` : "";
@@ -442,21 +442,42 @@ function filterParameter() {
   return p;
 }
 
+// Kategorien von Hand geändert, während eine Suche unterwegs war: deren Antwort kennt die Änderung noch nicht und
+// zeigte wieder die alte Kategorie. Gemerkt wird je Bild, was seit dem Absenden gesetzt wurde.
+let handNr = 0;
+const handSeit = new Map();
+function handMerken(id, werte) { handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
+// seit: handNr beim Absenden der Suche. Spätere Suchen kennen den Stand schon, ältere Antworten zählen nicht mehr.
+function handNachtragen(bilder, seit) {
+  if (!handSeit.size) return;
+  bilder.forEach((b) => { const h = handSeit.get(b.id); if (h && h.nr > seit) Object.assign(b, h.werte); });
+  handSeit.clear();
+}
+
 // Suche per Foto (ähnliche Bilder oder Person): die Datei bleibt gemerkt, damit Filter die Treffer eingrenzen können
 // behalten: nur auffrischen, Auswahl und Position bleiben
 async function fotoSuche(anfrage, behalten = false) {
   tippAus();  // eben noch getippt: die verzögerte Textsuche würde die Fotosuche gleich wieder ersetzen
   const neu = anfrage !== S.fotoAnfrage;
   if (neu) sortierungAnpassen(true);
-  const fd = new FormData();
-  fd.append("datei", anfrage.datei);
   const p = filterParameter();
   p.set("sortierung", $("#f-sort").value);
-  const nr = ++suchNr;
+  const nr = ++suchNr, hand = handNr;
   S.fotoLaeuft = anfrage;
   let r;
-  try { r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd }); }
-  catch (e) { if (nr !== suchNr) return null; S.fotoLaeuft = null; throw e; }
+  try {
+    // Inhalt behalten statt nur der Datei: liegt das Foto in einem Bilder-Ordner und wird es verschoben, umbenannt oder
+    // beschrieben (Sortieren, Beschreibung), kann der Browser es nicht noch einmal lesen, und Filter gingen nicht mehr
+    if (!anfrage.gelesen) {
+      const d = anfrage.datei, inhalt = await d.arrayBuffer().catch(() => { throw new Error("Das Foto lässt sich nicht lesen. Ist die Datei noch da?"); });
+      anfrage.datei = new File([inhalt], d.name || "foto", { type: d.type });
+      anfrage.gelesen = true;
+      if (nr !== suchNr) return null;
+    }
+    const fd = new FormData();
+    fd.append("datei", anfrage.datei);
+    r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd });
+  } catch (e) { if (nr !== suchNr) return null; S.fotoLaeuft = null; throw e; }
   if (nr !== suchNr) return null;  // inzwischen neu gesucht oder Filter erneut geändert: nur die letzte Antwort zählt
   S.fotoLaeuft = null;
   if (anfrage.pfad === "/api/personensuche" && !r.gesichter.length) return r;
@@ -466,6 +487,7 @@ async function fotoSuche(anfrage, behalten = false) {
     S.person = S.aehnlich = null;
     $("#f-person-chip").hidden = $("#f-aehnlich-chip").hidden = true;
   }
+  handNachtragen(r.bilder, hand);
   zeigeTreffer(r.gesamt, r.bilder, anfrage.text, behalten);
   S.fotoAnfrage = anfrage;
   return r;
@@ -502,7 +524,7 @@ async function suchen(weiter = false, behalten = false) {
   if (!weiter) frischOffen = !behalten;
   if (!weiter && !behalten) tippAus();  // diese Suche nimmt den eben getippten Text schon mit
   if (!weiter) fotoSucheBeenden();
-  const nr = ++suchNr;
+  const nr = ++suchNr, hand = handNr;
   const offset = weiter ? S.bilder.length : 0;
   // Auffrischen: so viele Bilder wie schon geladen, sonst fielen nachgeladene samt Auswahl und Position weg
   const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length + (beides ? 240 : 0))) : 240;
@@ -510,6 +532,7 @@ async function suchen(weiter = false, behalten = false) {
     const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
     frischOffen = mehrOffen = auffrischOffen = false;
+    handNachtragen(r.bilder, hand);
     S.gesamt = r.gesamt;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
       const schon = new Set(S.bilder.map((b) => b.id));
@@ -675,7 +698,7 @@ function auswahlLeiste() {
   const n = S.gewaehlt.size;
   $("#auswahl-leiste").hidden = n === 0;
   $("#ergebnis").classList.toggle("mit-leiste", n > 0);  // Liste und Bilddetails nicht unter der Leiste verstecken
-  $("#auswahl-zahl").textContent = `${n} ausgewählt`;
+  $("#auswahl-zahl").textContent = `${n.toLocaleString("de")} ausgewählt`;
   $("#auswahl-kategorien").innerHTML = S.kategorien.map((k) =>
     `<button class="kat-knopf" data-kat="${esc(k)}" style="border-color:${farbe(k)}">${esc(k)}</button>`).join("");
   $$("#auswahl-kategorien button").forEach((b) => b.onclick = () => kategorieSetzen([...S.gewaehlt], b.dataset.kat));
@@ -700,6 +723,7 @@ async function zusatzSetzen(ids, kat, an) {
       const z = new Set(b.zusatz || []);
       if (an) z.add(kat); else z.delete(kat);
       b.zusatz = S.zusatz.filter((k) => z.has(k));
+      handMerken(b.id, { zusatz: b.zusatz });
     });
     zeichneErgebnis();
     if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
@@ -788,8 +812,8 @@ function zeigeAusfuehrlich(a) {
   const je = a.sek_pro_bild || geschaetzt;
   const teile = [];
   if (!a.vorhanden && !d.laeuft) teile.push("Das Modell wird beim Einschalten einmalig in den Datenordner geladen, danach geht alles offline.");
-  if (a.fertig) teile.push(`${a.fertig.toLocaleString("de")} Bilder haben eine ausführliche Beschreibung.`);
-  if (a.offen) teile.push(`Für die übrigen ${a.offen.toLocaleString("de")} Bilder braucht es etwa ${dauerText(a.offen * je)}`
+  if (a.fertig) teile.push(`${bilderText(a.fertig)} ${a.fertig === 1 ? "hat" : "haben"} eine ausführliche Beschreibung.`);
+  if (a.offen) teile.push(`Für ${a.offen === 1 ? "das übrige Bild" : `die übrigen ${bilderText(a.offen)}`} braucht es etwa ${dauerText(a.offen * je)}`
     + (a.sek_pro_bild ? ` (gemessen: ${je.toLocaleString("de", { maximumFractionDigits: 1 })} s je Bild).` : ` mit der Grafikkarte (Schätzung, ohne Grafikkarte etwa 8-mal so lange).`));
   else if (!n) teile.push(`Richtwert: 10.000 Bilder brauchen mit der Grafikkarte etwa ${dauerText(10000 * geschaetzt)}.`);
   teile.push("Läuft nach der normalen Analyse, lässt sich jederzeit anhalten und später fortsetzen.");
@@ -848,12 +872,13 @@ async function kategorieSetzen(ids, kat) {
   try {
     await api("/api/bilder/kategorie", { json: { ids, kategorie: kat } });
     S.bilder.forEach((b) => { if (ids.includes(b.id)) { b.kategorie = kat || b.kategorie; b.manuell = !!kat; } });
+    ids.forEach((id) => (kat ? handMerken(id, { kategorie: kat, manuell: true }) : handSeit.delete(id)));
     zeichneErgebnis();
     if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
     toast(kat ? `${ids.length} Bild(er) → ${kat}` : `${ids.length} Bild(er) wieder automatisch`);
     status();  // Zahlen links gleich anpassen, nicht erst beim nächsten Abfragen
     if (!kat) {
-      if (S.bildSuche) await bilderNachladen(ids);  // Fotosuche nicht verwerfen, nur die betroffenen Bilder neu laden
+      if (S.bildSuche || S.fotoLaeuft) await bilderNachladen(ids);  // Fotosuche nicht verwerfen, nur die betroffenen Bilder neu laden
       else suchen(false, true);
     }
   } catch (e) { toast(e.message, true); }
@@ -863,15 +888,14 @@ async function kategorieSetzen(ids, kat) {
 // lassen sich nicht neu abfragen, ohne die Suche zu verwerfen)
 async function bilderNachladen(ids) {
   for (const id of ids) {
-    const x = S.bilder.find((y) => y.id === id);
-    if (!x) continue;
+    if (!S.bilder.some((y) => y.id === id)) continue;
     const b = await api(`/api/bild/${id}`);
-    x.kategorie = b.kategorie_manuell || b.kategorie_auto || "Unklar";
-    x.manuell = !!b.kategorie_manuell;
-    x.datum = b.datum;
-    x.stand = b.stand;
-    x.tags = b.tags || "";
-    if (b.zusatz) x.zusatz = b.zusatz;
+    const werte = { kategorie: b.kategorie_manuell || b.kategorie_auto || "Unklar", manuell: !!b.kategorie_manuell,
+      datum: b.datum, stand: b.stand, tags: b.tags || "", ...(b.zusatz ? { zusatz: b.zusatz } : {}) };
+    handMerken(id, werte);
+    // erst jetzt nachsehen: während des Abrufs kann eine Suche die Liste ersetzt haben
+    const x = S.bilder.find((y) => y.id === id);
+    if (x) Object.assign(x, werte);
   }
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
@@ -1285,7 +1309,7 @@ $("#bild-suche").addEventListener("change", async (e) => {
   toast("Suche ähnliche Bilder …");
   try {
     const r = await fotoSuche({ pfad: "/api/suche-mit-bild", datei: f, text: `Ähnlich wie ${f.name}` });
-    if (r) toast(`${r.gesamt} ähnliche Bilder gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
+    if (r) toast(`${anzahlText(r.gesamt, "ähnliches Bild", "ähnliche Bilder")} gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
   } catch (err) { fotoSucheGescheitert(); toast(err.message, true); }
   e.target.value = "";
 });
@@ -2956,7 +2980,7 @@ $("#k-starten").onclick = async (ev) => {
 
 const TAGE = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"];
 let quellen = [];
-let quellenOffen = 0;        // Ordner, die gerade gespeichert werden: stehen noch nicht in S.einst
+const quellenOffen = new Set();  // Ordner, die gerade gespeichert werden: stehen noch nicht in S.einst
 let einstGeaendert = false;  // ungespeicherte Eingaben beim Wechsel der Ansicht nicht verwerfen
 let einstNr = 0;             // zählt Änderungen: was während des Speicherns dazukommt, ist noch nicht gespeichert
 function einstAenderung() { einstGeaendert = true; einstNr++; einstStand(); }
@@ -3006,6 +3030,20 @@ function drosselFelder() {
   $("#e-drossel-stufe").value = dr.stufe || "leicht";
   $("#e-drossel-box").hidden = dr.aktiv === false;
 }
+// Angezeigte Liste: gespeicherte Ordner und die, die gerade noch gespeichert werden
+function quellenStand() { quellen = [...new Set([...S.einst.quellen, ...quellenOffen])]; }
+// Das Programm kann in zwei Fenstern offen sein (Programmfenster und Browser): beim Öffnen den gespeicherten Stand
+// holen, sonst schriebe „Speichern“ hier die alten Werte über das, was im anderen Fenster geändert wurde
+async function einstellungenOeffnen() {
+  ladeEinstellungen();
+  const alt = S.einst;
+  let neu;
+  try { neu = await api("/api/einstellungen"); } catch { return; }  // dann gilt der bekannte Stand
+  if (S.einst !== alt || einstGeaendert || einstOffen || JSON.stringify(neu) === JSON.stringify(alt)) return;
+  grundlagenSetzen(neu);
+  S.detailVeraltet = true;  // kleine Karte beim Bild
+  if ($("#ansicht-einstellungen").classList.contains("aktiv")) ladeEinstellungen();
+}
 function ladeEinstellungen() {
   modelleZeigen();
   sicherungZeigen();
@@ -3019,7 +3057,7 @@ function ladeEinstellungen() {
     return;
   }
   const e = S.einst;
-  if (!quellenOffen) quellen = [...e.quellen];  // sonst verschwände der neue Ordner und beim nächsten Speichern ganz
+  quellenStand();
   zeichneQuellen();
   const az = e.arbeitszeit;
   $("#e-az-aktiv").checked = az.aktiv;
@@ -3043,7 +3081,7 @@ function ladeEinstellungen() {
 async function kartenSpeicher() {
   try {
     const i = await api("/api/karte/info");
-    $("#e-karte-speicher").textContent = i.kacheln ? ` Gespeichert: ${i.kacheln.toLocaleString("de")} Kartenbilder, ${groesseText(i.bytes)}.` : "";
+    $("#e-karte-speicher").textContent = i.kacheln ? ` Gespeichert: ${anzahlText(i.kacheln, "Kartenbild", "Kartenbilder")}, ${groesseText(i.bytes)}.` : "";
     $("#e-karte-leeren").hidden = !i.kacheln;
   } catch { /* egal */ }
 }
@@ -3072,7 +3110,7 @@ $("#e-index-zuruecksetzen").onclick = async () => {
   try {
     const r = await api("/api/index/zuruecksetzen", { json: { bestaetigt: true } });
     // nach dem Neuladen zeigen, sonst ist die Meldung sofort weg
-    try { sessionStorage.setItem("nachLaden", `Index zurückgesetzt (${r.entfernt.toLocaleString("de")} Bilder entfernt).`); } catch { /* egal */ }
+    try { sessionStorage.setItem("nachLaden", `Index zurückgesetzt (${bilderText(r.entfernt)} entfernt).`); } catch { /* egal */ }
     einstGeaendert = themenGeaendert = false;
     location.reload();
   } catch (e) { toast(e.message, true); }
@@ -3087,7 +3125,11 @@ async function modelleZeigen() {
     const liste = await api("/api/modelle");
     if (nr !== modelleNr) return;  // überholt: ein Modell stünde sonst als ungenutzt da, obwohl es gerade gewählt wurde
     modellListe = liste;
-  } catch { $("#e-modelle").innerHTML = ""; return; }
+  } catch {
+    $("#e-modelle").innerHTML = `<div class="hinweis">Die Liste der Modelle konnte nicht geladen werden.</div>`;
+    $("#e-modelle-entfernen").hidden = true;
+    return;
+  }
   const m = [...modellListe.modelle].sort((a, b) => a.gebraucht - b.gebraucht);  // ungenutzte oben
   const frei = m.filter((x) => !x.gebraucht);
   const zeile = (x) => `<label class="modell ${x.gebraucht ? "" : "ungenutzt"}">
@@ -3176,7 +3218,7 @@ async function quelleEntfernen(pfad) {
     }
     const erg = await einstReihe(() => api("/api/quellen/entfernen", { json: { pfad, aus_index: ausIndex } }));
     S.einst = erg.einstellungen;
-    quellen = quellen.filter((q) => q !== pfad);  // ein gerade hinzugefügter Ordner bleibt
+    quellenStand();
     if (S.nachholen) await nachholenLaden().catch(() => {});  // zählte die Bilder dieses Ordners noch mit
     await status();
     zeichneQuellen();
@@ -3187,9 +3229,16 @@ async function quelleEntfernen(pfad) {
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
 // Liefert false, wenn der Ordner abgelehnt wurde
 async function quellenSpeichern(neu) {
-  quellenOffen++;
+  quellenOffen.add(neu);
   try {
-    S.einst = await einstSenden(() => ({ quellen }));
+    // an die gespeicherte Liste anhängen, nicht die angezeigte schicken: im anderen Fenster hinzugefügte Ordner
+    // fielen sonst heraus, dort entfernte kämen zurück
+    S.einst = await einstReihe(async () => {
+      const da = await api("/api/einstellungen");
+      return da.quellen.includes(neu) ? da : api("/api/einstellungen", { json: { quellen: [...da.quellen, neu] } });
+    });
+    quellenOffen.delete(neu);
+    quellenStand();
     await status();
     zeichneQuellen();
     // nur der neue: ein anderer, gerade abgezogener Ordner ist in der Liste ohnehin rot markiert
@@ -3199,13 +3248,14 @@ async function quellenSpeichern(neu) {
   catch (e) {
     // abgelehnt (z. B. liegt in der Quarantäne): nicht in der Liste stehen lassen, sonst scheiterte
     // danach auch jedes „Speichern“ der übrigen Einstellungen an diesem Ordner
-    quellen = quellen.filter((q) => q !== neu);
+    quellenOffen.delete(neu);
+    quellenStand();
     zeichneQuellen();
     // Eingabe zum Verbessern zurückholen, wenn dort nicht schon etwas Neues steht
     if (!$("#e-quelle-neu").value) $("#e-quelle-neu").value = neu;
     toast(e.message, true);
     return false;
-  } finally { quellenOffen--; }
+  }
 }
 async function quelleHinzufuegen() {
   const p = pfadAus("#e-quelle-neu");
@@ -3251,7 +3301,7 @@ $("#e-speichern").onclick = async () => {
   const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
     const alt = S.einst;
-    S.einst = await einstSenden(() => ({ ...neu, quellen }));  // Ordner, wie sie beim Senden sind
+    S.einst = await einstSenden(neu);  // ohne die Bilder-Ordner: die sind schon gespeichert
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
@@ -3270,7 +3320,7 @@ async function nachholenPruefen(alt, neu) {
   const { anzahl, laeuft } = await nachholenLaden();
   if (anzahl && nachher.some((x, i) => x && !vorher[i])) {
     toast(laeuft ? "Gespeichert. Für schon analysierte Bilder gilt das beim nächsten Indexlauf."
-      : `Gespeichert. ${anzahl.toLocaleString("de")} schon eingelesene Bilder haben das noch nicht: links unten „Index aktualisieren“ anklicken.`);
+      : `Gespeichert. ${anzahl === 1 ? "1 schon eingelesenes Bild hat" : `${anzahl.toLocaleString("de")} schon eingelesene Bilder haben`} das noch nicht: links unten „Index aktualisieren“ anklicken.`);
   }
   status();
 }
@@ -3284,13 +3334,16 @@ async function nachholenLaden() {
 /* ------------------------------------------------------------ Start */
 
 async function ladeGrundlagen() {
-  S.einst = await api("/api/einstellungen");
+  grundlagenSetzen(await api("/api/einstellungen"));
+  grundlagenFertig();
+}
+function grundlagenSetzen(einst) {
+  S.einst = einst;
   // Hauptkategorien: genau eine pro Bild (Ordner beim Sortieren). Zusatzkategorien: beliebig viele pro Bild.
   S.kategorien = S.einst.kategorien.filter((k) => !k.zusatz).map((k) => k.name);
   S.zusatz = S.einst.kategorien.filter((k) => k.zusatz).map((k) => k.name);
   S.farben = { Unklar: "#64748b" };
   S.einst.kategorien.forEach((k, i) => { S.farben[k.name] = k.farbe || FARBEN[i % FARBEN.length]; });
-  grundlagenFertig();
 }
 
 async function programmBeenden() {

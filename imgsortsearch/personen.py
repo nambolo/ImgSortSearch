@@ -18,7 +18,7 @@ import re
 
 import numpy as np
 
-from .datenbank import (Datenbank, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
+from .datenbank import (Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
                         normalisiere, ohne_umlaut_e)
 from .modelle import GESICHT_KENNUNG
 
@@ -35,6 +35,9 @@ STANDARD = {
     "vereinen": 0.55,      # Gruppenzentren so ähnlich: automatisch dieselbe Person
     "vorschlag": 0.45,     # ab hier "Ist das dieselbe Person?" vorschlagen
 }
+# Gesichter eines neu analysierten Bildes (siehe uebernahme_finden)
+UEBERNAHME_FREMD = 0.20    # darunter ist es an derselben Stelle jemand anderes
+UEBERNAHME_GLEICH = 0.60   # ab hier ist es auch an einer anderen Stelle dasselbe Gesicht
 # alter Name des Werts, als die Grenze noch fürs alte Modell (SFace) galt
 SUCH_SCHWELLE = STANDARD["suche"]
 
@@ -78,18 +81,34 @@ def _iou(a, b) -> float:
     return schnitt / (a[2] * a[3] + b[2] * b[3] - schnitt + 1e-9)
 
 
-def uebernahme_finden(alte: list[dict], neue_boxen: list[tuple]) -> list[dict | None]:
+def uebernahme_finden(alte: list[dict], neue_boxen: list[tuple], neue_vektoren: list | None = None,
+                      kennung: str = GESICHT_KENNUNG) -> list[dict | None]:
     """Für jede neue Box das alte Gesicht an derselben Stelle (oder None).
 
     So bleiben Namen, Korrekturen und "kein Gesicht"-Markierungen erhalten, wenn ein Bild neu
-    analysiert wird."""
-    paare = sorted(((_iou((a["x"], a["y"], a["w"], a["h"]), b), i, j)
-                    for i, b in enumerate(neue_boxen) for j, a in enumerate(alte)), reverse=True)
+    analysiert wird.
+
+    Stammen beide Gesichter vom selben Modell (``neue_vektoren``, ``kennung``), zählt auch, ob sie sich ähneln: In einem
+    gedrehten, beschnittenen oder ersetzten Bild sitzt an der alten Stelle womöglich jemand anderes, der sonst den von
+    Hand bestätigten Namen bekam. Und dasselbe Gesicht behält seinen Namen, wenn es an eine andere Stelle gerückt ist."""
+    paare = []
+    for j, a in enumerate(alte):
+        alt_vek = None
+        if neue_vektoren is not None and a.get("modell") == kennung and a.get("vektor"):
+            alt_vek = _norm(blob_zu_vektor(a["vektor"]))
+        for i, b in enumerate(neue_boxen):
+            iou = _iou((a["x"], a["y"], a["w"], a["h"]), b)
+            neu_vek = np.asarray(neue_vektoren[i], dtype=np.float32) if alt_vek is not None else None
+            sim = float(alt_vek @ _norm(neu_vek)) if neu_vek is not None and neu_vek.shape == alt_vek.shape else np.nan
+            if not np.isfinite(sim):  # anderes Modell oder falsch gerechnet: nur die Stelle zählt
+                if iou >= 0.3:
+                    paare.append((iou, i, j))
+            elif (iou >= 0.3 and sim >= UEBERNAHME_FREMD) or sim >= UEBERNAHME_GLEICH:
+                paare.append((iou + 2 * sim, i, j))
+    paare.sort(reverse=True)
     erg: list[dict | None] = [None] * len(neue_boxen)
     benutzt = set()
-    for iou, i, j in paare:
-        if iou < 0.3:
-            break
+    for _, i, j in paare:
         if erg[i] is None and j not in benutzt:
             erg[i] = alte[j]
             benutzt.add(j)

@@ -408,7 +408,7 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None
-    spalten = ("SELECT id, pfad, datum, datum_quelle, hersteller, modell, gps_lat, gps_lon, "
+    spalten = ("SELECT id, pfad, datum, datum_quelle, hersteller, modell, kamera, gps_lat, gps_lon, "
                "anzahl_gesichter, suchtext, tags, zusatz_auto FROM bilder")
     if nur is None:
         zeilen = db.abfrage(spalten)
@@ -1584,7 +1584,7 @@ class Indexer:
         if not self.db.eins("SELECT 1 FROM bilder WHERE id=?", (bild_id,)):
             return  # Bild wurde während der Analyse aus dem Index entfernt
         alte = [dict(r) for r in self.db.abfrage(
-            "SELECT g.id, g.x, g.y, g.w, g.h, g.person_id, g.person_fest, g.ignoriert, "
+            "SELECT g.id, g.x, g.y, g.w, g.h, g.person_id, g.person_fest, g.ignoriert, g.modell, g.vektor, "
             "       (p.name IS NOT NULL OR p.fest=1) AS person_bleibt "
             "FROM gesichter g LEFT JOIN personen p ON p.id=g.person_id WHERE g.bild_id=?", (bild_id,))]
         abgelehnt: dict[int, list[int]] = {}
@@ -1593,7 +1593,7 @@ class Indexer:
                                      f"({','.join('?' * len(alte))})", [a["id"] for a in alte]):
                 abgelehnt.setdefault(r["gesicht_id"], []).append(r["person_id"])
         boxen = [(g["x"] / bw, g["y"] / bh, g["w"] / bw, g["h"] / bh) for g in gef]
-        vorgaenger = personen.uebernahme_finden(alte, boxen)
+        vorgaenger = personen.uebernahme_finden(alte, boxen, [g["vektor"] for g in gef], kennung)
         neue = []
         with self.db.verbindung() as v:
             nummer = neue_nummern(v, "gesichter", len(gef))  # vor dem Löschen: nie eine alte Nummer wiederverwenden
