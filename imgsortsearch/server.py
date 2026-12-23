@@ -867,16 +867,26 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(404)
         cache = daten_ordner() / "gesichter" / f"{gesicht_id}.jpg"
         if not cache.exists():
+            aus_vorschau = False
             try:
                 img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
             except Exception:
-                raise HTTPException(404, "Bild nicht lesbar")
+                # Laufwerk abgezogen, Datei verschoben: grober Ausschnitt aus der gespeicherten Vorschau
+                try:
+                    img = modelle.bild_laden(vorschau_pfad(g["bild_id"]), max_kante=2000)
+                    aus_vorschau = True
+                except Exception:
+                    raise HTTPException(404, "Bild nicht lesbar")
             w, h = img.size
             rand = 0.25
             x0, y0 = (g["x"] - g["w"] * rand) * w, (g["y"] - g["h"] * rand) * h
             x1, y1 = (g["x"] + g["w"] * (1 + rand)) * w, (g["y"] + g["h"] * (1 + rand)) * h
             ausschnitt = img.crop((max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))))
             ausschnitt.thumbnail((200, 200))
+            if aus_vorschau:  # nicht behalten: ist die Datei wieder da, soll der scharfe Ausschnitt kommen
+                puffer = io.BytesIO()
+                ausschnitt.save(puffer, "JPEG", quality=85)
+                return Response(puffer.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
             jpeg_speichern(cache, ausschnitt, quality=85)
         return _bild_antwort(cache, request)
 
@@ -1159,6 +1169,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/personen/{person_id}/gesichter")
     def person_gesichter(person_id: int):
+        personen_pruefen(person_id)
         n = z.db.eins("SELECT COUNT(*) AS n FROM gesichter WHERE person_id=? AND ignoriert=0", (person_id,))["n"]
         return {"gesichter": personen.person_gesichter(z.db, person_id), "gesamt": n}
 

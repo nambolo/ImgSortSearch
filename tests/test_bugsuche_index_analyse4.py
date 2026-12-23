@@ -283,8 +283,14 @@ def test_vorschau_ist_nie_halb_geschrieben(zustand, monkeypatch):
     assert [x.name for x in p.parent.iterdir()] == ["1.jpg"]
 
 
-def test_gesicht_ohne_datei_ist_404(c, zustand, heim):
+def test_gesicht_ohne_datei(c, zustand, heim):
+    """Laufwerk abgezogen: Ausschnitt aus der Vorschau, aber nicht auf Dauer. Ohne Vorschau 404 statt Serverfehler."""
     _index(c)
     g = zustand.db.eins("SELECT g.id, b.pfad FROM gesichter g JOIN bilder b ON b.id=g.bild_id")
     os.unlink(g["pfad"])
+    r = c.get(f"/api/gesicht/{g['id']}")
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    assert not indexer.gesicht_cache_pfad(g["id"]).exists()
+    bild = zustand.db.eins("SELECT bild_id FROM gesichter WHERE id=?", (g["id"],))["bild_id"]
+    indexer.vorschau_pfad(bild).unlink()
     assert c.get(f"/api/gesicht/{g['id']}").status_code == 404

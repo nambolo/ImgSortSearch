@@ -79,10 +79,12 @@ const KEINE_VORSCHAU = "data:image/svg+xml," + encodeURIComponent(
   + '<path d="M50 48 V53 M50 56 V56.5" stroke="#6b7280" stroke-width="2" stroke-linecap="round"/></svg>');
 document.addEventListener("error", (ev) => {
   const img = ev.target;
-  if (img.tagName !== "IMG" || !/\/api\/vorschau\//.test(img.src) || img.dataset.ohneVorschau) return;
+  if (img.tagName !== "IMG" || !/\/api\/(vorschau|gesicht)\//.test(img.src) || img.dataset.ohneVorschau) return;
   img.dataset.ohneVorschau = "1";
+  const adresse = img.src;
   img.src = KEINE_VORSCHAU;
-  if (!img.title) img.title = "Keine Vorschau: Die Datei ließ sich beim Einlesen nicht lesen (siehe „Kaputte Dateien“).";
+  if (!img.title) img.title = /\/api\/gesicht\//.test(adresse) ? "Die Datei ist nicht mehr da oder nicht lesbar."
+    : "Keine Vorschau: Die Datei ließ sich beim Einlesen nicht lesen (siehe „Kaputte Dateien“).";
 }, true);
 
 /* Nur eine Mitteilung: ohne „Abbrechen“, es gibt nichts abzubrechen */
@@ -133,16 +135,23 @@ function farbe(kat) { return S.farben[kat] || "#475069"; }
 
 let grundlagenFertig;
 const grundlagenDa = new Promise((ok) => { grundlagenFertig = ok; });
+// Personen inzwischen umbenannt, zusammengeführt oder korrigiert: Treffer und Bilddetails auffrischen
+function personenAuffrischen() {
+  S.personenGeaendert = false;
+  if (!S.bildSuche && (S.person || $("#q").value.trim())) suchen(false, true);
+  else if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
+}
+// Gespeichert, aber die Suche ist schon wieder offen (langsame Antwort): gleich auffrischen, sonst beim nächsten Öffnen
+function personenGeaendert() {
+  S.personenGeaendert = true;
+  if ($("#ansicht-suche").classList.contains("aktiv")) personenAuffrischen();
+}
 function zeige(ansicht) {
   $$("nav button").forEach((b) => b.classList.toggle("aktiv", b.dataset.ansicht === ansicht));
   $$(".ansicht").forEach((a) => a.classList.toggle("aktiv", a.id === "ansicht-" + ansicht));
   const laden = { themen: ladeThemen, personen: ladePersonen, sortieren: ladeSortieren, dubletten: ladeDubletten, kaputt: ladeKaputt, einstellungen: ladeEinstellungen, karte: window.ladeKarte }[ansicht];
-  // Personen inzwischen umbenannt, zusammengeführt oder korrigiert: Treffer und Bilddetails auffrischen
-  if (ansicht === "suche" && S.personenGeaendert) {
-    S.personenGeaendert = false;
-    if (!S.bildSuche && (S.person || $("#q").value.trim())) suchen(false, true);
-    else if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
-  } else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
+  if (ansicht === "suche" && S.personenGeaendert) personenAuffrischen();
+  else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   if (ansicht === "suche") S.detailVeraltet = false;
   // gleich nach dem Start sind die Einstellungen noch unterwegs: darauf warten, sonst blieb die Karte bis zum
   // Neuladen kaputt und das Formular der Einstellungen leer
@@ -1160,7 +1169,15 @@ function personFilter(id, name) {
   S.person = id;
   personChip(name);
   zeige("suche");
-  suchen();
+  suchen().then(async () => {
+    if (S.person !== id || S.gesamt || !$("#ansicht-suche").classList.contains("aktiv")) return;
+    // keine Treffer: die Gruppe gibt es nicht mehr (in einem anderen Fenster zusammengeführt, neu gruppiert)
+    await personNochDa();
+    if (S.person === id) return;
+    toast("Diese Gruppe gibt es nicht mehr, die Personen wurden inzwischen neu gruppiert.", true);
+    zeige("personen");
+    suchen();  // die Suche dahinter nicht leer stehen lassen
+  }).catch(() => {});
 }
 // Der Indexlauf gruppiert Gesichter neu: gibt es die gefilterte (unbenannte) Gruppe nicht mehr, bliebe die Suche ohne Grund leer
 async function personNochDa() {
@@ -1245,6 +1262,9 @@ document.addEventListener("keydown", (e) => {
     if (!$("#meta").hidden) { metaSchliessen(); return; }
     if ($("#ansicht-karte").classList.contains("aktiv")) { window.karteAbbrechen?.(); return; }
   }
+  // markierte Gesichter abwählen, wie in der Suche die Bilder. In einem Feld gehört Esc dem Feld.
+  if (e.key === "Escape" && PD.wahl.size && !PD.laeuft && $("#ansicht-personen").classList.contains("aktiv")
+    && !document.activeElement.matches("input:not([type=checkbox]), select")) { PD.wahl.clear(); pdAuswahlZeigen(); return; }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
   const feld = document.activeElement;
@@ -1366,7 +1386,8 @@ function zeichneThemen() {
   $$("#kat-liste [data-zusatz]").forEach((c) => c.onchange = () => { kats[c.dataset.zusatz].zusatz = c.checked; themenAenderung(); zeichneThemen(); });
   $$("#kat-liste [data-weg]").forEach((b) => b.onclick = async () => {
     const k = kats[+b.dataset.weg], n = (S.katZahlen || {})[k.name] || 0;
-    if (n && !k.zusatz) {
+    // es zählt der gespeicherte Stand: erst „zusätzlich“ angehakt und dann entfernt, gingen Zuordnungen von Hand ungefragt weg
+    if (n && S.kategorien.includes(k.name)) {
       const ok = await frage("Kategorie entfernen?",
         `${n.toLocaleString("de")} Bilder sind gerade in <b>${esc(k.name)}</b>. Nach dem Speichern werden sie neu eingeordnet, `
         + `auch die, die du von Hand hierher gelegt hast.`, "Entfernen");
@@ -1374,7 +1395,8 @@ function zeichneThemen() {
     }
     const [weg] = kats.splice(+b.dataset.weg, 1);
     // Themen, die auf die entfernte Kategorie zeigten, werden wieder reine Schlagwörter (sonst bliebe sie gespeichert)
-    themenDaten.themen.forEach((t) => { if (t.kategorie === weg.name) t.kategorie = ""; });
+    // und gemerkt, falls die Kategorie vor dem Speichern wieder angelegt wird
+    themenDaten.themen.forEach((t) => { if (t.kategorie === weg.name) { t.kategorie = ""; t.warIn = weg.name; } });
     themenAenderung();
     zeichneThemen();
   });
@@ -1390,7 +1412,7 @@ function zeichneThemen() {
       ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="/api/vorschau/${id}" alt="">`).join("")}</div>` : ""}
     </div>`).join("");
   $$("[data-prompt]").forEach((el) => el.oninput = () => { themenDaten.themen[el.dataset.prompt].prompt = el.value; themenAenderung(); });
-  $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { themenDaten.themen[el.dataset.kat].kategorie = el.value; themenAenderung(); zeichneThemen(); });
+  $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { const t = themenDaten.themen[el.dataset.kat]; t.kategorie = el.value; delete t.warIn; themenAenderung(); zeichneThemen(); });
   $$(".thema [data-weg]").forEach((el) => el.onclick = () => { themenDaten.themen.splice(+el.dataset.weg, 1); themenAenderung(); zeichneThemen(); });
   zeigeThemenStand();
   if (fokus) $(fokus)?.focus({ preventScroll: true });
@@ -1434,6 +1456,7 @@ function kategorieHinzufuegen() {
   const neu = { name: n, farbe: FARBEN.find((f) => !belegt.includes(f)) || FARBEN[belegt.length % FARBEN.length] };
   if ($("#neue-kat-zusatz").checked) neu.zusatz = true;
   themenDaten.kategorien.push(neu);
+  themenDaten.themen.forEach((t) => { if (!t.kategorie && t.warIn === n) t.kategorie = n; });
   $("#neue-kat").value = "";
   $("#neue-kat-zusatz").checked = $("#neue-kat-zusatz").defaultChecked;
   themenAenderung();
@@ -1566,7 +1589,7 @@ async function ladePersonen() {
   $$(".person").forEach((el) => {
     const id = +el.dataset.id;
     const name = $("input:not(.wahl)", el);
-    $("img", el).onclick = () => personOeffnen(id, name.value).catch((e) => toast(e.message, true));
+    $("img", el).onclick = () => personOeffnen(id, name.value).catch(personenFehler);
     $(".bilder-link", el).onclick = (e) => { e.preventDefault(); personFilter(id, name.value); };
     let speichert = null;  // Eingabetaste bei wiederhergestelltem Entwurf: zusätzlich meldet der Browser die Änderung
     name.onchange = async () => {
@@ -1591,8 +1614,8 @@ async function ladePersonen() {
       }
       try {
         const r = await api(`/api/personen/${id}/name`, { json: { name: name.value } });
-        S.personenGeaendert = true;
         if (r.id !== id) personUmgezogen([id], r.id);
+        personenGeaendert();
         // Der Name einer Person ohne Gesichter wird wiederverwendet. Die war nirgends zu sehen: kein „zusammengeführt“ melden
         const mit = r.id !== id && (andere || personenDaten.find((x) => x.id === r.id));
         toast(mit ? `Mit ${mit.name} zusammengeführt` : name.value.trim() ? "Name gespeichert" : "Name entfernt");
@@ -1664,8 +1687,8 @@ async function ladeVorschlaege() {
       $$("button", el).forEach((b) => { b.disabled = true; });  // dauert bei vielen Gesichtern: nicht zweimal senden
       try {
         const erg = await api("/api/personen/vorschlag", { json: { ziel: g.person.id, ja, nein } });
-        S.personenGeaendert = true;
         if (ja.length) personUmgezogen([g.person.id, ...ja], erg.ziel);
+        personenGeaendert();
         toast(ja.length ? `${anzahlText(ja.length, "Gruppe", "Gruppen")} zu ${g.person.name || "dieser Person"} hinzugefügt` : "Gemerkt: andere Personen");
         await ladePersonen();
       } catch (e) {
@@ -1772,7 +1795,7 @@ async function pdAktion(pfad, daten, meldung) {
   pdAuswahlZeigen();
   try {
     await api(pfad, { json: { gesichter: ids, ...daten } });
-    S.personenGeaendert = true;
+    personenGeaendert();
     ids.forEach((g) => PD.wahl.delete(g));  // was inzwischen angeklickt wurde, bleibt markiert
     toast(meldung);
     await ladePersonen();  // aktualisiert auch die offene Gesichter-Ansicht
@@ -1818,8 +1841,8 @@ $("#pd-gruppe").onchange = async (e) => {
   if (ok !== true) return;
   try {
     const r = await personenVereinen(ziel, [PD.id]);
-    S.personenGeaendert = true;
     personUmgezogen([PD.id, ziel], r.ziel);
+    personenGeaendert();
     toast(`Zusammengeführt mit ${zielName}`);
     await ladePersonen();
     const neu = personenDaten.find((x) => x.id === r.ziel);
@@ -1833,7 +1856,7 @@ $("#personen-gruppieren").onclick = async () => {
   knopf.textContent = "Wird gruppiert …";
   try {
     const r = await api("/api/personen/neu-gruppieren", { method: "POST" });
-    S.personenGeaendert = true;
+    personenGeaendert();
     toast(`${anzahlText(r.personen, "Person", "Personen")}, ${anzahlText(r.zugeordnet, "Gesicht", "Gesichter")} zugeordnet`);
     await ladePersonen();
   } catch (e) { personenFehler(e); } finally { knopf.disabled = false; knopf.textContent = "Neu gruppieren"; }
@@ -1854,8 +1877,8 @@ $("#personen-zusammen").onclick = async () => {
   if (ok !== true) return;
   try {
     const r = await personenVereinen(ziel.id, uebrige.map((p) => p.id));
-    S.personenGeaendert = true;
     personUmgezogen(wahl.map((p) => p.id), r.ziel);
+    personenGeaendert();
     personenWahl.clear();
     toast(`Zusammengeführt${ziel.name ? ` zu ${ziel.name}` : ""}`);
     await ladePersonen();
