@@ -2155,6 +2155,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 # ein relativer Pfad hinge davon ab, aus welchem Ordner das Programm gestartet wurde
                 raise HTTPException(400, f"„{quelle}“ ist kein vollständiger Pfad. Bitte den ganzen Pfad angeben, "
                                          "z. B. D:\\Bilder, oder den Ordner über „Wählen …“ aussuchen.")
+            if qu not in alt and os.path.isfile(qu):
+                raise HTTPException(400, f"„{quelle}“ ist eine Datei, kein Ordner. Bitte den Ordner angeben, in dem sie liegt.")
             if qu not in alt and (qu == qn or qu.startswith(qn + os.sep)):
                 raise HTTPException(400, f"Dieser Ordner liegt im Quarantäne-Ordner ({quarantaene_ordner(z.e)}). "
                                          "Dort aussortierte Dateien liest der Index nie ein. Bitte einen anderen "

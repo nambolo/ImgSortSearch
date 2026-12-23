@@ -3152,6 +3152,36 @@ async function einstellungenOeffnen() {
   S.detailVeraltet = true;  // kleine Karte beim Bild
   if ($("#ansicht-einstellungen").classList.contains("aktiv")) ladeEinstellungen();
 }
+// Was mit „Speichern“ gespeichert wird (der Rest wird sofort gespeichert)
+function einstWerte() {
+  return {
+    arbeitszeit: {
+      aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
+      von: $("#e-von").value, bis: $("#e-bis").value,
+      kategorie: $("#e-az-kat").value, kategorie_freizeit: $("#e-fz-kat").value,
+    },
+    beschreibung: { aktiv: $("#e-beschreibung").checked },
+    gesichter: { aktiv: $("#e-gesichter").checked },
+    ocr: { modus: $("#e-ocr").value },
+    beschleunigung: $("#e-beschl").value,
+    schwelle: +$("#e-schwelle").value,
+    karte: { detail: $("#e-karte-detail").checked, online: $("#e-karte-online").checked },
+  };
+}
+// Nur das hier Geänderte speichern: was im anderen Fenster inzwischen gespeichert wurde, steht im Formular noch mit
+// dem alten Wert und würde sonst zurückgestellt
+let einstSpeichert = -1;  // einstNr des laufenden Speicherns
+let einstBasis = null;  // Formular, wie es zuletzt gefüllt oder gespeichert wurde
+function einstUnterschied(neu, alt) {
+  const erg = {};
+  for (const [k, v] of Object.entries(neu)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const teil = einstUnterschied(v, alt[k]);
+      if (Object.keys(teil).length) erg[k] = teil;
+    } else if (JSON.stringify(v) !== JSON.stringify(alt[k])) erg[k] = v;
+  }
+  return erg;
+}
 function ladeEinstellungen() {
   modelleZeigen();
   sicherungZeigen();
@@ -3184,6 +3214,7 @@ function ladeEinstellungen() {
   $("#e-schwelle-wert").textContent = (+e.schwelle).toLocaleString("de");
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
   $("#e-karte-online").checked = !!(e.karte && e.karte.online);
+  einstBasis = einstWerte();
   kartenSpeicher();
 }
 async function kartenSpeicher() {
@@ -3234,6 +3265,7 @@ async function modelleZeigen() {
     if (nr !== modelleNr) return;  // überholt: ein Modell stünde sonst als ungenutzt da, obwohl es gerade gewählt wurde
     modellListe = liste;
   } catch {
+    if (nr !== modelleNr) return;
     $("#e-modelle").innerHTML = `<div class="hinweis">Die Liste der Modelle konnte nicht geladen werden.</div>`;
     $("#e-modelle-entfernen").hidden = true;
     return;
@@ -3391,32 +3423,23 @@ $("#e-speichern").onclick = async () => {
   }
   // Pfad eingetippt, aber nicht auf „Hinzufügen“ geklickt: gehört dazu, sonst hieße es „Gespeichert“ ohne den Ordner
   if (!await quelleHinzufuegen()) return;
-  const neu = {
-    arbeitszeit: {
-      aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
-      von: $("#e-von").value, bis: $("#e-bis").value,
-      kategorie: $("#e-az-kat").value, kategorie_freizeit: $("#e-fz-kat").value,
-    },
-    beschreibung: { aktiv: $("#e-beschreibung").checked, ausfuehrlich: { aktiv: $("#e-lang").checked,
-      modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } },
-    gesichter: { aktiv: $("#e-gesichter").checked },
-    ocr: { modus: $("#e-ocr").value },
-    beschleunigung: $("#e-beschl").value,
-    drosselung: { aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value },
-    schwelle: +$("#e-schwelle").value,
-    karte: { detail: $("#e-karte-detail").checked, online: $("#e-karte-online").checked },
-  };
-  const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
+  if (einstSpeichert === einstNr) return;  // Doppelklick: genau das wird gerade gespeichert
+  const werte = einstWerte();
+  const nr = einstSpeichert = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
     const alt = S.einst;
-    S.einst = await einstSenden(neu);  // ohne die Bilder-Ordner: die sind schon gespeichert
+    // ohne die Bilder-Ordner: die sind schon gespeichert. Der Unterschied wird erst beim Senden bestimmt: bis dahin
+    // kann ein vorheriges Speichern fertig geworden sein
+    S.einst = await einstSenden(() => (einstBasis ? einstUnterschied(werte, einstBasis) : werte));
+    einstBasis = werte;
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
-    modelleZeigen();
+    ladeEinstellungen();  // zeigt auch, was im anderen Fenster gespeichert wurde
     toast("Gespeichert");
     await nachholenPruefen(alt, S.einst).catch(() => {});  // gespeichert ist trotzdem
   } catch (e) { toast(e.message, true); }
+  finally { if (einstSpeichert === nr) einstSpeichert = -1; }
 };
 
 // Gesichter, Beschreibungen oder Texterkennung neu eingeschaltet: die schon eingelesenen Bilder haben das noch nicht.
