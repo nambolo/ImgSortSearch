@@ -135,7 +135,7 @@ def _regel_trifft(regel: dict, z: dict) -> bool:
     n = 0
     if "kamera_enthaelt" in regel:
         n += 1
-        if not _enthaelt(f"{z.get('hersteller')} {z.get('modell')}", regel["kamera_enthaelt"]):
+        if not _enthaelt(f"{z.get('hersteller') or ''} {z.get('modell') or ''}", regel["kamera_enthaelt"]):
             return False
     if "pfad_enthaelt" in regel:
         n += 1
@@ -158,14 +158,17 @@ def _regel_trifft(regel: dict, z: dict) -> bool:
         dt = _datum(z)
         if dt is None:
             return False
-        if "wochentage" in regel:
-            n += 1
-            if dt.isoweekday() not in regel["wochentage"]:
-                return False
+        tag = dt.isoweekday()
         if "uhrzeit" in regel:
             n += 1
             von, bis = (_uhrzeit(s) for s in regel["uhrzeit"].replace("–", "-").split("-"))
+            if von > bis and dt.time() <= bis:  # "Freitag 22:00-06:00": Samstag früh gehört noch dazu (wie Arbeitszeit)
+                tag = tag - 1 or 7
             if not _uhrzeit_bekannt(dt) or not _im_zeitfenster(dt.time(), von, bis):
+                return False
+        if "wochentage" in regel:
+            n += 1
+            if tag not in regel["wochentage"]:
                 return False
     if "mit_gesichtern" in regel:
         n += 1
