@@ -28,7 +28,8 @@ from PIL import Image
 from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
-from .sortieren import MARKER, ProtokollFehler, _hash, _laufwerk_da, _sidecars, _verschieben, ordner_anlegen, vorhanden
+from .sortieren import (MARKER, ProtokollFehler, _hash, _laufwerk_da, _sidecars, _verschieben, fehler_text,
+                        ordner_anlegen, vorhanden)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -483,7 +484,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                 prot.write(json.dumps(e, ensure_ascii=False) + "\n")
                 prot.flush()
             except OSError as ex:
-                raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({ex})") from ex
+                raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({fehler_text(ex)})") from ex
 
         def verschieben(q: Path, z: Path):
             _verschieben(q, z)  # über Laufwerke: nie eine halbe Datei unter dem Zielnamen
@@ -505,7 +506,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             try:
                 fehlt = p is None or not p.exists()
             except OSError as ex:  # kein Zugriff, Lesefehler der Platte: nur diese Datei auslassen
-                fehler.append(f"{p}: {ex}")
+                fehler.append(f"{p}: {fehler_text(ex, p)}")
                 continue
             if fehlt:
                 fehler.append(f"Nicht gefunden: {p or i}")
@@ -530,7 +531,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                         except ProtokollFehler:
                             raise
                         except OSError as ex:
-                            fehler.append(f"{x}: {ex}")
+                            fehler.append(f"{x}: {fehler_text(ex, x)}")
                 else:
                     ziel = _quarantaene_ziel(quarantaene, lauf, p)
                     k = 1
@@ -557,12 +558,12 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                         except ProtokollFehler:
                             raise
                         except OSError as ex:
-                            fehler.append(f"{x}: {ex}")
+                            fehler.append(f"{x}: {fehler_text(ex, x)}")
             except ProtokollFehler as ex:
                 fehler.insert(0, f"{p}: {ex}")
                 break
             except Exception as ex:
-                fehler.append(f"{p}: {ex}")
+                fehler.append(f"{p}: {fehler_text(ex, p)}")
     finally:
         try:
             prot.close()
@@ -579,7 +580,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             except OSError:
                 pass
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
-            "fehler": fehler[:100]}
+            "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
 
 def _datei_kennung(p: Path) -> tuple[int, int] | None:

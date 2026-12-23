@@ -6,6 +6,7 @@ Modelldateien einmalig in ``daten/modelle`` geladen, danach geht alles offline.
 from __future__ import annotations
 
 import errno
+import hashlib
 import io
 import logging
 import os
@@ -18,7 +19,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, PngImagePlugin
 
 from .einstellungen import daten_ordner
 
@@ -31,12 +32,24 @@ except ImportError:
     pass
 
 Image.MAX_IMAGE_PIXELS = 300_000_000
+# Pillow verweigert PNG-Dateien mit mehr als 1 MB gepacktem Text oder Farbprofil. Photoshop (Bearbeitungsverlauf) und
+# Bildgeneratoren (Arbeitsablauf) schreiben mehr: solche heilen Bilder galten als kaputt
+PngImagePlugin.MAX_TEXT_CHUNK = 64 * 2 ** 20
+PngImagePlugin.MAX_TEXT_MEMORY = 256 * 2 ** 20
 
 
 def modell_ordner() -> Path:
     p = daten_ordner() / "modelle"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _fertig(tmp: Path, ziel: Path) -> None:
+    """Fertige Datei an ihren Platz legen, vorher wirklich auf die Platte schreiben: nach einem Stromausfall stand sonst
+    womöglich eine Datei voller Nullen da, die für immer als geladenes Modell galt."""
+    with open(tmp, "rb+") as f:
+        os.fsync(f.fileno())
+    tmp.replace(ziel)
 
 
 def lade_datei(urls: list[str], ziel: Path, stopp: threading.Event | None = None) -> Path:
@@ -50,7 +63,7 @@ def lade_datei(urls: list[str], ziel: Path, stopp: threading.Event | None = None
         try:
             log.info("Lade %s", url)
             _teil_laden(url, tmp, stopp=stopp)
-            tmp.replace(ziel)
+            _fertig(tmp, ziel)
             return ziel
         except InterruptedError:
             raise
@@ -116,7 +129,10 @@ def _als_rgb(img: Image.Image) -> Image.Image:
     bei PNG-Screenshots), 16-Bit-Graustufen (TIFF/PNG) richtig skaliert statt fast weiß."""
     if img.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F"):
         arr = np.asarray(img, dtype=np.float32)
-        hoch = float(arr.max()) or 1.0
+        gut = arr[np.isfinite(arr)]  # Messbilder (Wärmebild, Höhenkarte): Lücken als NaN, auch Werte unter 0
+        tief, hoch = (min(0.0, float(gut.min())), float(gut.max())) if gut.size else (0.0, 1.0)
+        arr = np.nan_to_num(arr, nan=tief, posinf=hoch, neginf=tief) - tief
+        hoch = hoch - tief or 1.0
         return Image.fromarray((arr / hoch * 255).clip(0, 255).astype(np.uint8), "L").convert("RGB")
     if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
@@ -171,6 +187,20 @@ def _vorschau_drehen(img: Image.Image, pfad: Path, exiftool: str) -> Image.Image
         return img
 
 
+def _ohne_vorschau(pfad: Path) -> Image.Image | None:
+    """Datei mit RAW-Endung, aber ohne eingebettete Vorschau: oft gar kein RAW, sondern ein umbenanntes JPEG oder TIFF."""
+    if pfad.suffix.lower() not in RAW_ENDUNGEN:
+        return None  # wurde schon normal versucht
+    try:
+        img = Image.open(pfad)
+        img.load()
+        return img
+    except Exception as ex:
+        if voruebergehend(ex):
+            raise
+        return None
+
+
 def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
     """Öffnet ein Bild (auch HEIC, RAW über die eingebettete Vorschau), richtig gedreht, RGB."""
     pfad = Path(pfad)
@@ -215,9 +245,12 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                     img = None
                     continue
                 break
+        if img is None:
+            img = _ohne_vorschau(pfad)
+            if img is None:
+                raise ValueError(f"{KEINE_VORSCHAU} {pfad.name}")
         else:
-            raise ValueError(f"{KEINE_VORSCHAU} {pfad.name}")
-        img = _vorschau_drehen(img, pfad, exiftool)
+            img = _vorschau_drehen(img, pfad, exiftool)
     img = richtig_drehen(img)
     if img.mode != "RGB":
         img = _als_rgb(img)
@@ -678,7 +711,7 @@ def gesichtsmodelle_laden() -> tuple[Path, Path]:
                 tmp = ziel.with_suffix(".part")
                 with zf.open(eintrag) as quelle, open(tmp, "wb") as f:
                     shutil.copyfileobj(quelle, f)
-                tmp.replace(ziel)
+                _fertig(tmp, ziel)
     except (zipfile.BadZipFile, StopIteration) as e:
         zip_pfad.unlink(missing_ok=True)  # beim nächsten Start neu laden
         raise RuntimeError(f"Gesichtsmodell-Archiv unbrauchbar: {e}")
@@ -714,7 +747,7 @@ def det_feste_groesse(quelle: Path, eingabe: int) -> Path:
         raise RuntimeError("keine Resize-Schicht gefunden")
     tmp = ziel.with_name(ziel.name + ".part")
     onnx.save(m, str(tmp))
-    tmp.replace(ziel)
+    _fertig(tmp, ziel)
     log.info("Gesichtsdetektor mit fester Größe %d angelegt (%d Resize-Schichten)", eingabe, geaendert)
     return ziel
 
@@ -758,7 +791,7 @@ def rec_ohne_flache_batchnorm(quelle: Path) -> Path:
             d[0].dim_param = "N"
     tmp = ziel.with_name(ziel.name + ".part")
     onnx.save(m, str(tmp))
-    tmp.replace(ziel)
+    _fertig(tmp, ziel)
     log.info("Gesichtsmerkmale für DirectML angepasst (%d BatchNormalization ersetzt)", geaendert)
     return ziel
 
@@ -808,6 +841,11 @@ def gesichts_qualitaet(score: float, kante: float, frontal: float, schaerfe: flo
     return float(q_score * (0.4 + 0.6 * q_groesse) * (0.3 + 0.7 * q_frontal) * (0.5 + 0.5 * q_schaerfe))
 
 
+def _modell_kaputt(ex: Exception) -> bool:
+    """Meldet onnxruntime eine unlesbare Modelldatei (nicht: Speicher voll, Grafikkarte)?"""
+    return "INVALID_PROTOBUF" in str(ex)
+
+
 class GesichtsModell:
     """Gesichter finden (SCRFD), ausrichten und Merkmale berechnen (ArcFace). Läuft mit onnxruntime."""
 
@@ -826,8 +864,17 @@ class GesichtsModell:
         self._anker: dict = {}
         self._lock = threading.Lock()
         self.geraet_name = "CPU (Prozessor)"
-        self.det = self._sitzung(self._dateien[0])
-        self.rec = self._sitzung(self._dateien[1])
+        try:
+            self.det, self.rec = (self._sitzung(p) for p in self._dateien)
+        except Exception as e:
+            if not _modell_kaputt(e):
+                raise
+            # Modelldatei beschädigt (z. B. Stromausfall): neu laden, sonst gäbe es nie wieder Gesichter
+            log.warning("Gesichtsmodell beschädigt, lade es neu: %s", e)
+            for p in self._dateien:
+                Path(p).unlink(missing_ok=True)
+            self._dateien = gesichtsmodelle_laden()
+            self.det, self.rec = (self._sitzung(p) for p in self._dateien)
         self.det_in = self.det.get_inputs()[0].name
         self.rec_in = self.rec.get_inputs()[0].name
         self._auf_gpu: set[str] = set()
@@ -898,6 +945,12 @@ class GesichtsModell:
                     break
                 except Exception as e:
                     fehler = e
+                    if _modell_kaputt(e) and Path(pfad) != Path(original):  # angepasste Fassung beim nächsten Laden neu anlegen
+                        try:
+                            Path(pfad).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        break
             if fehler is not None:
                 log.warning("Gesichtsmodell %s mit DirectML nicht möglich, nutze den Prozessor: %s", name, fehler)
         self._name_setzen()
@@ -1272,10 +1325,12 @@ class ModellDownload:
             ziel.mkdir(parents=True, exist_ok=True)
             # auf einen festen Stand des Modells festlegen, damit alle Dateien zusammenpassen
             sha = self._json(f"{self.endpunkt}/api/models/{modell}").get("sha") or "main"
-            dateien = dateien_waehlen(self._json(f"{self.endpunkt}/api/models/{modell}/tree/{sha}"))
+            baum = self._json(f"{self.endpunkt}/api/models/{modell}/tree/{sha}")
+            dateien = dateien_waehlen(baum)
             if not any(p.endswith((".safetensors", ".bin")) for p, _ in dateien):
                 raise RuntimeError("keine Gewichtsdatei im Modell gefunden")
             self.status["gesamt"] = sum(g for _, g in dateien)
+            summen = {x["path"]: (x.get("lfs") or {}).get("oid") or "" for x in baum}
             schon = 0
             for pfad, groesse in dateien:
                 if self._stop.is_set():
@@ -1286,7 +1341,7 @@ class ModellDownload:
                     schon += datei.stat().st_size
                     self.status["fertig"] = schon
                     continue
-                self._datei_laden(f"{self.endpunkt}/{modell}/resolve/{sha}/{pfad}", datei, groesse, schon)
+                self._datei_laden(f"{self.endpunkt}/{modell}/resolve/{sha}/{pfad}", datei, groesse, schon, summen.get(pfad, ""))
                 schon += datei.stat().st_size
                 self.status["fertig"] = schon
             (ziel / "vollstaendig.json").write_text(json.dumps({"modell": modell, "stand": sha,
@@ -1305,14 +1360,20 @@ class ModellDownload:
         finally:
             self.status["laeuft"] = False
 
-    def _datei_laden(self, url: str, datei: Path, groesse: int, davor: int):
-        """Lädt in eine .part-Datei und setzt einen abgebrochenen Download fort."""
+    def _datei_laden(self, url: str, datei: Path, groesse: int, davor: int, summe: str = ""):
+        """Lädt in eine .part-Datei und setzt einen abgebrochenen Download fort. ``summe``: SHA-256 laut HuggingFace."""
         teil = datei.with_name(datei.name + ".part")
 
         def melden(geladen):
             self.status["fertig"] = davor + geladen
         _teil_laden(url, teil, groesse, fortschritt=melden, stopp=self._stop)
-        teil.replace(datei)
+        if len(summe) == 64:  # der Teil von früher kann nach einem Stromausfall Lücken haben, die Größe stimmt dann trotzdem
+            with open(teil, "rb") as f:
+                ist = hashlib.file_digest(f, "sha256").hexdigest()
+            if ist != summe.lower():
+                teil.unlink()
+                raise RuntimeError(f"{datei.name} kam beschädigt an, bitte noch einmal laden")
+        _fertig(teil, datei)
 
 
 def saetze_trennen(text: str) -> list[str]:

@@ -15,7 +15,8 @@ GMEM_MOVEABLE = 0x0002
 DROPEFFECT_COPY = 1
 
 
-def dateien_kopieren(pfade: list[str]) -> None:
+def dateien_kopieren(pfade: list[str]) -> int:
+    """Liefert, wie viele der Dateien es noch gibt und kopiert wurden."""
     pfade = [str(Path(p).resolve()) for p in pfade if Path(p).exists()]
     if not pfade:
         raise ValueError("Keine vorhandenen Dateien ausgewählt.")
@@ -26,6 +27,7 @@ def dateien_kopieren(pfade: list[str]) -> None:
     except Exception as ex:  # z. B. Zwischenablage gerade von einem anderen Programm belegt
         log.warning("Zwischenablage direkt nicht möglich (%s), versuche PowerShell", ex)
         _per_powershell(pfade)
+    return len(pfade)
 
 
 def _dropfiles_daten(pfade: list[str]) -> bytes:
@@ -98,7 +100,7 @@ def _per_powershell(pfade: list[str]) -> None:
     skript = Path(__file__).with_name("zwischenablage.ps1")
     try:
         proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass",
-                               "-File", str(skript), liste], text=True, capture_output=True, timeout=60,
+                               "-File", str(skript), liste], text=True, errors="replace", capture_output=True, timeout=60,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         Path(liste).unlink(missing_ok=True)
