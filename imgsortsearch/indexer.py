@@ -249,12 +249,18 @@ class Modelle:
                 self.fehler.pop(name, None)
                 self._geladen_mit.pop(name, None)
             if getattr(self, attr) is None and name not in self.fehler:
-                try:
-                    setattr(self, attr, fabrik())
-                    self._geladen_mit[name] = schluessel
-                except Exception as ex:
-                    log.exception("Modell %s nicht verfügbar", name)
-                    self.fehler[name] = str(ex)
+                for versuch in range(2):
+                    try:
+                        setattr(self, attr, fabrik())
+                        self._geladen_mit[name] = schluessel
+                        self.fehler.pop(name, None)
+                        break
+                    except Exception as ex:
+                        log.exception("Modell %s nicht verfügbar", name)
+                        self.fehler[name] = str(ex)
+                    # nach dem except: die Fehlermeldung hält die Datei sonst offen, Windows löscht sie dann nicht
+                    if versuch or name not in ("clip", "beschreiber", "ausfuehrlich") or not modelle.genullte_entfernen():
+                        break
             return getattr(self, attr)
 
     def clip(self):

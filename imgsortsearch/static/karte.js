@@ -59,7 +59,7 @@ function karteAnlegen() {
   K.kacheln = grundkarte(K.karte);
   K.online = !!(S.einst.karte && S.einst.karte.online);
   K.gruppe = L.markerClusterGroup({
-    chunkedLoading: true, showCoverageOnHover: false, zoomToBoundsOnClick: false, spiderfyOnMaxZoom: false,
+    showCoverageOnHover: false, zoomToBoundsOnClick: false, spiderfyOnMaxZoom: false,
     maxClusterRadius: 64, iconCreateFunction: gruppenIcon,
   });
   const gruppeZeigen = (e) => { if (!K.auswahlModus) zeigeFotos(e.layer.getAllChildMarkers()); };
@@ -104,7 +104,22 @@ function kopienWechseln() {
   const marker = um.map(([m]) => m);
   K.gruppe.removeLayers(marker);
   um.forEach(([m, p]) => m.setLatLng(p));
-  K.gruppe.addLayers(marker);
+  inGruppe(marker);
+}
+// Viele Fotos nach und nach in die Gruppe legen, damit die Oberfläche bedienbar bleibt. Nicht „chunkedLoading“ von
+// markercluster: das lässt sich nicht abbrechen, und nach einem Filterwechsel kamen die alten Fotos wieder dazu.
+function inGruppe(marker) {
+  const nr = K.gruppeNr;
+  let i = 0;
+  const weiter = () => {
+    const seit = performance.now();
+    while (nr === K.gruppeNr && i < marker.length && performance.now() - seit < 150) {
+      K.gruppe.addLayers(marker.slice(i, i + 2000));
+      i += 2000;
+    }
+    if (nr === K.gruppeNr && i < marker.length) setTimeout(weiter, 20);
+  };
+  weiter();
 }
 // Liegt das Foto im Rechteck, gleich auf welcher Kopie der Weltkarte?
 function imRechteck(grenzen, m) {
@@ -120,14 +135,15 @@ async function kartenHinweis() {
   if (K.getrennt) K.wiederTimer = setTimeout(wiederVerbinden, 10000);
   if (!K.info.online) {
     h.innerHTML = `Offline-Karte: nur Ländergrenzen${K.info.kacheln ? " und schon geladene Kartenbilder" : ""}. Für Straßen und Orte
-      unter <a data-einst>Einstellungen → Karte</a> „Kartenmaterial aus dem Internet laden“ einschalten.`;
+      unter <a href="#" data-einst>Einstellungen → Karte</a> „Kartenmaterial aus dem Internet laden“ einschalten.`;
     h.hidden = false;
   } else if (K.info.offline) {
     h.innerHTML = `Keine Verbindung zum Kartenserver${K.info.fehler ? ` (${esc(K.info.fehler)})` : ""}. Es werden nur schon geladene Kartenbilder gezeigt.`;
     h.hidden = false;
   } else h.hidden = true;
   const a = $("[data-einst]", h);
-  if (a) a.onclick = () => {
+  if (a) a.onclick = (ev) => {
+    ev.preventDefault();
     zeige("einstellungen");
     // auf kleinen Bildschirmen liegt der Schalter unten: hinscrollen
     setTimeout(() => $("#e-karte-online")?.closest(".feld, label, div")?.scrollIntoView({ block: "center" }), 50);
@@ -162,8 +178,22 @@ function kartenParameter() {
 async function ladePunkte(anpassen) {
   // schnell hintereinander gewechselte Filter: nur die letzte Antwort zählt
   const nr = K.ladeNr = (K.ladeNr || 0) + 1;
-  const r = await api("/api/karte/punkte?" + kartenParameter());
+  // auch wenn dieses Laden von einem neueren überholt wird (Indexlauf fertig): eingepasst wird trotzdem
+  K.einpassen = anpassen = !!(anpassen || K.einpassen);
+  const filter = [$("#k-kategorie").value, $("#k-jahr").value];
+  let r;
+  try { r = await api("/api/karte/punkte?" + kartenParameter()); }
+  catch (e) {
+    if (nr !== K.ladeNr) return false;
+    // nicht geladen: die Karte zeigt weiter die alten Fotos, also auch wieder den Filter dazu
+    K.einpassen = false;
+    if (K.filter) [$("#k-kategorie").value, $("#k-jahr").value] = K.filter;
+    throw e;
+  }
   if (nr !== K.ladeNr) return false;
+  K.filter = filter;
+  K.einpassen = false;
+  K.gruppeNr = nr;  // was von den vorigen Fotos noch in die Gruppe sollte, entfällt
   K.punkte = r.punkte;
   K.orte = r.orte;
   K.gruppe.clearLayers();
@@ -175,7 +205,7 @@ async function ladePunkte(anpassen) {
     K.marker.set(id, m);
     return m;
   });
-  K.gruppe.addLayers(neu);
+  inGruppe(neu);
   K.geladen = true;
   if (!anpassen) kopienWechseln();
   gezeigteAuffrischen();
@@ -225,6 +255,7 @@ async function ladeKarte() {
     $("#k-jahr").value = "";
     fotosSchliessen();
     if (K.auswahlModus) K.auswahlEnde();
+    K.einpassen = false;
     K.ladeNr = (K.ladeNr || 0) + 1;  // was noch mit den alten Filtern unterwegs ist, gilt nicht mehr
   }
   const getrennt = K.getrennt;

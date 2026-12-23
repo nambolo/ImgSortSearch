@@ -93,6 +93,7 @@ def main(argv=None) -> int:
         time.sleep(0.1)
     if not server.started:
         logging.getLogger(__name__).error("Server konnte nicht starten (Port %s)", port)
+        _instanz_merken(FEHLER_OFFEN)
         fehler_melden(f"ImgSortSearch konnte nicht starten (Port {port}).\n\n"
                       f"Einzelheiten stehen in {logdatei}")
         return 1
@@ -115,11 +116,12 @@ def main(argv=None) -> int:
             zustand.fenster = fenster
             # Browserdaten (localStorage, Cache) im Datenordner statt im Benutzerprofil, und dauerhaft
             webview.start(private_mode=False, storage_path=str(daten_ordner() / "fenster"))
-            return _beenden(zustand, server, t)
         except Exception:
             # z. B. fehlende WebView2-Laufzeit: dann eben im Browser
             logging.getLogger(__name__).exception("Eigenes Fenster nicht möglich, öffne den Browser")
             zustand.fenster = None
+        else:
+            return _beenden(zustand, server, t)
 
     zustand.im_browser = True
     webbrowser.open(fenster_url)
@@ -200,6 +202,8 @@ def _abhilfe(ex: Exception) -> str:
     ordner = os.environ.get("IMGSORTSEARCH_HOME") or str(PROGRAMM_ORDNER / "daten")
     if isinstance(ex, ImportError):
         return "Ein Programmpaket fehlt. Bitte install.bat (oder update.bat) noch einmal ausführen."
+    if isinstance(ex, (SyntaxError, UnicodeDecodeError)):  # nach einem Stromausfall z. B. eine Datei voller Nullen
+        return "Programmdateien sind beschädigt. Bitte update.bat ausführen (Bilder, Index und Einstellungen bleiben erhalten)."
     if isinstance(ex, PermissionError):
         return (f"Im Datenordner {ordner} darf das Programm nicht schreiben. Bitte den Programmordner an einen Ort "
                 "mit Schreibrechten legen (z. B. D:\\ImgSortSearch, nicht „Programme“) und install.bat ausführen.")

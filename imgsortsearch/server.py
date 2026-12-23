@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -64,6 +65,8 @@ class Zustand:
         self.karte_auswahl: dict[str, list[int]] = {}
         self.karte_auswahl_nr = itertools.count(1)
         self.aussortieren_lock = threading.Lock()  # Aussortieren und Rückgängig (verschieben Dateien)
+        # was unter der Sperre läuft: {"text", "protokoll_id", "zurueck"}, für die Oberfläche (siehe dateien_lauf)
+        self.dateien_lauf_stand: dict | None = None
         # Während Dateien verschoben werden, keinen Indexlauf starten (auch nicht automatisch nach einem
         # Download oder über "Neu beschreiben"): er läse die Ordner halb verschoben ein und trüge Bilder aus
         self.indexer.sperre = self.dateien_sperre
@@ -105,6 +108,16 @@ class Zustand:
                 f"Die Index-Datei war beschädigt oder verschwunden und wurde neu angelegt. Aus der Sicherung vom {zeit} "
                 f"wiederhergestellt: {n} benannte {'Person' if n == 1 else 'Personen'} und {m} {'Bild' if m == 1 else 'Bilder'} mit Kategorien von Hand. "
                 "Bitte links unten „Index aktualisieren“ anklicken, damit alle Bilder wieder eingelesen werden."}
+
+    @contextmanager
+    def dateien_lauf(self, text: str, protokoll_id: int | None = None):
+        """Aussortieren, Retten oder Rückgängig für die Oberfläche sichtbar machen, auch nach dem Neuladen der Seite.
+        Nur aufrufen, wer ``aussortieren_lock`` hält. ``protokoll_id``: dieser Lauf wird gerade zurückgenommen."""
+        self.dateien_lauf_stand = {"text": text, "protokoll_id": protokoll_id, "zurueck": protokoll_id is not None}
+        try:
+            yield
+        finally:
+            self.dateien_lauf_stand = None
 
     def dateien_sperre(self) -> str:
         if self.sortier_status["laeuft"]:
@@ -231,8 +244,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def zusatz_liste(r) -> list[str]:
         return [k for k in (r["zusatz"] or "").split(",") if k]
 
+    def bild_stand(r) -> str:
+        """Hängt an den Bildadressen: ändert sich die Datei oder ihre Vorschau (entsteht erst bei der Analyse), ändert
+        sich die Adresse. Sonst zeigte der Browser bis zum Neuladen der Seite weiter das alte Bild."""
+        return f'{int((r["mtime"] or 0) * 1000):x}-{r["groesse"] or 0:x}-{r["schritt_clip"] or 0}'
+
     def kurz(r) -> dict:
-        return {"id": r["id"], "pfad": r["pfad"], "name": Path(r["pfad"]).name, "datum": r["datum"],
+        return {"id": r["id"], "stand": bild_stand(r), "pfad": r["pfad"], "name": Path(r["pfad"]).name, "datum": r["datum"],
                 "kategorie": r["kategorie"], "manuell": r["kategorie_manuell"] is not None,
                 "zusatz": zusatz_liste(r),
                 "sicherheit": r["sicherheit"], "tags": r["tags"] or "", "beschreibung": r["beschreibung"] or "",
@@ -717,6 +735,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         r = bild_oder_404(bild_id)
         d = {k: r[k] for k in r.keys() if k not in ("clip", "suchtext", "beschreibung_lang_vek")}
         d["name"] = Path(r["pfad"]).name
+        d["stand"] = bild_stand(r)
+        d["aehnlich_moeglich"] = r["clip"] is not None
         d["zusatz"] = zusatz_liste(r)
         d["zusatz_hand"] = {h["kategorie"]: bool(h["an"]) for h in z.db.abfrage(
             "SELECT kategorie, an FROM bild_zusatz WHERE bild_id=?", (bild_id,))}
@@ -811,6 +831,28 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             alle_neu_einordnen(z.db, z.e, z.m, nur=[bild_id])
         except Exception:
             log.exception("Einordnen nach dem Bearbeiten der Metadaten fehlgeschlagen: %s", p)
+        try:
+            _drehung_nachfuehren(bild_id, p)
+        except Exception:
+            log.exception("Vorschau nach dem Bearbeiten der Metadaten nicht erneuert: %s", p)
+
+    def _drehung_nachfuehren(bild_id: int, p: Path) -> None:
+        """Ausrichtung (Orientation) geändert: Vorschau neu, und beim nächsten Indexlauf neu analysieren (Gesichter
+        lägen sonst an der falschen Stelle). exiftool lässt Zeit und oft auch die Größe der Datei gleich, der
+        Indexlauf merkt davon nichts."""
+        alt = vorschau_pfad(bild_id)
+        if not alt.exists():
+            return
+        img = modelle.bild_laden(p, max_kante=800)
+        with Image.open(alt) as v:
+            quer = (v.width > v.height) != (img.width > img.height) and v.width != v.height
+            klein = [np.asarray(x.convert("L").resize((32, 32)), dtype=np.int16) for x in (v, img)]
+        if not quer and np.abs(klein[0] - klein[1]).mean() < 4:  # bis auf Rundung und JPEG-Rauschen gleich
+            return
+        vorschau_erzeugen(bild_id, img)
+        with z.db.verbindung() as v:
+            v.execute("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, schritt_beschreibung=0, "
+                      "schritt_lang=0 WHERE id=?", (bild_id,))
 
     def _bild_antwort(p: Path, request: Request):
         """Zwischengespeichertes Bild mit ETag; der Browser fragt jedes Mal kurz nach (no-cache)."""
@@ -854,16 +896,26 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(404)
         cache = daten_ordner() / "gesichter" / f"{gesicht_id}.jpg"
         if not cache.exists():
+            aus_vorschau = False
             try:
                 img = modelle.bild_laden(Path(g["pfad"]), max_kante=2000)
             except Exception:
-                raise HTTPException(404, "Bild nicht lesbar")
+                # Laufwerk abgezogen, Datei verschoben: grober Ausschnitt aus der gespeicherten Vorschau
+                try:
+                    img = modelle.bild_laden(vorschau_pfad(g["bild_id"]), max_kante=2000)
+                    aus_vorschau = True
+                except Exception:
+                    raise HTTPException(404, "Bild nicht lesbar")
             w, h = img.size
             rand = 0.25
             x0, y0 = (g["x"] - g["w"] * rand) * w, (g["y"] - g["h"] * rand) * h
             x1, y1 = (g["x"] + g["w"] * (1 + rand)) * w, (g["y"] + g["h"] * (1 + rand)) * h
             ausschnitt = img.crop((max(0, int(x0)), max(0, int(y0)), min(w, int(x1)), min(h, int(y1))))
             ausschnitt.thumbnail((200, 200))
+            if aus_vorschau:  # nicht behalten: ist die Datei wieder da, soll der scharfe Ausschnitt kommen
+                puffer = io.BytesIO()
+                ausschnitt.save(puffer, "JPEG", quality=85)
+                return Response(puffer.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
             jpeg_speichern(cache, ausschnitt, quality=85)
         return _bild_antwort(cache, request)
 
@@ -1093,7 +1145,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def personen_pruefen(*ids) -> None:
         """Gibt es diese Personen noch? Nach einem Neugruppieren (läuft nach jedem Indexlauf von selbst)
         oder Zusammenführen kann die angezeigte Liste veraltet sein: dann eine verständliche Meldung
-        statt eines Serverfehlers oder einer Änderung, die still ins Leere geht."""
+        statt eines Serverfehlers oder einer Änderung, die still ins Leere geht.
+        Vor einer Änderung mit z.db.schreib_lock aufrufen und die Sperre bis zu ihrem Ende halten: sonst löst ein
+        gerade endendes Neugruppieren die Person zwischen Prüfen und Ändern auf."""
         ids = {int(i) for i in ids}
         if not ids:
             return
@@ -1105,8 +1159,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personen/{person_id}/name")
     def person_benennen(person_id: int, daten: dict = Body(...)):
-        personen_pruefen(person_id)
-        return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
+        with z.db.schreib_lock:
+            personen_pruefen(person_id)
+            return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
 
     vorschlag_cache: dict = {}
 
@@ -1121,25 +1176,29 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/personen/vorschlag")
     def personen_vorschlag_anwenden(daten: dict = Body(...)):
-        personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
-        ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
-                                           [int(i) for i in daten.get("nein", [])])
+        with z.db.schreib_lock:
+            personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
+            ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
+                                               [int(i) for i in daten.get("nein", [])])
         return {"ziel": ziel}
 
     @app.post("/api/personen/verschieden")
     def personen_verschieden(daten: dict = Body(...)):
-        personen_pruefen(daten["a"], daten["b"])
-        personen.verschieden_merken(z.db, int(daten["a"]), int(daten["b"]))
+        with z.db.schreib_lock:
+            personen_pruefen(daten["a"], daten["b"])
+            personen.verschieden_merken(z.db, int(daten["a"]), int(daten["b"]))
         return {"ok": True}
 
     @app.post("/api/personen/zusammenfuehren")
     def person_zusammen(daten: dict = Body(...)):
-        personen_pruefen(daten["ziel"], *daten["quellen"])
-        ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
+        with z.db.schreib_lock:
+            personen_pruefen(daten["ziel"], *daten["quellen"])
+            ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
         return {"ok": True, "ziel": ziel}
 
     @app.get("/api/personen/{person_id}/gesichter")
     def person_gesichter(person_id: int):
+        personen_pruefen(person_id)
         n = z.db.eins("SELECT COUNT(*) AS n FROM gesichter WHERE person_id=? AND ignoriert=0", (person_id,))["n"]
         return {"gesichter": personen.person_gesichter(z.db, person_id), "gesamt": n}
 
@@ -1163,16 +1222,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/nicht-diese-person")
     def gesichter_ablehnen(daten: dict = Body(...)):
-        ids = _gesicht_ids(daten)
-        if daten.get("person"):
-            # Nach einem Neugruppieren gehört ein Gesicht der offenen Ansicht womöglich schon jemand anderem: es würde
-            # sonst dort abgelehnt, bei der Person, zu der es richtig gehört
-            da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE person_id=? AND id IN (SELECT value FROM "
-                           "json_each(?))", (int(daten["person"]), json.dumps(ids)))["n"]
-            if da < len(set(ids)):
-                raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
-                                         "neu laden und es noch einmal versuchen.")
-        personen.nicht_diese_person(z.db, ids)
+        with z.db.schreib_lock:  # wie bei personen_pruefen: zwischen Prüfen und Ändern darf nichts dazwischenkommen
+            ids = _gesicht_ids(daten)
+            if daten.get("person"):
+                # Nach einem Neugruppieren gehört ein Gesicht der offenen Ansicht womöglich schon jemand anderem: es
+                # würde sonst dort abgelehnt, bei der Person, zu der es richtig gehört
+                da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE person_id=? AND id IN (SELECT value FROM "
+                               "json_each(?))", (int(daten["person"]), json.dumps(ids)))["n"]
+                if da < len(set(ids)):
+                    raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
+                                             "neu laden und es noch einmal versuchen.")
+            personen.nicht_diese_person(z.db, ids)
         return {"ok": True}
 
     def _regeln_mit_gesichtern_anwenden():
@@ -1182,16 +1242,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
-        personen.kein_gesicht(z.db, _gesicht_ids(daten))
+        with z.db.schreib_lock:
+            personen.kein_gesicht(z.db, _gesicht_ids(daten))
         _regeln_mit_gesichtern_anwenden()
         return {"ok": True}
 
     @app.post("/api/gesichter/zuweisen")
     def gesichter_zuweisen(daten: dict = Body(...)):
-        if int(daten.get("person") or 0):
-            personen_pruefen(daten["person"])
-        pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
-                                daten.get("name", ""))
+        with z.db.schreib_lock:
+            if int(daten.get("person") or 0):
+                personen_pruefen(daten["person"])
+            pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
+                                    daten.get("name", ""))
         _regeln_mit_gesichtern_anwenden()
         return {"person": pid}
 
@@ -1260,7 +1322,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         """``s["beschreibung"]``: beste (ausführlich, sonst kurz) | kurz | keine. ``ids``: nur diese Bilder."""
         wahl = (s or {}).get("beschreibung", "beste")
         if ids is not None:
-            ids = [int(i) for i in ids]  # nicht kürzen: sonst blieben bei sehr vielen markierten Bildern still welche aus
+            # nicht kürzen: sonst blieben bei sehr vielen markierten Bildern still welche aus. Doppelte nur einmal
+            ids = list(dict.fromkeys(int(i) for i in ids))
             zeilen = []
             for start in range(0, len(ids), 500):
                 teil = ids[start:start + 500]
@@ -1299,6 +1362,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not Path(ziel).is_absolute():
             raise HTTPException(400, f"Bitte für den Zielordner einen vollständigen Pfad angeben, z. B. "
                                      f"D:\\Fotos sortiert (nicht nur „{ziel}“).")
+        # sonst versprach die Vorschau, dass alles klappt, und der Lauf scheiterte an jedem einzelnen Bild
+        da = Path(ziel)
+        while not os.path.lexists(da) and da != da.parent:
+            da = da.parent
+        if not os.path.lexists(da):
+            raise HTTPException(400, f"Das Laufwerk {da} ist nicht da. Bitte anschließen oder einen anderen Zielordner "
+                                     "wählen.")
+        if da.is_file():
+            raise HTTPException(400, f"Der Zielordner geht so nicht: {da} ist eine Datei, kein Ordner.")
         def norm(p):
             return os.path.normcase(os.path.abspath(str(p))).rstrip("\\/")
         q = norm(quarantaene_ordner(z.e))
@@ -1517,6 +1589,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if p["id"] == z.sortier_status.get("protokoll_id"):
                     p["beschreibung"] = p["beschreibung"].replace(", abgebrochen", ", läuft …")
                     p["laeuft"] = True
+        lauf = z.dateien_lauf_stand
+        for p in liste if lauf else ():
+            if p["id"] != lauf["protokoll_id"]:
+                continue
+            if lauf["zurueck"]:
+                p["zurueck_laeuft"] = True
+            else:  # heißt in der DB bis zum Ende "…, abgebrochen"
+                p["beschreibung"] = p["beschreibung"].replace(", abgebrochen", ", läuft …")
+                p["laeuft"] = p["aussortieren"] = True
         return {"protokolle": liste}
 
     @app.post("/api/protokolle/{pid}/rueckgaengig")
@@ -1534,7 +1615,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                                          "dann rückgängig machen.")
             _nicht_bei_dublettensuche()
             _nicht_bei_dateipruefung()
-            return _rueckgaengig(pid, True)
+            with z.dateien_lauf("Ein Lauf wird rückgängig gemacht …", pid):
+                return _rueckgaengig(pid, True)
         finally:
             z.aussortieren_lock.release()
 
@@ -1676,6 +1758,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ergebnis = dubletten.gespeicherte_zusammenfassung(z.dubletten_datei)
         d = z.e.get("dubletten") or {}
         return {"status": z.dubletten.status, "ergebnis": ergebnis, "mit_gruppen": gruppen,
+                "arbeitet": (z.dateien_lauf_stand or {}).get("text"),
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
 
@@ -1726,7 +1809,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not z.aussortieren_lock.acquire(blocking=False):
             raise HTTPException(409, "Es wird gerade schon aussortiert.")
         try:
-            return _dubletten_bereinigen(daten)
+            with z.dateien_lauf("Dateien werden aussortiert …"):
+                return _dubletten_bereinigen(daten)
         finally:
             z.aussortieren_lock.release()
 
@@ -1751,6 +1835,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             z.e.aktualisieren({"dubletten": neu})
         d = z.e["dubletten"]
         weg, behalten, ausgelassen, fertig_nr = [], set(), [], []
+        ungleich: set[int] = set()  # aus exakt gleichen Gruppen, seit der Suche bearbeitet
+        exakt = {g["nr"] for g in (z.dubletten_ergebnis or {}).get("gruppen", []) if g["art"] == "exakt"}
         schon_weg = 0  # Gruppen, die es im Ergebnis nicht mehr gibt
         fehlen = set()  # Dateien, die es nicht mehr gibt (z. B. im Explorer gelöscht)
         bekannt = {g["nr"]: {b["id"] for b in g["bilder"]} for g in (z.dubletten_ergebnis or {}).get("gruppen", [])}
@@ -1781,7 +1867,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # SQLite neu, dann gehörte sie einer fremden Datei und alle Exemplare kämen weg.
             # Ebenso darf es seit der Suche nicht verändert sein (zugeschnitten, abgeschnitten, ersetzt): sonst
             # kämen die unveränderten Fassungen weg, und nur die veränderte bliebe.
-            da, veraendert, vermisst = False, None, None
+            da, veraendert, vermisst = None, None, None
             for r in z.db.abfrage(f"SELECT id, pfad FROM bilder WHERE id IN ({','.join('?' * len(b))})", list(b)):
                 e = erwartet.get(r["id"])
                 if not sortieren.vorhanden(r["pfad"]):
@@ -1798,8 +1884,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if e is not None and stand[0] != e["groesse"]:
                     veraendert = r["pfad"]
                     continue
-                da = True
-            if not da:
+                da = r["id"]
+            if da is None:
                 # nur diese Gruppe auslassen: bei tausenden Gruppen scheiterte sonst alles an einer
                 ausgelassen.append(f"Bild zum Behalten seit der Suche verändert, Gruppe bleibt unverändert: {veraendert}"
                                    if veraendert else "Das Bild zum Behalten ist nicht mehr da, aus dieser Gruppe wurde "
@@ -1807,6 +1893,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 continue
             behalten |= b
             weg += [int(i) for i in g.get("weg", [])]
+            if g.get("nr") in exakt:
+                # gleich groß, aber anderer Inhalt (z. B. Bewertung im Explorer, gleich lange Beschreibung)
+                ungleich |= dubletten.nicht_mehr_gleich(z.db, da, [int(i) for i in g.get("weg", [])])
             fertig_nr.append(g)
         if schon_weg:
             ausgelassen.append("Schon bereinigt oder nicht mehr vorhanden: "
@@ -1823,6 +1912,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         erwartet_alle = {bb["id"]: bb["pfad"] for gg in (z.dubletten_ergebnis or {}).get("gruppen", [])
                          for bb in gg["bilder"]}
         weg, veraltet = _wie_bei_der_suche([i for i in weg if i not in behalten])
+        veraltet += [f"Seit der Suche verändert, bleibt liegen: {p}"
+                     for p in _pfade_von([i for i in weg if i in ungleich]).values()]
+        weg = [i for i in weg if i not in ungleich]
         veraltet = ausgelassen + veraltet
         quarantaene = quarantaene_ordner(z.e)
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
@@ -1894,6 +1986,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 self.id = v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                                     (datei, datetime.now().isoformat(timespec="seconds"),
                                      self.text + ", abgebrochen")).lastrowid
+            if z.dateien_lauf_stand:
+                z.dateien_lauf_stand["protokoll_id"] = self.id
             try:  # für Rückgängig: Kategorien, Personen und Analyse der Bilder, die gleich aus dem Index fallen
                 ausgetragen.merken(z.db, self.ids, ausgetragen.datei_zu(datei), z.e["quellen"])
             except (sqlite3.Error, OSError):
@@ -2013,7 +2107,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def pruefung_lesen():
         d = z.e.get("dubletten") or {}
         # während des Laufs nur den Fortschritt (die Liste braucht den ganzen Index, die Oberfläche fragt oft)
-        laeuft = z.pruefung.status["laeuft"]
+        arbeitet = (z.dateien_lauf_stand or {}).get("text")
+        laeuft = z.pruefung.status["laeuft"] or bool(arbeitet)
         dateien = None if laeuft else dateipruefung.liste(z.db)
         if dateien:
             # schon gerettet: die Oberfläche bietet „Retten“ dann nicht erneut an und warnt beim Aussortieren nicht
@@ -2021,7 +2116,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             for x in dateien:
                 if x["pfad"] in schon:
                     x["gerettet"] = schon[x["pfad"]]
-        return {"status": z.pruefung.status, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
+        return {"status": z.pruefung.status, "arbeitet": arbeitet, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
                 "dateien": dateien,
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
@@ -2074,7 +2169,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not z.aussortieren_lock.acquire(blocking=False):
             raise HTTPException(409, "Es wird gerade schon aussortiert.")
         try:
-            return _pruefung_aussortieren(daten)
+            with z.dateien_lauf("Dateien werden aussortiert …"):
+                return _pruefung_aussortieren(daten)
         finally:
             z.aussortieren_lock.release()
 
@@ -2188,10 +2284,6 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         ids = _auffaellig(daten.get("ids", []))
         if not ids:
             raise HTTPException(400, "Keine kaputten Dateien gewählt.")
-        protokolle_ordner = daten_ordner() / "protokolle"
-        protokolle_ordner.mkdir(parents=True, exist_ok=True)
-        prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
-        gerettet, fehler = [], []
         if not z.retten_lock.acquire(blocking=False):  # Doppelklick: sonst zwei Kopien
             raise HTTPException(409, "Es wird gerade schon gerettet.")
         # Sortieren, Aussortieren und Rückgängig dürfen die Dateien solange nicht verschieben: die Kopie bliebe sonst
@@ -2199,9 +2291,21 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if not z.aussortieren_lock.acquire(blocking=False):
             z.retten_lock.release()
             raise HTTPException(409, z.dateien_sperre() or "Bitte kurz warten.")
-        eintrag = None
         try:
             _nicht_beim_sortieren()
+            with z.dateien_lauf("Lesbares wird gerettet …"):
+                return _retten(ids)
+        finally:
+            z.aussortieren_lock.release()
+            z.retten_lock.release()
+
+    def _retten(ids: list[int]) -> dict:
+        protokolle_ordner = daten_ordner() / "protokolle"
+        protokolle_ordner.mkdir(parents=True, exist_ok=True)
+        prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
+        gerettet, fehler = [], []
+        eintrag = None
+        try:
             pfade = _pfade_von(ids)
             schon = _schon_gerettet()
             with open(prot, "a", encoding="utf-8") as f:
@@ -2238,6 +2342,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                             eintrag = v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                                                 (str(prot), datetime.now().isoformat(timespec="seconds"),
                                                  "Kaputte Bilder gerettet (Kopien), abgebrochen")).lastrowid
+                        z.dateien_lauf_stand["protokoll_id"] = eintrag
             if gerettet:
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
@@ -2248,8 +2353,6 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     prot.unlink(missing_ok=True)
                 except OSError:
                     pass
-            z.aussortieren_lock.release()
-            z.retten_lock.release()
         return {"gerettet": gerettet, "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
     @app.post("/api/dateipruefung/in-ordnung")
