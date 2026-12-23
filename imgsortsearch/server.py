@@ -37,6 +37,9 @@ STATIC = Path(__file__).with_name("static")
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 
 
+_FOTOS_VON = re.compile(r"^\s*(?:alle\s+)?(?:fotos?|bild(?:er)?)\s+(?:von|vom|mit|aus)\s+(?=\w)", re.IGNORECASE)
+
+
 class Zustand:
     def __init__(self):
         self.e = Einstellungen()
@@ -576,6 +579,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                offset: int = 0, limit: int = 200, art: str = "beides", ort: str = "", bereich: str = ""):
         # "Anna,Ben" und "Strand;Meer" ohne Leerzeichen sind zwei Begriffe, "12,50" ist einer
         q = re.sub(r"(?<!\d)[,;](?=\S)|[,;](?=[^\s\d])", lambda m: m[0] + " ", q)
+        # "Fotos von Anna" fand nur Bilder, bei denen auch "Fotos" im Pfad oder Text steht
+        q = _FOTOS_VON.sub("", q)
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema, nur_manuell, ort, bereich)
         erlaubt = _filter_ids(wo, par) if aehnlich_zu or q.strip() else None
 
