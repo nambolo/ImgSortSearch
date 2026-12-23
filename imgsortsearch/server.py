@@ -1308,6 +1308,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/sortieren/vorschau")
     def sortieren_vorschau(daten: dict = Body(...)):
+        _nicht_beim_sortieren()  # die Pfade im Index hinken dann hinterher: gerade verschobene Bilder „fehlten“
         s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
         _sortier_ziel_pruefen(s)
         try:
@@ -1562,6 +1563,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 n = geaendert.get(Path(spaeter["datei"]), 0) + sortieren.haengt_an(Path(spaeter["datei"]), offen)
                 if n:
                     erg["fehlgeschlagen"] += n
+                    erg["probleme_anzahl"] += 1
                     erg["probleme"].insert(0, f"Fehler bei {_dateien(n)}: Der spätere Lauf „{spaeter['beschreibung']}“ vom "
                                               f"{datetime.fromisoformat(spaeter['zeit']):%d.%m.%Y %H:%M} hat sie noch "
                                               "einmal geändert. Bitte zuerst den späteren Lauf rückgängig machen.")
@@ -1588,7 +1590,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if weg:
                 bilder_entfernen(z.db, weg)
                 _dubletten_ohne(set(weg))
-            if (r["beschreibung"] or "").startswith("Dubletten aussortiert") and z.dubletten_ergebnis \
+            if z.dubletten_ergebnis and ((r["beschreibung"] or "").startswith("Dubletten aussortiert")
+                                         or (r["beschreibung"] or "").startswith("Kaputte Dateien aussortiert")
+                                         and z.dubletten_ergebnis.get("kaputte_weg")) \
                     and erg["anzahl"]:  # nicht pfad_aenderungen: die gibt es beim Papierkorb nicht
                 # zurückgelegte Kopien fehlen im gespeicherten Ergebnis: darauf hinweisen
                 z.dubletten_ergebnis["zurueckgelegt"] = True
@@ -1820,6 +1824,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 raise HTTPException(400, veraltet[0] + " Bitte die Dublettensuche neu starten.")
             raise HTTPException(400, str(ex))
         erg["fehler"] = (veraltet + erg["fehler"])[:100]
+        erg["fehler_anzahl"] += len(veraltet)
         eintrag.abschliessen(erg)
         bilder_entfernen(z.db, erg["erledigt"])  # Rückgängig legt sie zurück, der nächste Indexlauf nimmt sie auf
         # Dateien, die es nicht mehr gibt, aus den Gruppen nehmen: sonst scheiterte dieselbe Gruppe jedes Mal wieder.
@@ -1844,9 +1849,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     def _dubletten_ohne(erledigt: set, fertig: set = frozenset(), weg: set = frozenset()):
         """Bilder, die nicht mehr da sind (aussortiert, gelöschte Rettungskopien), aus dem Dublettenergebnis
-        nehmen; Gruppen mit nur noch einem Bild fallen weg. ``fertig``: ganz bereinigte Gruppen."""
+        nehmen; Gruppen mit nur noch einem Bild fallen weg. ``fertig``: ganz bereinigte Gruppen.
+        Liefert, ob eines der Bilder in einer Gruppe stand."""
         if not z.dubletten_ergebnis or not erledigt:
-            return
+            return False
+        betroffen = any(b["id"] in erledigt for g in z.dubletten_ergebnis["gruppen"] for b in g["bilder"])
         rest = []
         for g in z.dubletten_ergebnis["gruppen"]:
             bilder = [b for b in g["bilder"] if b["id"] not in erledigt]
@@ -1861,6 +1868,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     rest.append(g)
         z.dubletten_ergebnis["gruppen"] = rest
         dubletten_merken()
+        return betroffen
 
     class _aussortier_eintrag:
         """Lauf gleich zu Beginn unter den bisherigen Läufen eintragen ("…, abgebrochen"): wird das Fenster
@@ -2094,7 +2102,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         erg["fehlen"] = len(fehlen)
         erg["in_ordnung"] = len(gewaehlt) - len(weg)  # seit der Prüfung ersetzt: bleiben liegen
         bilder_entfernen(z.db, erg["erledigt"] + fehlen)
-        _dubletten_ohne(set(erg["erledigt"]) | set(fehlen))
+        if _dubletten_ohne(set(erg["erledigt"]) | set(fehlen)):
+            z.dubletten_ergebnis["kaputte_weg"] = True  # Rückgängig: dann fehlen sie dort, siehe _rueckgaengig
+            dubletten_merken()
         erg["fehler"] = [("Datei nicht mehr vorhanden: " + f[16:]) if f.startswith("Nicht gefunden: ") else f
                          for f in erg["fehler"]]
         return erg
@@ -2197,7 +2207,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                         fehler.append(f"{Path(pfade[i]).name}: Datei nicht mehr vorhanden")
                         continue
                     except Exception as ex:
-                        fehler.append(f"{Path(pfade[i]).name}: {ex}")
+                        fehler.append(f"{Path(pfade[i]).name}: {sortieren.fehler_text(ex, Path(pfade[i]))}")
                         continue
                     # "kopie": Rückgängig löscht die neue Datei wieder (solange das Original noch da ist)
                     try:
@@ -2228,7 +2238,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     pass
             z.aussortieren_lock.release()
             z.retten_lock.release()
-        return {"gerettet": gerettet, "fehler": fehler[:100]}
+        return {"gerettet": gerettet, "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
     @app.post("/api/dateipruefung/in-ordnung")
     def pruefung_in_ordnung(daten: dict = Body(...)):
