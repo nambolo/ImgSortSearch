@@ -13,7 +13,7 @@ def test_nachholen_zaehlt_spaeter_eingeschaltete_gesichter(zustand):
         assert c.post("/api/einstellungen", json={"gesichter": {"aktiv": False}}, headers=KOPF).status_code == 200
         zustand.indexer.starten()
         zustand.indexer._thread.join(60)
-        assert c.get("/api/index/nachholen").json() == {"anzahl": 0, "laeuft": False}
+        assert c.get("/api/index/nachholen").json() == {"anzahl": 0, "laeuft": False, "gemerkt": False}
 
         c.post("/api/einstellungen", json={"gesichter": {"aktiv": True}}, headers=KOPF)
         s = c.get("/api/status").json()

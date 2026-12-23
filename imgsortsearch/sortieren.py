@@ -53,7 +53,9 @@ class _Datum:
 
 def _sauber(text: str) -> str:
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", str(text)).strip().rstrip(".")
-    return re.sub(r"\s+", "-", text) or "_"
+    text = re.sub(r"\s+", "-", text) or "_"
+    # unter Windows für Geräte reserviert, auch mit Endung (NUL.jpg): Anlegen scheiterte oder die Datei verschwand
+    return re.sub(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)", r"\1_", text)
 
 
 def _fuellen(vorlage: str, werte: dict) -> str:

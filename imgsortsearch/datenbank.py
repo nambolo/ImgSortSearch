@@ -87,13 +87,18 @@ CREATE TABLE IF NOT EXISTS protokolle (
 """
 
 
+# Buchstaben, die Unicode nicht in Grundbuchstabe und Akzent zerlegt: "Lodz", "Tromso" und "Alacati" fanden sonst
+# Łódź, Tromsø und Alaçatı nicht (auf einer deutschen Tastatur lassen sie sich nicht tippen)
+_SONDERBUCHSTABEN = str.maketrans({"ß": "ss", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "ħ": "h", "ı": "i",
+                                   "æ": "ae", "œ": "oe", "þ": "th"})
+
+
 def normalisiere(text: str) -> str:
-    """Kleinbuchstaben, Umlaute und Akzente vereinfacht (ä->a, ß->ss).
+    """Kleinbuchstaben, Umlaute und Akzente vereinfacht (ä->a, ß->ss, ł->l).
 
     Hilft auch gegen OCR, die Umlaute oft ohne Punkte erkennt."""
-    text = (text or "").lower().replace("ß", "ss")
-    text = unicodedata.normalize("NFKD", text)
-    return "".join(c for c in text if not unicodedata.combining(c))
+    text = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(c for c in text if not unicodedata.combining(c)).translate(_SONDERBUCHSTABEN)
 
 
 _OCR_SZ = re.compile(r"(?<=[a-zäöü])B(?=[a-zäöü])")
@@ -124,10 +129,11 @@ def blobs_zu_matrix(blobs: list[bytes], dtype=np.float32) -> np.ndarray:
 
 
 def neue_nummern(con, tabelle: str, anzahl: int = 1) -> int:
-    """Erste von ``anzahl`` noch nie vergebenen Nummern für "personen" oder "gesichter".
+    """Erste von ``anzahl`` noch nie vergebenen Nummern für "personen", "gesichter" oder "bilder".
 
     SQLite vergibt die höchste Nummer nach dem Löschen neu: eine noch offene Ansicht benannte dann eine fremde
-    Person oder korrigierte ein fremdes Gesicht, statt "bitte neu laden" zu melden."""
+    Person oder korrigierte ein fremdes Gesicht, statt "bitte neu laden" zu melden, und eine vor dem Indexlauf
+    markierte Auswahl legte fremde Bilder in eine Kategorie."""
     schluessel = f"nummer_{tabelle}"
     r = con.execute("SELECT wert FROM meta WHERE schluessel=?", (schluessel,)).fetchone()
     hoechste = con.execute(f"SELECT COALESCE(MAX(id), 0) FROM {tabelle}").fetchone()[0]
@@ -214,7 +220,7 @@ class Datenbank:
             if "fest" not in {r[1] for r in v.execute("PRAGMA table_info(personen)")}:
                 # fest: vom Nutzer bearbeitet (benannt, zusammengeführt, korrigiert), wird nie aufgelöst
                 v.execute("ALTER TABLE personen ADD COLUMN fest INTEGER DEFAULT 0")
-            for tabelle in ("personen", "gesichter"):  # ältere Indexe: bisher höchste Nummer festhalten
+            for tabelle in ("personen", "gesichter", "bilder"):  # ältere Indexe: bisher höchste Nummer festhalten
                 neue_nummern(v, tabelle, 0)
 
     def indexe_anlegen(self) -> list[str]:
@@ -372,7 +378,7 @@ class Datenbank:
             for tabelle in ("personen_verschieden", "gesicht_abgelehnt", "bild_zusatz", "gesichter", "personen", "bilder"):
                 v.execute(f"DELETE FROM {tabelle}")
             v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand', 'daten_ordner', "
-                      "'nummer_personen', 'nummer_gesichter')")
+                      "'nummer_personen', 'nummer_gesichter', 'nummer_bilder')")
         self.clip_vergessen()
         with self.schreib_lock:
             con = self._con()
@@ -387,8 +393,8 @@ class Datenbank:
         return n
 
     # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung,
-    # 3: Hersteller und Modell der Kamera)
-    SUCHTEXT_STAND = "3"
+    # 3: Hersteller und Modell der Kamera, 4: ł, ø, ı ... vereinfacht)
+    SUCHTEXT_STAND = "4"
 
     def suchtext_auffrischen(self) -> int:
         """Suchtext aller Bilder einmal neu bilden, wenn er mit einer älteren Version erstellt wurde."""
@@ -464,15 +470,26 @@ class Datenbank:
         cache = getattr(self, "_clip_cache", None)
         if cache is None or cache[0] != stand:
             ids, blobs = [], []
-            for z in self._con().execute("SELECT id, clip FROM bilder WHERE clip IS NOT NULL"):
-                ids.append(z[0])
-                blobs.append(z[1])
+            try:
+                for z in self._con().execute("SELECT id, clip FROM bilder WHERE clip IS NOT NULL"):
+                    ids.append(z[0])
+                    blobs.append(z[1])
+            except sqlite3.DatabaseError as ex:
+                self.schaden_merken(ex)  # die Bildvektoren sind der größte Teil des Index: hier fällt ein Schaden zuerst auf
+                raise
             laengen = {len(b) for b in blobs}
             if len(laengen) > 1:  # gemischte Modelle (Wechsel läuft gerade): nur die häufigste Länge
                 haeufig = max(laengen, key=[len(b) for b in blobs].count)
                 ids, blobs = zip(*[(i, b) for i, b in zip(ids, blobs) if len(b) == haeufig]) if blobs else ([], [])
             ids = np.array(ids, dtype=np.int64)
             mat = blobs_zu_matrix(list(blobs), dtype=np.float16) if len(ids) else np.zeros((0, 1), dtype=np.float16)
+            # früher auf der Grafikkarte falsch gerechnete Vektoren (NaN) auslassen: ein einziger machte den besten
+            # Wert der Suche zu NaN, und die Grenze "nahe am besten Treffer" galt dann nicht mehr
+            gut = np.ones(len(ids), dtype=bool)
+            for a in range(0, len(ids), 20000):
+                gut[a:a + 20000] = np.isfinite(mat[a:a + 20000]).all(axis=1)
+            if not gut.all():
+                ids, mat = ids[gut], mat[gut]
             mat.setflags(write=False)
             cache = self._clip_cache = (stand, ids, mat)
         _, ids, mat = cache

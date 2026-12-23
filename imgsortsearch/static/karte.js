@@ -23,8 +23,10 @@ function grundkarte(karte) {
   karte.createPane("welt").style.zIndex = 150;
   const leinwand = L.canvas({ pane: "welt" });
   welt().then((geo) => {
-    if (geo) L.geoJSON(geo, { pane: "welt", renderer: leinwand, interactive: false,
-      style: { color: "#46506b", weight: 1, fillColor: "#2b3346", fillOpacity: 1 } }).addTo(karte);
+    // dreimal nebeneinander: über den Pazifik oder am Rand der Weltkarte geht es wie bei den Kartenbildern weiter
+    if (geo) [0, -360, 360].forEach((versatz) => L.geoJSON(geo, { pane: "welt", renderer: leinwand, interactive: false,
+      coordsToLatLng: ([lon, lat]) => L.latLng(lat, lon + versatz),
+      style: { color: "#46506b", weight: 1, fillColor: "#2b3346", fillOpacity: 1 } }).addTo(karte));
   });
   const kacheln = L.tileLayer(KACHEL_URL, { maxZoom: 19, errorTileUrl: LEERE_KACHEL, attribution: OSM_HINWEIS });
   const pruefen = () => { clearTimeout(K.infoTimer); K.infoTimer = setTimeout(kartenHinweis, 800); };
@@ -71,7 +73,36 @@ function karteAnlegen() {
   K.gruppe.on("clusterclick", gruppeZeigen).on("clusterkeypress", beiEingabe(gruppeZeigen));
   K.gruppe.on("click", fotoZeigen).on("keypress", beiEingabe(fotoZeigen));
   K.gruppe.addTo(K.karte);
+  K.karte.on("moveend", kopienWechseln);
+  // Die Fläche ändert sich auch ohne Fenstergröße (Hinweisleiste über den Ansichten geht auf oder zu):
+  // sonst bliebe unten ein Streifen ohne Kartenbilder. Versteckt (Höhe 0) nichts tun.
+  new ResizeObserver(() => { if ($("#landkarte").clientHeight) K.karte.invalidateSize(); }).observe($("#landkarte"));
   bereichAuswahl();
+}
+
+// Die Weltkarte wiederholt sich nach links und rechts, ein Foto liegt aber nur auf einer der Kopien. Über den
+// Pazifik geschoben fehlten sonst die Fotos auf der anderen Seite der Datumsgrenze.
+function sichtbareLaenge(lon, sicht) {
+  if (lon >= sicht.getWest() && lon <= sicht.getEast()) return lon;
+  const nah = lon + 360 * Math.round((sicht.getCenter().lng - lon) / 360);
+  return nah >= sicht.getWest() && nah <= sicht.getEast() ? nah : lon;
+}
+function kopienWechseln() {
+  const sicht = K.karte.getBounds(), um = [];
+  K.marker.forEach((m) => {
+    const p = m.getLatLng(), lon = sichtbareLaenge(p.lng, sicht);
+    if (lon !== p.lng) um.push([m, L.latLng(p.lat, lon)]);
+  });
+  if (!um.length) return;
+  const marker = um.map(([m]) => m);
+  K.gruppe.removeLayers(marker);
+  um.forEach(([m, p]) => m.setLatLng(p));
+  K.gruppe.addLayers(marker);
+}
+// Liegt das Foto im Rechteck, gleich auf welcher Kopie der Weltkarte?
+function imRechteck(grenzen, m) {
+  const p = m.getLatLng();
+  return [0, -360, 360].some((v) => grenzen.contains([p.lat, p.lng + v]));
 }
 
 async function kartenHinweis() {
@@ -137,6 +168,7 @@ async function ladePunkte(anpassen) {
     return m;
   });
   K.gruppe.addLayers(neu);
+  if (!anpassen) kopienWechseln();
   gezeigteAuffrischen();
   $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} ${r.punkte.length === 1 ? "Foto" : "Fotos"} mit Standort`
     + (r.ohne_gps ? ` · ${r.ohne_gps.toLocaleString("de")} ohne` : "");
@@ -144,7 +176,8 @@ async function ladePunkte(anpassen) {
     // Der Hinweis oben links liegt über der Karte: Fotos nicht darunter verstecken
     const h = $("#k-hinweis");
     const oben = h.hidden ? 40 : h.offsetTop + h.offsetHeight + 30;
-    K.karte.fitBounds(K.gruppe.getBounds(), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
+    // nicht K.gruppe.getBounds(): viele Fotos kommen nach und nach in die Gruppe, sie ist hier noch leer
+    K.karte.fitBounds(L.latLngBounds(neu.map((m) => m.getLatLng())), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
   }
 }
 
@@ -152,7 +185,7 @@ async function ladePunkte(anpassen) {
 function gezeigteAuffrischen() {
   if (!K.gezeigt) return;
   const { ids, grenzen } = K.gezeigt;
-  const da = grenzen ? [...K.marker.values()].filter((m) => grenzen.contains(m.getLatLng()))
+  const da = grenzen ? [...K.marker.values()].filter((m) => imRechteck(grenzen, m))
     : ids.map((i) => K.marker.get(i)).filter(Boolean);
   if (!da.length) { fotosSchliessen(); return; }
   const alt = new Set(ids);
@@ -198,11 +231,14 @@ window.kartenbilderNeu = () => { if (K.kacheln) K.kacheln.redraw(); };
 }));
 
 function springeZu({ lat, lon, id }) {
-  K.karte.setView([lat, lon], nahZoom(15));
   const m = K.marker.get(id);
   const p = m ? m.getLatLng() : L.latLng(lat, lon);
   // alle Fotos an derselben Stelle zeigen, auch wenn sie bei diesem Zoom noch eine Gruppe bilden
   zeigeFotos([...K.marker.values()].filter((x) => x.getLatLng().distanceTo(p) < 30));
+  // schmales Fenster: Die Fotoleiste läge über der Kartenmitte und damit über dem Foto
+  const leiste = $("#k-fotos"), breite = K.karte.getSize().x, zoom = nahZoom(15);
+  const verdeckt = !leiste.hidden && breite / 2 > leiste.offsetLeft - 40 ? (breite - leiste.offsetLeft) / 2 : 0;
+  K.karte.setView(K.karte.unproject(K.karte.project([lat, lon], zoom).add([verdeckt, 0]), zoom), zoom);
 }
 
 // aus der Detailansicht: Karte öffnen und zum Foto springen
@@ -258,8 +294,7 @@ function zeigeFotos(marker, grenzen) {
 $("#k-fotos-gitter").addEventListener("click", (e) => {
   const img = e.target.closest("img[data-id]");
   if (!img) return;
-  $("#vollbild-img").src = `/api/ansicht/${img.dataset.id}?kante=3000`;
-  $("#vollbild").hidden = false;
+  vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000`);
 });
 function fotosSchliessen() {
   $("#k-fotos").hidden = true;
@@ -324,7 +359,7 @@ function bereichAuswahl() {
       K.rechteck.remove(); K.rechteck = null;
       return;
     }
-    const drin = [...K.marker.values()].filter((m) => b.contains(m.getLatLng()));
+    const drin = [...K.marker.values()].filter((m) => imRechteck(b, m));
     if (!drin.length) { toast("In diesem Bereich sind keine Fotos."); fotosSchliessen(); return; }
     zeigeFotos(drin, b);
   };
