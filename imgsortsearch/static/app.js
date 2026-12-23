@@ -1451,9 +1451,35 @@ $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 /* ------------------------------------------------------------ Themen & Kategorien */
 
 let themenDaten = null;
+let themenBasis = null;  // gespeicherter Stand, von dem die Änderungen hier ausgehen
 let themenGeaendert = false;  // ungespeicherte Änderungen bleiben beim Wechsel der Ansicht erhalten
 const themenInhalt = (d) => JSON.stringify([d.kategorien.map((k) => [k.name, k.farbe || "", !!k.zusatz]),
   d.themen.map((t) => [t.name, t.prompt || "", t.kategorie || ""])]);
+function themenUebernehmen(neu) { themenDaten = neu; themenBasis = structuredClone({ kategorien: neu.kategorien, themen: neu.themen }); }
+// In einem zweiten Fenster wurde inzwischen etwas anderes gespeichert: übernehmen, was hier nicht geändert ist. Sonst
+// machte „Speichern“ hier alles rückgängig, was dort neu angelegt, geändert oder gelöscht wurde.
+function themenAbgleichen(jetzt) {
+  const zusammen = (hier, vorher, dort, felder, neueVorn) => {
+    const finde = (liste, x) => liste.find((y) => y.name === x.name);
+    const gleich = (a, b, f) => (a[f] || "") === (b[f] || "");
+    const erg = hier.filter((x) => {
+      const v = finde(vorher, x);
+      return !v || finde(dort, x) || !felder.every((f) => gleich(x, v, f));  // dort gelöscht und hier unverändert: weg
+    });
+    erg.forEach((x) => {
+      const v = finde(vorher, x), d = finde(dort, x);
+      if (v && d) felder.forEach((f) => { if (gleich(x, v, f)) x[f] = d[f]; });
+    });
+    const neu = dort.filter((d) => !finde(vorher, d) && !hier.some((x) => nameNorm(x.name) === nameNorm(d.name)));
+    return neueVorn ? [...neu, ...erg] : [...erg, ...neu];
+  };
+  const dort = structuredClone(jetzt);
+  dort.themen.forEach((t) => Object.assign(t, { anzahl: 0, beispiele: [], neu: true }));
+  themenDaten.kategorien = zusammen(themenDaten.kategorien, themenBasis.kategorien, dort.kategorien, ["farbe", "zusatz"], false);
+  themenDaten.themen = zusammen(themenDaten.themen, themenBasis.themen, dort.themen, ["prompt", "kategorie"], true);
+  themenDaten.themen.forEach((t) => { if (!themenDaten.kategorien.some((k) => k.name === t.kategorie)) t.kategorie = ""; });
+  themenBasis = structuredClone(jetzt);
+}
 async function ladeThemen() {
   if (!themenGeaendert || !themenDaten) {
     const stand = themenStand;
@@ -1466,7 +1492,7 @@ async function ladeThemen() {
     if (themenGeaendert && themenDaten) return;  // inzwischen etwas geändert: Eingabe nicht überschreiben
     // inzwischen geändert und schon gespeichert: die Antwort ist von davor, das nächste Speichern machte sonst alles rückgängig
     if (stand !== themenStand) return ladeThemen();
-    themenDaten = neu;
+    themenUebernehmen(neu);
   }
   zeichneThemen();
   if (themenGeaendert) await themenZahlen();
@@ -1512,7 +1538,7 @@ function zeigeThemenStand() {
 // Versehentlich gelöschtes Thema oder Kategorie zurückholen: zurück zum gespeicherten Stand
 $("#themen-verwerfen").onclick = async () => {
   try {
-    themenDaten = await api("/api/themen");
+    themenUebernehmen(await api("/api/themen"));
     vorschauStandSetzen(themenDaten.vorschau_stand);
     themenStand++;
     themenGeaendert = false;
@@ -1565,7 +1591,7 @@ function zeichneThemen() {
     + (kats.some((k) => k.zusatz) ? `<optgroup label="Zusätzlich">${kats.filter((k) => k.zusatz).map((k) => opt(k, wert)).join("")}</optgroup>` : "");
   $("#themen-gitter").innerHTML = themenDaten.themen.map((t, i) =>
     `<div class="thema" style="border-left-color:${farbeAus(kats, t.kategorie)}">
-      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="${themaZahl(t).title}">${themaZahl(t).textContent}</span></div>
+      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" role="button" tabindex="0" title="${themaZahl(t).title}">${themaZahl(t).textContent}</span></div>
       <input value="${esc(t.prompt || "")}" data-prompt="${i}" placeholder="Beschreibung für das Bildmodell">
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
       ${themaBeispiele(t)}
@@ -1609,7 +1635,7 @@ function kategorieHinzufuegen() {
   const n = ohneLuecken($("#neue-kat").value);
   if (!n) return true;
   if (n.includes(",")) { toast("Der Name darf kein Komma enthalten.", true); return false; }
-  if (n.toLowerCase() === "unklar" || themenDaten.kategorien.some((k) => k.name.toLowerCase() === n.toLowerCase())) { toast(`Die Kategorie „${n}“ gibt es schon.`, true); return false; }
+  if (n.toLowerCase() === "unklar" || themenDaten.kategorien.some((k) => nameNorm(k.name) === nameNorm(n))) { toast(`Die Kategorie „${n}“ gibt es schon.`, true); return false; }
   // eine Farbe, die noch keine andere Kategorie hat (nach dem Entfernen einer Kategorie gab es sonst zwei gleiche)
   const belegt = themenDaten.kategorien.map((k, i) => k.farbe || FARBEN[i % FARBEN.length]);
   const neu = { name: n, farbe: FARBEN.find((f) => !belegt.includes(f)) || FARBEN[belegt.length % FARBEN.length] };
@@ -1633,7 +1659,7 @@ function themaHinzufuegen() {
   }
   // Themen stehen kommagetrennt in den Schlagwörtern eines Bildes: „Auto, Motorrad“ zerfiele in zwei Themen
   if (n.includes(",")) { toast("Der Name darf kein Komma enthalten. Für mehrere Begriffe die Beschreibung nutzen.", true); return false; }
-  if (themenDaten.themen.some((t) => t.name.toLowerCase() === n.toLowerCase())) { toast(`Das Thema „${n}“ gibt es schon.`, true); return false; }
+  if (themenDaten.themen.some((t) => nameNorm(t.name) === nameNorm(n))) { toast(`Das Thema „${n}“ gibt es schon.`, true); return false; }
   themenDaten.themen.unshift({ name: n, prompt: $("#neues-thema-prompt").value.trim() || n, kategorie: "", anzahl: 0, beispiele: [], neu: true });
   $("#neues-thema").value = $("#neues-thema-prompt").value = "";
   themenAenderung();
@@ -1652,12 +1678,21 @@ function arbeitszeitOhneKategorie() {
 $("#themen-speichern").onclick = async () => {
   // Eingetippt, aber „Hinzufügen“ nicht gedrückt: ging beim Speichern still verloren
   if (!kategorieHinzufuegen() || !themaHinzufuegen()) return;
-  const themen = themenDaten.themen.map(({ name, prompt, kategorie }) => ({ name, prompt, kategorie }));
-  const stand = themenStand, vorherOhne = arbeitszeitOhneKategorie();
+  const vorherOhne = arbeitszeitOhneKategorie();
   const knopf = $("#themen-speichern");
   knopf.disabled = true;  // Doppelklick: nicht zweimal speichern und einordnen
   try {
-    await api("/api/einstellungen", { json: { themen, kategorien: themenDaten.kategorien } });
+    const { themen: t, kategorien: k } = await api("/api/einstellungen");
+    const anderswo = themenInhalt({ themen: t, kategorien: k }) !== themenInhalt(themenBasis);
+    if (anderswo) {
+      await mausGedrueckt;  // wird neu gezeichnet: ein Klick, der gerade in ein Feld führt, ginge sonst verloren
+      themenAbgleichen({ themen: t, kategorien: k });
+      zeichneThemen();
+    }
+    const stand = themenStand;
+    const themen = themenDaten.themen.map(({ name, prompt, kategorie }) => ({ name, prompt, kategorie }));
+    const gespeichert = await api("/api/einstellungen", { json: { themen, kategorien: themenDaten.kategorien } });
+    themenBasis = structuredClone({ themen: gespeichert.themen, kategorien: gespeichert.kategorien });
     if (themenStand === stand) themenGeaendert = false;
     zeigeThemenStand();
     await ladeGrundlagen();
@@ -1665,7 +1700,7 @@ $("#themen-speichern").onclick = async () => {
     const ohne = arbeitszeitOhneKategorie().filter((k) => !vorherOhne.includes(k));
     if (ohne.length) toast(`Gespeichert. Achtung: Arbeitszeit und Freizeit zählen nicht mehr für ${ohne.map((k) => `„${k}“`).join(" und ")}. `
       + "In den Einstellungen kannst du dafür eine andere Kategorie wählen.", true);
-    else toast("Gespeichert. Bilder werden neu eingeordnet …");
+    else toast(`Gespeichert${anderswo ? ", zusammen mit den Änderungen aus einem anderen Fenster" : ""}. Bilder werden neu eingeordnet …`);
     setTimeout(status, 800);  // status() frischt Zahlen und Treffer auf, sobald das Einordnen fertig ist
   } catch (e) { toast(e.message, true); } finally { knopf.disabled = false; }
 };
@@ -1699,8 +1734,9 @@ function personenFehler(e) {
   if (e.status === 409) ladePersonen().catch(() => {});
 }
 const ohneLuecken = (t) => (t || "").split(/\s+/).filter(Boolean).join(" ");
-// wie casefold im Server: „Weiß“ und „WEISS“ gelten dort als derselbe Name
-const nameNorm = (t) => ohneLuecken(t).toLocaleLowerCase("de").replaceAll("ß", "ss");
+// wie casefold im Server: „Weiß“ und „WEISS“ gelten dort als derselbe Name, ebenso „ü“ als ein Zeichen oder als „u“ mit
+// Punkten dahinter (aus Dateinamen vom Mac kopiert)
+const nameNorm = (t) => ohneLuecken(t).normalize("NFC").toLocaleLowerCase("de").replaceAll("ß", "ss");
 // „Auswahl zusammenführen“ bleibt beim Scrollen sichtbar, solange Personen angehakt sind
 let personenVereint = false;  // Zusammenführen läuft (dauert bei vielen Bildern): kein zweites anstoßen
 async function personenVereinen(ziel, quellen) {
@@ -1735,8 +1771,8 @@ async function ladePersonen() {
   [...personenWahl].forEach((id) => { if (!personenDaten.some((x) => x.id === id)) personenWahl.delete(id); });
   personenWahlZeigen();
   const aktiv = document.activeElement, karte = aktiv && aktiv.closest(".person");
-  // Mit Tab weitergegangen: der Fokus bleibt auf Haken oder „Bilder“, sonst finge Tab wieder ganz oben an
-  const fokus = karte && [".wahl", ".bilder-link"].find((x) => aktiv.matches(x));
+  // Mit Tab weitergegangen: der Fokus bleibt auf Haken, Gesicht oder „Bilder“, sonst finge Tab wieder ganz oben an
+  const fokus = karte && [".wahl", "img", ".bilder-link"].find((x) => aktiv.matches(x));
   const tippt = karte && aktiv.matches("input:not(.wahl)") && { id: +karte.dataset.id, wert: aktiv.value, von: aktiv.selectionStart, bis: aktiv.selectionEnd };
   const h = $("#personen-hinweis");
   h.hidden = !r.gesichter_offen;
@@ -1747,7 +1783,7 @@ async function ladePersonen() {
   personenZeichnen = true;
   $("#personen-gitter").innerHTML = r.personen.length ? r.personen.map((p) =>
     `<div class="person" data-id="${p.id}"><input type="checkbox" class="wahl" title="Zum Zusammenführen auswählen">
-      <img src="/api/gesicht/${p.titel_gesicht}" alt="" loading="lazy" title="Gesichter ansehen und korrigieren">
+      <img src="/api/gesicht/${p.titel_gesicht}" alt="Gesichter ansehen" loading="lazy" role="button" tabindex="0" title="Gesichter ansehen und korrigieren">
       <input value="${esc(p.name || "")}" placeholder="Name eingeben">
       <small><a href="#" class="bilder-link" title="Alle Bilder dieser Person zeigen">${bilderText(p.bilder)}</a></small></div>`).join("")
     : `<div class="hinweis">${S.einst?.gesichter.aktiv === false
@@ -1849,6 +1885,11 @@ async function ladeVorschlaege() {
       const paar = `${g.person.id}:${c.dataset.k}`;
       if (c.checked) pvAb.delete(paar); else pvAb.add(paar);
     });
+    // Mit Tab auf ein Häkchen gegangen: gleich den Vergleich dazu zeigen, sonst ginge das nur per Klick aufs Gesicht
+    $$("input[data-k]", el).forEach((c) => c.onfocus = () => {
+      const k = g.kandidaten.find((x) => x.id === +c.dataset.k);
+      if (c.matches(":focus-visible") && k.id !== PV.b) vergleichZeigen(g.person, k).catch(() => {});
+    });
     const senden = async (alleNein) => {
       const ja = [], nein = [];
       $$("input[data-k]", el).forEach((c) => ((c.checked && !alleNein) ? ja : nein).push(+c.dataset.k));
@@ -1917,12 +1958,15 @@ async function personOeffnen(id, name, scrollen = true) {
   bleibt.forEach((g) => PD.wahl.add(g));
   $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${anzahlText(r.gesamt, "Gesicht", "Gesichter")}`
     + (r.gesamt > r.gesichter.length ? ` (die ${r.gesichter.length} unsichersten)` : "");
+  // Fokus auf einem Gesicht (Pfeiltasten): dort bleiben, oder an derselben Stelle, wenn es nicht mehr dabei ist
+  const amPlatz = dieselbe ? document.activeElement.closest("#pd-gesichter .gesicht") : null;
+  const platz = amPlatz ? { nr: +amPlatz.dataset.i, id: +amPlatz.dataset.id } : null;
   $("#pd-gesichter").innerHTML = r.gesichter.map((g, i) => {
     const s = g.aehnlichkeit;
     const klasse = g.fest ? "fest" : s == null ? "" : s < 0.45 ? "unsicher" : "";
     const titel = g.fest ? "von dir bestätigt" : s == null ? "noch nicht mit dem neuen Modell erkannt" : `Ähnlichkeit ${Math.round(s * 100)} %`;
-    return `<div class="gesicht ${klasse}" data-i="${i}" title="${titel}"><img src="/api/gesicht/${g.id}" alt="" loading="lazy">
-      <button class="lupe" title="Ganzes Bild ansehen">⤢</button></div>`;
+    return `<div class="gesicht ${klasse}" data-i="${i}" data-id="${g.id}" title="${titel}" role="button" tabindex="-1"><img src="/api/gesicht/${g.id}" alt="" loading="lazy">
+      <button class="lupe" tabindex="-1" title="Ganzes Bild ansehen">⤢</button></div>`;
   }).join("") || `<div class="hinweis">Keine Gesichter.</div>`;
   $$("#pd-gesichter .gesicht").forEach((el) => {
     const i = +el.dataset.i;
@@ -1942,9 +1986,14 @@ async function personOeffnen(id, name, scrollen = true) {
         PD.letzter = ids[i];
         PD.spanne = [];
       }
+      pdFokus(i, false);  // mit der Maus begonnen: die Pfeiltasten machen hier weiter
       pdAuswahlZeigen();
     };
   });
+  if (r.gesichter.length) {
+    const nr = platz ? r.gesichter.findIndex((g) => g.id === platz.id) : 0;
+    pdFokus(nr >= 0 ? nr : Math.min(platz.nr, r.gesichter.length - 1), !!platz, true);
+  }
   const andere = personenDaten.filter((p) => p.id !== id)
     .sort((a, b) => (!a.name - !b.name) || (a.name || "").localeCompare(b.name || "") || b.bilder - a.bilder);
   $("#pd-gruppe").innerHTML = `<option value="">Ganze Gruppe zusammenführen mit …</option>` +
@@ -1957,8 +2006,37 @@ async function personOeffnen(id, name, scrollen = true) {
   if (!dieselbe) $("#pd-gesichter").scrollTop = 0;  // die unsichersten stehen oben, die Scrollstelle galt der vorigen Person
   if (scrollen) $("#person-detail").scrollIntoView({ behavior: "smooth", block: "start" });
 }
+// Das Gitter ist mit Tab nur einmal zu erreichen (bis zu 600 Gesichter), darin geht es mit den Pfeiltasten weiter
+function pdFokus(nr, hin = true, preventScroll = false) {
+  $$("#pd-gesichter .gesicht").forEach((el, i) => { el.tabIndex = $(".lupe", el).tabIndex = i === nr ? 0 : -1; });
+  if (hin) $$("#pd-gesichter .gesicht")[nr].focus({ preventScroll });
+}
+$("#pd-gesichter").addEventListener("keydown", (e) => {
+  if (!e.target.matches(".gesicht")) return;  // die Lupe ist ein eigener Knopf
+  const nr = +e.target.dataset.i;
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (!e.repeat) e.target.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: e.shiftKey }));
+    return;
+  }
+  const alle = $$("#pd-gesichter .gesicht"), spalten = alle.filter((x) => x.offsetTop === alle[0].offsetTop).length;
+  const schritt = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: spalten, ArrowUp: -spalten }[e.key];
+  if (!schritt) return;
+  e.preventDefault();
+  if (alle[nr + schritt]) pdFokus(nr + schritt);
+});
+// Gesicht einer Person und Zahl an einem Thema: mit Tab erreichbar, Leertaste oder Eingabe wirkt wie ein Klick
+document.addEventListener("keydown", (e) => {
+  if ((e.key !== " " && e.key !== "Enter") || !e.target.matches?.(".person img, .thema .anzahl")) return;
+  e.preventDefault();
+  if (!e.repeat) e.target.click();
+});
 function pdAuswahlZeigen() {
-  $$("#pd-gesichter .gesicht").forEach((el) => el.classList.toggle("gewaehlt", PD.wahl.has(PD.gesichter[+el.dataset.i].id)));
+  $$("#pd-gesichter .gesicht").forEach((el) => {
+    const an = PD.wahl.has(PD.gesichter[+el.dataset.i].id);
+    el.classList.toggle("gewaehlt", an);
+    el.setAttribute("aria-pressed", an);
+  });
   const n = PD.wahl.size;
   $("#pd-anzahl").textContent = n ? `${n} ausgewählt` : "Nichts ausgewählt";
   ["#pd-nicht", "#pd-kein", "#pd-ziel"].forEach((s) => { $(s).disabled = !n || PD.laeuft; });
