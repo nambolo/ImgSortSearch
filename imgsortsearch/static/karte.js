@@ -141,8 +141,9 @@ function inGruppe(marker) {
 }
 // Liegt das Foto im Rechteck, gleich auf welcher Kopie der Weltkarte?
 function imRechteck(grenzen, m) {
-  const p = m.getLatLng();
-  return [0, -360, 360].some((v) => grenzen.contains([p.lat, p.lng + v]));
+  const p = m.getLatLng(), west = grenzen.getWest();
+  // die erste Kopie östlich der linken Kante. Mit dem Mausrad kommt man im Bereichsmodus viele Kopien weit.
+  return grenzen.contains([p.lat, p.lng + 360 * Math.ceil((west - p.lng) / 360)]);
 }
 
 async function kartenHinweis() {
@@ -236,7 +237,9 @@ async function ladePunkte(anpassen) {
   gezeigteAuffrischen();
   $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} ${r.punkte.length === 1 ? "Foto" : "Fotos"} mit Standort`
     + (r.ohne_gps ? ` · ${r.ohne_gps.toLocaleString("de")} ohne` : "");
-  if (anpassen && neu.length) {
+  // Ansicht inzwischen verlassen: ohne Größe käme ein falscher Ausschnitt heraus, erst beim nächsten Öffnen einpassen
+  if (anpassen && !$("#landkarte").clientHeight) K.einpassen = true;
+  else if (anpassen && neu.length) {
     // Der Hinweis oben links liegt über der Karte: Fotos nicht darunter verstecken
     const h = $("#k-hinweis");
     const oben = h.hidden ? 40 : h.offsetTop + h.offsetHeight + 30;
@@ -304,6 +307,7 @@ window.kartenbilderNeu = () => { K.kachelnNeu = true; };
 function springeZu({ lat, lon, id }) {
   const m = K.marker.get(id);
   const p = m ? m.getLatLng() : L.latLng(lat, lon);
+  if (!m) toast("Dieses Foto ist nicht mehr auf der Karte. Gezeigt wird die Stelle, an der es lag.");
   // alle Fotos an derselben Stelle zeigen, auch wenn sie bei diesem Zoom noch eine Gruppe bilden
   zeigeFotos([...K.marker.values()].filter((x) => x.getLatLng().distanceTo(p) < 30));
   // schmales Fenster: Die Fotoleiste läge über der Kartenmitte und damit über dem Foto
