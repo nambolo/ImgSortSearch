@@ -7,6 +7,9 @@ Rückgängig. Nur diese Zeilen stehen, mit ihren Nummern unverändert, in ``sich
 Wiederhergestellt wird beim Start in einen neuen, sonst leeren Index. Die Bilder darin sind als ``WIEDERHERGESTELLT``
 markiert, der nächste Indexlauf liest sie ein; die Gesichter bekommen dabei ihre Personen über die Stelle im Bild
 zurück (personen.uebernahme_finden).
+
+Dazu kommen die Pfade einsortierter Bilder: im Zielordner nimmt der Indexlauf nichts Unbekanntes auf, ohne sie fehlten
+alle verschobenen Bilder nach der Wiederherstellung für immer in der Suche.
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import dateipruefung
-from .datenbank import Datenbank, ist_beschaedigt, neue_nummern
+from .datenbank import Datenbank, fehler_text, ist_beschaedigt, neue_nummern
 
 log = logging.getLogger(__name__)
 
@@ -57,12 +60,13 @@ _BILDER = """
 CREATE TABLE bilder AS SELECT id, pfad, groesse, mtime, kategorie_manuell FROM q.bilder WHERE id IN (
     SELECT id FROM q.bilder WHERE (kategorie_manuell IS NOT NULL)=1
     UNION SELECT bild_id FROM bild_zusatz UNION SELECT bild_id FROM gesichter
-    UNION SELECT bild_id FROM dateipruefung)"""
+    UNION SELECT bild_id FROM dateipruefung UNION SELECT id FROM einsortiert)"""
 
 
 class Sicherung:
-    def __init__(self, ordner: Path):
+    def __init__(self, ordner: Path, einstellungen=None):
         self.ordner = Path(ordner) / "sicherung"
+        self.e = einstellungen    # für die Bilder-Ordner und den Zielordner
         self.datei = self.ordner / "handdaten.sqlite"
         self.fehler = ""          # warum die letzte Sicherung nicht klappte (für die Einstellungen)
         self.zaehler = 0          # steigt mit jeder Sicherung, auch einer gescheiterten (für die Oberfläche)
@@ -71,6 +75,24 @@ class Sicherung:
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ Sichern
+
+    def _ordner(self) -> tuple[list[str], str]:
+        """(Bilder-Ordner, Zielordner beim Sortieren)"""
+        if self.e is None:
+            return [], ""
+        ziel = str((self.e.get("sortieren") or {}).get("ziel") or "").strip()
+        return [str(Path(q)) for q in self.e.get("quellen") or []], str(Path(ziel)) if ziel else ""
+
+    def _einsortierte(self, con: sqlite3.Connection) -> list[tuple[int]]:
+        """Bilder, die kein Indexlauf von selbst wiederfände: außerhalb der Bilder-Ordner oder im Zielordner."""
+        quellen, ziel = self._ordner()
+        if not quellen:
+            return []
+        def anfang(ordner):
+            return tuple(os.path.normcase(o).rstrip("\\/") + t for o in ordner for t in (os.sep, "/"))
+        innen, im_ziel = anfang(quellen), anfang([ziel] if ziel else [])
+        return [(i,) for i, pfad in con.execute("SELECT id, pfad FROM q.bilder")
+                if not (p := os.path.normcase(pfad)).startswith(innen) or p.startswith(im_ziel)]
 
     def sichern(self, index: Path) -> dict:
         """Eingaben aus dem Index in eine neue Datei schreiben und erst dann die bisherige ersetzen."""
@@ -91,6 +113,8 @@ class Sicherung:
                     con.execute("CREATE TABLE dateipruefung AS SELECT * FROM q.dateipruefung WHERE befund='ok_manuell'")
                 else:
                     con.execute("CREATE TABLE dateipruefung (bild_id INTEGER)")
+                con.execute("CREATE TEMP TABLE einsortiert (id INTEGER PRIMARY KEY)")
+                con.executemany("INSERT INTO einsortiert VALUES (?)", self._einsortierte(con))
                 con.execute(_GESICHTER)
                 con.execute(_PERSONEN)
                 con.execute(_BILDER)
@@ -148,7 +172,7 @@ class Sicherung:
     def bei_bedarf(self, db: Datenbank, sofort: bool = False) -> bool:
         """Sichern, wenn seit dem letzten Mal in den Index geschrieben wurde. Aus einem beschädigten Index nie: die
         Sicherung davor ist dann die bessere."""
-        stand = db.stand
+        stand = (db.stand, self._ordner())
         if stand == self._stand or db.beschaedigt or (not sofort and time.monotonic() < self._naechste):
             return False
         beginn = time.monotonic()
@@ -160,7 +184,7 @@ class Sicherung:
             db.schaden_merken(ex)
             if not self.fehler:  # z. B. Platte voll: nicht alle zwei Minuten ins Log
                 log.warning("Sicherung der Personen und Kategorien fehlgeschlagen: %s", ex)
-            self.fehler = str(ex)
+            self.fehler = fehler_text(ex)
             return False
         finally:
             self.zaehler += 1
@@ -203,14 +227,16 @@ def _fehlt(index: Path) -> bool:
     return not index.exists() or not index.stat().st_size
 
 
-def index_oeffnen(ordner: Path) -> tuple[Datenbank, Sicherung]:
+def index_oeffnen(ordner: Path, einstellungen=None) -> tuple[Datenbank, Sicherung]:
     """Index öffnen. Ist er beschädigt oder verschwunden, einen neuen mit den gesicherten Eingaben anlegen."""
     index = Path(ordner) / "index.sqlite"
-    sicherung = Sicherung(ordner)
+    sicherung = Sicherung(ordner, einstellungen)
     merker = Datenbank.schaden_datei(index)
     if _fehlt(index):
         stand = sicherung.neueste()
-        kaputt = bool(stand and stand[1]["zeilen"])  # sonst: allererster Start
+        # sonst: allererster Start. Nichts von Hand eingegeben, aber seit der Sicherung sortiert: der Lauf muss nachgetragen
+        # werden, sonst ließe er sich nicht mehr zurücknehmen
+        kaputt = bool(stand and (stand[1]["zeilen"] or any((Path(ordner) / "protokolle").glob("*.jsonl"))))
     else:
         kaputt = False
         if merker.exists():  # beim letzten Mal ist ein Schaden aufgefallen: jetzt ganz prüfen
@@ -230,7 +256,9 @@ def index_oeffnen(ordner: Path) -> tuple[Datenbank, Sicherung]:
     if not sicherung.neueste():
         # noch nie gesichert (Schaden älter als diese Programmversion): was sich lesen lässt, aus dem Index holen
         try:
-            sicherung.sichern(index)
+            # ohne Einstellungen, also ohne die einsortierten Bilder: je weniger gelesen wird, desto eher klappt es. Sie
+            # stehen auch in den Protokollen
+            Sicherung(ordner).sichern(index)
         except (sqlite3.Error, OSError) as ex:
             log.warning("Aus der beschädigten Index-Datei ließ sich nichts retten: %s", ex)
             if fehler:
@@ -314,7 +342,10 @@ def _laeufe_nachtragen(db: Datenbank, ordner: Path, seit: str) -> None:
 
 def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
     """Bilder, die seit der Sicherung sortiert (verschoben) oder zurückgeholt wurden, stehen in ihr noch unter dem alten
-    Pfad. Der nächste Indexlauf hielt sie für gelöscht: Kategorien von Hand und Personen gingen verloren."""
+    Pfad. Der nächste Indexlauf hielt sie für gelöscht: Kategorien von Hand und Personen gingen verloren. Fehlt ein
+    verschobenes Bild ganz (Sicherung von einer früheren Programmversion oder von davor), eintragen: im Zielordner nähme es
+    kein Indexlauf auf."""
+    from .metadata import BILD_ENDUNGEN
     from .sortieren import _schon_zurueck, protokoll_zeilen  # erst hier: lädt vieles nach
     vor, zurueck = [], []  # (Zeit, Reihenfolge, von, nach)
     for datei in ordner.glob("*.jsonl"):
@@ -335,17 +366,27 @@ def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
             if e.get("op") != "verschoben" or not e.get("quelle") or not e.get("ziel"):
                 continue
             zeit = str(e.get("zeit") or "")
-            if zeit >= seit:
-                vor.append((zeit, datei.name, n, e["quelle"], e["ziel"]))
+            vor.append((zeit, datei.name, n, e["quelle"], e["ziel"]))
             if n in erledigt:
                 zurueck.append((zeit, datei.name, n, e["ziel"], e["quelle"]))
     if not vor and not zurueck:
         return
     alt = {r["id"]: r["pfad"] for r in db.abfrage("SELECT id, pfad FROM bilder")}
     wo = {pfad: i for i, pfad in alt.items()}
-    for *_, von, nach in sorted(vor) + sorted(zurueck, reverse=True):
+    vor.sort()
+    ziele = {nach for *_, nach in vor if os.path.splitext(nach)[1].lower() in BILD_ENDUNGEN}
+    einsortiert: set[str] = set()
+    for zeit, *_, von, nach in vor:
+        if zeit >= seit and von in wo and nach not in wo:
+            wo[nach] = wo.pop(von)
+        einsortiert.discard(von)
+        einsortiert.add(nach)
+    for *_, von, nach in sorted(zurueck, reverse=True):
         if von in wo and nach not in wo:
             wo[nach] = wo.pop(von)
+        if von in einsortiert:
+            einsortiert.discard(von)
+            einsortiert.add(nach)
     neu = [(pfad, i) for pfad, i in wo.items() if pfad != alt[i] and os.path.isfile(pfad) and not os.path.isfile(alt[i])]
     if neu:
         belegt = set(alt.values()) - {alt[i] for _, i in neu}
@@ -353,6 +394,14 @@ def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
         with db.verbindung() as v:
             v.executemany("UPDATE bilder SET pfad=? WHERE id=?", neu)
         log.info("%d seit der Sicherung verschobene Bilder unter ihrem neuen Pfad eingetragen", len(neu))
+    # nur, was noch an einem Platz liegt, an den das Programm es gelegt hat: den Rest findet der Indexlauf selbst
+    fehlend = sorted(p for p in (einsortiert & ziele) - set(wo) if os.path.isfile(p))
+    if fehlend:
+        with db.verbindung() as v:
+            nummer = neue_nummern(v, "bilder", len(fehlend))
+            v.executemany("INSERT OR IGNORE INTO bilder (id, pfad, fehler) VALUES (?,?,?)",
+                          [(i, pfad, WIEDERHERGESTELLT) for i, pfad in enumerate(fehlend, nummer)])
+        log.info("%d einsortierte Bilder aus den Protokollen eingetragen", len(fehlend))
 
 
 def _einspielen(db: Datenbank, stand: Path, info: dict) -> None:

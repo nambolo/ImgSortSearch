@@ -1,6 +1,7 @@
 """SQLite-Suchindex: Bilder, Gesichter, Personen, Bildvektoren."""
 from __future__ import annotations
 
+import errno
 import logging
 import re
 import sqlite3
@@ -165,6 +166,17 @@ def ist_beschaedigt(ex: Exception) -> bool:
 
 SCHADEN_TEXT = ("Die Index-Datei ist beschädigt. Deine Bilder sind davon nicht betroffen. Bitte das Programm schließen und "
                 "neu starten, dann werden Personennamen und Kategorien aus der Sicherung wiederhergestellt.")
+
+def fehler_text(ex: Exception) -> str:
+    """Fehlermeldung für die Oberfläche: die von SQLite und Windows sind englisch und sagen nicht, was zu tun ist."""
+    if ist_beschaedigt(ex):
+        return SCHADEN_TEXT
+    if getattr(ex, "errno", None) == errno.ENOSPC or isinstance(ex, sqlite3.OperationalError) and "is full" in str(ex):
+        return "Auf der Festplatte ist kein Platz mehr. Bitte Platz schaffen und es dann noch einmal versuchen."
+    if isinstance(ex, sqlite3.OperationalError) and "locked" in str(ex):
+        return "Der Index ist gerade beschäftigt. Bitte kurz warten und es dann noch einmal versuchen."
+    return str(ex)
+
 
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 ZAEHL_SPALTEN = f"{KAT}, zusatz, schritt_clip, schritt_lang, fehler IS NULL, beschreibung_lang IS NOT NULL"

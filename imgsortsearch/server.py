@@ -23,7 +23,7 @@ from PIL import Image
 
 from . import ausgetragen, dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
 from .version import programm_version
-from .datenbank import SCHADEN_TEXT, ist_beschaedigt
+from .datenbank import SCHADEN_TEXT, fehler_text
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
@@ -40,7 +40,7 @@ KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 class Zustand:
     def __init__(self):
         self.e = Einstellungen()
-        self.db, self.sicherung = index_oeffnen(daten_ordner())
+        self.db, self.sicherung = index_oeffnen(daten_ordner(), self.e)
         if self.db.meta("wiederhergestellt"):  # Personen und Kategorien gleich zeigen und finden
             self.db.zusatz_aktualisieren(zusatz_kategorien(self.e.werte))
         try:
@@ -1104,17 +1104,18 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     themen_cache: dict = {}
 
     def _themen_zaehlen(themen, ids, mat) -> tuple[dict, dict]:
-        """Je Thema: wie viele Bilder es als wahrscheinlichstes Thema haben, und die 6 deutlichsten.
+        """Je Thema: wie viele Bilder es als Schlagwort haben, und die 6 deutlichsten. Gezählt wie beim Einordnen (bis
+        zu drei Themen je Bild): ein Klick auf die Zahl zeigt genau diese Bilder.
         Blockweise gerechnet: die ganze Matrix als float32 wären bei 260.000 Bildern über 500 MB."""
         anzahl_t = len(themen.themen)
         zaehl = np.zeros(anzahl_t, dtype=np.int64)
         kandidaten = [[] for _ in range(anzahl_t)]  # je Thema (Wahrscheinlichkeit, Index) der besten
         for a in range(0, len(ids), 20000):
             p = themen.wahrscheinlichkeiten(mat[a:a + 20000].astype(np.float32))
-            top = np.argmax(p, axis=1)
-            zaehl += np.bincount(top, minlength=anzahl_t)
-            for j in np.unique(top):
-                treffer = np.where(top == j)[0]
+            ordnung, dabei = themen.schlagwoerter(p)
+            zaehl += np.bincount(ordnung[dabei], minlength=anzahl_t)
+            for j in np.unique(ordnung[dabei]):
+                treffer = np.where(((ordnung == j) & dabei).any(axis=1))[0]
                 beste = treffer[np.argsort(-p[treffer, j])][:6]
                 kandidaten[j] += [(float(p[i, j]), a + int(i)) for i in beste]
         zaehler, beispiele = {}, {}
@@ -2275,6 +2276,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # nach der Prüfung ersetzt oder repariert? Dann jetzt neu prüfen, eine heile Datei bleibt liegen
         gewaehlt = _auffaellig(daten.get("ids", []))
         weg = dateipruefung.noch_kaputt(z.db, gewaehlt)
+        # seitdem geändert und gerade nicht lesbar (in einem anderen Programm geöffnet, nur in der Cloud)
+        unklar = [f"Lässt sich gerade nicht prüfen (gesperrt oder nur in der Cloud), bleibt liegen: {p}"
+                  for p in _pfade_von(set(_auffaellig(gewaehlt)) - set(weg)).values()]
+        if unklar and not weg:
+            raise HTTPException(400, unklar[0] + (f" (und {_dateien(len(unklar) - 1)} mehr)" if len(unklar) > 1 else ""))
         if gewaehlt and not weg:
             raise HTTPException(400, "Die gewählten Dateien sind inzwischen in Ordnung und bleiben liegen.")
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
@@ -2292,13 +2298,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # (nicht, wenn das ganze Laufwerk fehlt: abgezogene Platte, die Bilder sind nicht weg)
         fehlen = [i for i, p in _pfade_von(weg).items() if i not in erledigt and _wirklich_weg(p)]
         erg["fehlen"] = len(fehlen)
-        erg["in_ordnung"] = len(gewaehlt) - len(weg)  # seit der Prüfung ersetzt: bleiben liegen
+        erg["in_ordnung"] = len(gewaehlt) - len(weg) - len(unklar)  # seit der Prüfung ersetzt: bleiben liegen
         bilder_entfernen(z.db, erg["erledigt"] + fehlen)
         if _dubletten_ohne(set(erg["erledigt"]) | set(fehlen)):
             z.dubletten_ergebnis["kaputte_weg"] = True  # Rückgängig: dann fehlen sie dort, siehe _rueckgaengig
             dubletten_merken()
+        erg["fehler_anzahl"] += len(unklar)
         erg["fehler"] = [("Datei nicht mehr vorhanden: " + f[16:]) if f.startswith("Nicht gefunden: ") else f
-                         for f in erg["fehler"]]
+                         for f in (unklar + erg["fehler"])[:100]]
         return erg
 
     def _wirklich_weg(pfad: str) -> bool:
@@ -2413,6 +2420,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     try:
                         f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
                                             "stand": sortieren._stand(Path(r["ziel"])),
+                                            "original_stand": sortieren._stand(Path(pfade[i])),
                                             "zeit": datetime.now().isoformat(timespec="seconds")},
                                            ensure_ascii=False) + "\n")
                         f.flush()
@@ -2449,7 +2457,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.exception_handler(Exception)
     async def fehler(_req, ex):
         log.exception("Fehler")
-        return JSONResponse({"detail": SCHADEN_TEXT if ist_beschaedigt(ex) else str(ex)}, status_code=500)
+        return JSONResponse({"detail": fehler_text(ex)}, status_code=500)
 
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     return app

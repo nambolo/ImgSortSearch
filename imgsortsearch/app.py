@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import os
+import shutil
 import socket
 import sqlite3
 import sys
@@ -219,12 +220,20 @@ def _abhilfe(ex: Exception) -> str:
         if "locked" in str(ex):
             return ("Ein anderes Programm benutzt gerade die Index-Datei (z. B. eine Datensicherung). Bitte kurz warten und "
                     f"das Programm dann neu starten. Einzelheiten stehen in {os.path.join(ordner, 'imgsortsearch.log')}")
-        if "disk I/O" in str(ex):
+        if "disk I/O" in str(ex) and not _platte_voll(ordner):
             return (f"Die Festplatte meldet einen Lese- oder Schreibfehler. Bitte prüfen, ob das Laufwerk mit dem Ordner {ordner} "
                     "richtig angeschlossen ist, und das Programm neu starten.")
-    if (isinstance(ex, sqlite3.OperationalError) and "full" in str(ex)) or getattr(ex, "errno", None) == errno.ENOSPC:
+    if (isinstance(ex, sqlite3.OperationalError) and ("full" in str(ex) or "disk I/O" in str(ex))) or getattr(ex, "errno", None) == errno.ENOSPC:
         return f"Die Festplatte ist voll. Bitte Platz schaffen (Ordner {ordner}) und das Programm neu starten."
     return f"Einzelheiten stehen in {os.path.join(ordner, 'imgsortsearch.log')}"
+
+
+def _platte_voll(ordner: str) -> bool:
+    """SQLite meldet eine volle Platte beim Öffnen des Index als Lese- oder Schreibfehler (-shm-Datei ohne Platz)."""
+    try:
+        return shutil.disk_usage(ordner).free < 10_000_000
+    except OSError:
+        return False
 
 
 def _instanz_sperren():

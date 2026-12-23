@@ -211,7 +211,7 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
     if m and int(m.group(1)) and vorher.exists() and sortieren._gleich(pfad, vorher):
         m = None  # exiftool hat dieselben Werte noch einmal geschrieben: nichts zurückzunehmen
         if sicherung_neu:
-            sicherung.unlink()
+            sortieren._loeschen(sicherung)
     if not (m and int(m.group(1))) or not vorher.exists():
         verwerfen()
         return {"protokoll": None, "warnungen": warnungen or ["Nichts geändert."]}
@@ -234,7 +234,8 @@ def _weg(zwischen: Path | None) -> None:
     """Nicht gebrauchte Zwischensicherung (und ihren Ordner, wenn leer) wieder entfernen."""
     if zwischen is None:
         return
-    zwischen.unlink(missing_ok=True)
+    if zwischen.exists():
+        sortieren._loeschen(zwischen)
     try:
         zwischen.parent.rmdir()
     except OSError:

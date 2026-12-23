@@ -21,7 +21,7 @@ from PIL import Image
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, ist_beschaedigt, mit_umlaut_e, neue_nummern, normalisiere, ohne_umlaut_e, \
+from .datenbank import Datenbank, fehler_text, ist_beschaedigt, mit_umlaut_e, neue_nummern, normalisiere, ohne_umlaut_e, \
     saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
@@ -553,7 +553,7 @@ class Indexer:
                         meldung="Index ist aktuell." if not self._stop.is_set() else "Angehalten.")
         except Exception as ex:
             log.exception("Indexlauf fehlgeschlagen")
-            self._setze(phase="fehler", meldung=f"Fehler: {ex}")
+            self._setze(phase="fehler", meldung=f"Fehler: {fehler_text(ex)}")
             self.status["fehler"].append(traceback.format_exc(limit=3))
         finally:
             self._setze(laeuft=False)
