@@ -27,7 +27,7 @@ from .datenbank import SCHADEN_TEXT, ist_beschaedigt
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+    SATZZEICHEN, bekannte_themen, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
 from .sicherung import WIEDERHERGESTELLT, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
@@ -1112,6 +1112,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/themen")
     def themen_uebersicht():
         themen = lade_themen(z.db, z.e, z.m, laden=False)
+        offen = set()
+        if themen is None and z.e["themen"]:
+            # Neues Thema, und das Bildmodell lädt noch oder fehlt: nur dieses ist offen. Sonst stand bei allen „0 Bilder“
+            themen = bekannte_themen(z.db, z.e, z.m)
+            offen = {t["name"] for t in z.e["themen"]} - {t["name"] for t in (themen.themen if themen else [])}
         ids, mat = z.db.clip_matrix(halb=True)
         zaehler, beispiele = {}, {}
         # nach einem Wechsel des Bildmodells passen die alten Bildvektoren bis zum nächsten Indexlauf nicht
@@ -1122,7 +1127,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 themen_cache["wert"] = _themen_zaehlen(themen, ids, mat)
                 themen_cache["schluessel"] = schluessel
             zaehler, beispiele = themen_cache["wert"]
-        return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []))
+        return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []),
+                                offen=bool(len(ids)) and t["name"] in offen)
                            for t in z.e["themen"]],
                 "kategorien": z.e["kategorien"]}
 
