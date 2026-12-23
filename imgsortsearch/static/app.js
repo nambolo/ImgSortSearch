@@ -367,10 +367,11 @@ function suchParameter(offset, limit = 240) {
 }
 
 let suchNr = 0;
+let frischOffen = false;  // neue Suche (nicht nur aufgefrischt) unterwegs, Antwort steht noch aus
 let tipp;  // Wartezeit nach dem Tippen im Suchfeld
 function fotoSucheBeenden() {
   S.bildSuche = null;
-  S.fotoAnfrage = null;
+  S.fotoAnfrage = S.fotoLaeuft = null;
   $("#f-foto-chip").hidden = true;
 }
 
@@ -392,8 +393,12 @@ async function fotoSuche(anfrage) {
   const p = filterParameter();
   p.set("sortierung", $("#f-sort").value);
   const nr = ++suchNr;
-  const r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd });
-  if (nr !== suchNr) return r;  // inzwischen neu gesucht oder Filter erneut geändert: nur die letzte Antwort zählt
+  S.fotoLaeuft = anfrage;
+  let r;
+  try { r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd }); }
+  catch (e) { if (nr !== suchNr) return null; S.fotoLaeuft = null; throw e; }
+  if (nr !== suchNr) return null;  // inzwischen neu gesucht oder Filter erneut geändert: nur die letzte Antwort zählt
+  S.fotoLaeuft = null;
   if (anfrage.pfad === "/api/personensuche" && !r.gesichter.length) return r;
   if (neu) {
     // Suchtext, Person und „Ähnlich wie“ gelten für die Suche per Foto nicht: nicht stehen lassen, als ob
@@ -412,12 +417,21 @@ function fotoSucheGescheitert() { if (!S.bildSuche) suchen(false, true); }
 
 // Ein Filter hat sich geändert: eine laufende Suche per Foto bleibt bestehen und wird nur eingegrenzt
 function filterGeaendert() {
-  if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch((e) => toast(e.message, true));
+  const foto = S.fotoLaeuft || (S.bildSuche && S.fotoAnfrage);
+  if (foto) fotoSuche(foto).catch((e) => { fotoSucheGescheitert(); toast(e.message, true); });
   else suchen();
 }
 
 async function suchen(weiter = false, behalten = false) {
   if (S.bildSuche && weiter) return;  // Fotosuche liefert alle Treffer auf einmal
+  // Suche per Foto noch unterwegs (das Bildmodell lädt beim ersten Mal lange): Auffrischen, etwa weil der Index
+  // gerade fertig wurde, darf sie nicht verwerfen. Ihre Antwort ersetzt die Treffer ohnehin.
+  if (S.fotoLaeuft && (weiter || behalten)) return;
+  if (frischOffen) {
+    if (weiter) return;  // „Weitere laden“ gehörte noch zu den alten Treffern
+    behalten = false;  // die neue Suche wird nur neu gestellt: trotzdem oben anfangen, alte Auswahl weg
+  }
+  if (!weiter) frischOffen = !behalten;
   if (!weiter) fotoSucheBeenden();
   const nr = ++suchNr;
   const offset = weiter ? S.bilder.length : 0;
@@ -426,6 +440,7 @@ async function suchen(weiter = false, behalten = false) {
   try {
     const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
+    frischOffen = false;
     S.gesamt = r.gesamt;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
       const schon = new Set(S.bilder.map((b) => b.id));
@@ -440,6 +455,7 @@ async function suchen(weiter = false, behalten = false) {
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } catch (e) {
     if (nr !== suchNr) return;  // inzwischen läuft eine neuere Suche
+    frischOffen = false;
     toast(e.message, true);
     // „Ähnliche“ zu einem noch nicht analysierten Bild: Filter weg, sonst stünde er über den alten Treffern
     if (!weiter && S.aehnlich) { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; suchen(); }
@@ -465,6 +481,7 @@ function chip(feld, text, titel, weg) {
 
 function zeigeTreffer(gesamt, bilder, text) {
   ++suchNr;  // eine noch laufende normale Suche darf das Ergebnis nicht mehr überschreiben
+  frischOffen = false;
   S.bildSuche = text;
   chip("#f-foto-chip", text, "Zurück zur normalen Suche", () => suchen());
   S.gesamt = gesamt; S.bilder = bilder;
@@ -503,7 +520,7 @@ function zeichneErgebnis() {
     const filter = aktiveFilter();
     const text = filter.length
       ? `Keine Bilder gefunden. Aktive Filter: <b>${filter.map(esc).join(", ")}</b>. <button class="knopf leicht" id="filter-weg">Alle Filter entfernen</button>`
-      : `Keine Bilder gefunden. ${S.gesamt === 0 && !$("#q").value
+      : `Keine Bilder gefunden. ${S.gesamt === 0 && !$("#q").value.trim() && !S.bildSuche
         ? (S.einst && S.einst.quellen.length ? "Starte links unten den Index, damit die Bilder hier erscheinen."
           : "Lege unter Einstellungen einen Bilder-Ordner an und starte den Index.") : ""}`;
     if (S.modus === "raster") $("#raster").innerHTML = `<div class="mehr hinweis">${text}</div>`;
@@ -617,11 +634,21 @@ async function zusatzSetzen(ids, kat, an) {
   } catch (e) { toast(e.message, true); }
 }
 
+// von Hand gesetzte oder entfernte Zusatzkategorien eines Bildes zurücknehmen
+async function zusatzAutomatisch(id, namen) {
+  try {
+    for (const kategorie of namen) await api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } });
+    await bilderNachladen([id]);
+    status();
+    toast("Zusatzkategorien wieder automatisch");
+  } catch (e) { toast(e.message, true); }
+}
+
 async function neuBewerten(ids) {
   const lang = !!(S.einst.beschreibung.ausfuehrlich && S.einst.beschreibung.ausfuehrlich.aktiv);
   const w = await frage("Neu bewerten",
     `<p>${ids.length.toLocaleString("de-DE")} Bild(er) neu bewerten.</p>
-     <p><b>Neu einordnen</b> wendet Themen, Uhrzeit und Regeln erneut an. Das geht in Sekunden.</p>
+     <p><b>Neu einordnen</b> wendet Themen, Uhrzeit und Regeln erneut an, immer auf alle Bilder. Das geht in Sekunden.</p>
      ${lang ? `<p><b>Beschreibung neu</b> erzeugt nur die ausführliche Beschreibung noch einmal (z. B. nach einem Modellwechsel). Alles andere bleibt.</p>` : ""}
      <p><b>Komplett neu analysieren</b> erkennt Bildinhalt, Gesichter und Text noch einmal. Das dauert je Bild etwas.</p>
      <p>Kategorien, die du von Hand gesetzt hast, bleiben in allen Fällen erhalten.</p>`,
@@ -993,6 +1020,9 @@ async function zeigeDetail(id) {
   try {
     const b = await api(`/api/bild/${id}`);
     if (S.fokus !== id) return;
+    // anderes Bild: oben anfangen, sonst sähe man nur dessen Text. Dasselbe Bild (z. B. neue Kategorie): Stelle halten
+    if (d.dataset.bild !== String(id)) d.scrollTop = 0;
+    d.dataset.bild = id;
     const kat = b.kategorie_manuell || b.kategorie_auto || "Unklar";
     const boxen = (b.gesichter || []).map((g) =>
       `<div class="box" data-g="${g.id}" style="left:${g.x * 100}%;top:${g.y * 100}%;width:${g.w * 100}%;height:${g.h * 100}%">${g.name ? `<span>${esc(g.name)}</span>` : ""}</div>`).join("");
@@ -1009,7 +1039,7 @@ async function zeigeDetail(id) {
           return `<button class="kat-knopf zusatz ${an ? "aktiv" : ""}" data-zusatz="${esc(k)}" data-an="${an ? 0 : 1}"
             title="${k in (b.zusatz_hand || {}) ? "von Hand gesetzt" : "automatisch"}"
             style="${an ? `background:${farbe(k)}` : `border-color:${farbe(k)}`}">${an ? "✓ " : "+ "}${esc(k)}</button>`;
-        }).join("")}</div>` : ""}
+        }).join("")}${Object.keys(b.zusatz_hand || {}).some((k) => S.zusatz.includes(k)) ? `<button class="kat-knopf" id="d-zusatz-auto" title="Zusatzkategorien dieses Bildes wieder automatisch vergeben">↺ automatisch</button>` : ""}</div>` : ""}
         ${b.beschreibung ? `<div>${esc(b.beschreibung)}</div>` : ""}
         ${b.beschreibung_lang ? `<div class="lang-beschreibung" title="${esc(b.beschreibung_lang_en || "")}"><span class="hinweis">Ausführliche Beschreibung</span>${esc(b.beschreibung_lang)}</div>` : ""}
         ${b.tags ? `<div class="tags">${b.tags.split(",").map((t) => `<span class="tag">${esc(t.trim())}</span>`).join("")}</div>` : ""}
@@ -1048,6 +1078,7 @@ async function zeigeDetail(id) {
     $("#d-kopieren").onclick = () => kopieren([id]);  // nur dieses Bild, die Auswahl in der Liste bleibt
     $$(".detail-info .kat-knopf[data-kat]").forEach((k) => k.onclick = () => kategorieSetzen([id], k.dataset.kat || null));
     $$(".detail-info .kat-knopf[data-zusatz]").forEach((k) => k.onclick = () => zusatzSetzen([id], k.dataset.zusatz, k.dataset.an === "1"));
+    if ($("#d-zusatz-auto")) $("#d-zusatz-auto").onclick = () => zusatzAutomatisch(id, Object.keys(b.zusatz_hand).filter((k) => S.zusatz.includes(k)));
   } catch (e) { if (S.fokus === id) d.innerHTML = `<div class="leer">${esc(e.message)}</div>`; }
 }
 
@@ -1143,10 +1174,18 @@ $("#bild-suche").addEventListener("change", async (e) => {
   toast("Suche ähnliche Bilder …");
   try {
     const r = await fotoSuche({ pfad: "/api/suche-mit-bild", datei: f, text: `Ähnlich wie ${f.name}` });
-    toast(`${r.gesamt} ähnliche Bilder gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
+    if (r) toast(`${r.gesamt} ähnliche Bilder gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
   } catch (err) { fotoSucheGescheitert(); toast(err.message, true); }
   e.target.value = "";
 });
+
+function pfeilZu(i, ev) {
+  const id = S.bilder[i].id;
+  waehle(id, ev);
+  // im gezeigten Teil suchen: das Raster behält seinen Inhalt, in der Liste liefe das markierte Bild sonst aus dem Blick
+  $(`${S.modus === "raster" ? ".kachel" : ".eintrag"}[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+}
+
 
 // Tab bleibt im offenen Fenster: sonst wanderte der Fokus zu den Knöpfen dahinter, und die Leertaste drückte sie
 document.addEventListener("keydown", (e) => {
@@ -1177,7 +1216,13 @@ document.addEventListener("keydown", (e) => {
   // markierten Text (Pfad, erkannter Text ...) normal kopieren statt der Bilddateien
   const textMarkiert = String(window.getSelection() || "").trim() !== "";
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !textMarkiert) { e.preventDefault(); kopieren(); }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") { e.preventDefault(); S.bilder.forEach((b) => S.gewaehlt.add(b.id)); S.spanne = []; aktualisiereAuswahl(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+    e.preventDefault();
+    S.bilder.forEach((b) => S.gewaehlt.add(b.id));
+    S.spanne = [];
+    aktualisiereAuswahl();
+    if (S.bilder.length < S.gesamt) toast(`Markiert sind die ${S.bilder.length.toLocaleString("de")} geladenen von ${S.gesamt.toLocaleString("de")} Treffern. Für mehr erst unten „Weitere laden“.`);
+  }
   if (["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key) && S.bilder.length) {
     e.preventDefault();
     const ids = S.bilder.map((b) => b.id);
@@ -1185,10 +1230,21 @@ document.addEventListener("keydown", (e) => {
     const spalten = S.modus === "raster" ? Math.max(1, Math.round($("#raster").clientWidth / ($(".kachel")?.offsetWidth + 8 || 190))) : 1;
     const schritt = { ArrowDown: spalten, ArrowUp: -spalten, ArrowRight: 1, ArrowLeft: -1 }[e.key];
     // im Raster ist ohne Auswahl kein Bild hervorgehoben: der erste Druck markiert es, statt es zu überspringen
-    if (S.modus !== "raster" || S.gewaehlt.size) i = Math.min(ids.length - 1, Math.max(0, i + schritt));
-    waehle(ids[i], e);
-    const el = $(`[data-id="${ids[i]}"]`);
-    if (el) el.scrollIntoView({ block: "nearest" });
+    if (S.modus !== "raster" || S.gewaehlt.size) {
+      // am Ende der geladenen Bilder: die nächsten holen und dort weitermachen
+      if (i + schritt >= ids.length && ids.length < S.gesamt && !S.bildSuche) {
+        if (S.laedt) return;  // Taste gedrückt gehalten
+        S.laedt = true;
+        const fokus = S.fokus;
+        suchen(true).then(() => {
+          S.laedt = false;
+          if (S.fokus === fokus && S.bilder.length > ids.length) pfeilZu(Math.min(S.bilder.length - 1, i + schritt), e);
+        });
+        return;
+      }
+      i = Math.min(ids.length - 1, Math.max(0, i + schritt));
+    }
+    pfeilZu(i, e);
   }
   // nicht, wenn die Eingabetaste gerade einen Knopf (z. B. „Kopieren“ in der Auswahlleiste) drückt
   if (e.key === "Enter" && S.fokus && S.modus === "raster" && !document.activeElement.closest("button, a, label")) { setzeModus("liste"); zeichneErgebnis(); zeigeDetail(S.fokus); scrolleZuFokus(); }
@@ -1727,6 +1783,7 @@ async function personSuchen(datei) {
   toast("Suche nach dieser Person …");
   try {
     const r = await fotoSuche({ pfad: "/api/personensuche", datei, text: `Person aus ${datei.name || "Foto"}` });
+    if (!r) return;  // inzwischen etwas anderes gesucht
     if (!r.gesichter.length) { fotoSucheGescheitert(); toast("Auf dem Foto wurde kein Gesicht gefunden.", true); return; }
     zeige("suche");
     toast(`${bilderText(r.gesamt)} mit dieser Person gefunden${r.gesichter.length > 1 ? " (größtes Gesicht auf dem Foto verwendet)" : ""}${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
@@ -1953,6 +2010,7 @@ async function ladeProtokolle() {
 // Dateien wurden verschoben, umbenannt oder zurückgelegt: Suchergebnis neu holen, Auswahl behalten.
 // Eine Suche per Foto nicht verwerfen, sondern neu stellen.
 function ergebnisNeu() {
+  if (S.fotoLaeuft) return;  // gleich kommen ohnehin neue Treffer
   if (S.bildSuche && S.fotoAnfrage) fotoSuche(S.fotoAnfrage).catch(() => suchen());
   else suchen(false, true);
 }
@@ -1970,7 +2028,10 @@ function ergebnisOhne(ids) {
     S.bilder = S.bilder.filter((b) => !weg.has(b.id));
     S.gesamt = S.bilder.length;
     weg.forEach((i) => S.gewaehlt.delete(i));
+    const fokusWeg = weg.has(S.fokus);  // seine Details nicht stehen lassen
+    if (fokusWeg) S.fokus = S.bilder[0]?.id ?? null;
     zeichneErgebnis();
+    if (fokusWeg && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } else suchen(false, true);
 }
 
