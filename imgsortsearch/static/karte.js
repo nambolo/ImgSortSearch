@@ -27,7 +27,10 @@ function grundkarte(karte) {
       style: { color: "#46506b", weight: 1, fillColor: "#2b3346", fillOpacity: 1 } }).addTo(karte);
   });
   const kacheln = L.tileLayer(KACHEL_URL, { maxZoom: 19, errorTileUrl: LEERE_KACHEL, attribution: OSM_HINWEIS });
-  kacheln.on("tileerror", () => { clearTimeout(K.infoTimer); K.infoTimer = setTimeout(kartenHinweis, 800); });
+  const pruefen = () => { clearTimeout(K.infoTimer); K.infoTimer = setTimeout(kartenHinweis, 800); };
+  kacheln.on("tileerror", pruefen);
+  // Verbindung wieder da: „Keine Verbindung zum Kartenserver“ nicht stehen lassen
+  kacheln.on("tileload", () => { if (K.getrennt) pruefen(); });
   kacheln.addTo(karte);
   karte.attributionControl.setPrefix("Leaflet");
   return kacheln;
@@ -55,14 +58,18 @@ function karteAnlegen() {
     chunkedLoading: true, showCoverageOnHover: false, zoomToBoundsOnClick: false, spiderfyOnMaxZoom: false,
     maxClusterRadius: 64, iconCreateFunction: gruppenIcon,
   });
-  K.gruppe.on("clusterclick", (e) => { if (!K.auswahlModus) zeigeFotos(e.layer.getAllChildMarkers()); });
-  K.gruppe.on("click", (e) => {
+  const gruppeZeigen = (e) => { if (!K.auswahlModus) zeigeFotos(e.layer.getAllChildMarkers()); };
+  const fotoZeigen = (e) => {
     if (K.auswahlModus) return;  // beim Aufziehen eines Rechtecks zählt der Klick nicht als Fotowahl
     // ein einzelnes Foto: alle Fotos an derselben Stelle (etwa 30 m) mitnehmen
     const p = e.layer.getLatLng();
     const nah = [...K.marker.values()].filter((m) => K.gruppe.hasLayer(m) && m.getLatLng().distanceTo(p) < 30);
     zeigeFotos(nah.length ? nah : [e.layer]);
-  });
+  };
+  // Gruppen und Fotos sind mit der Tabulatortaste erreichbar: die Eingabetaste wirkt wie ein Klick
+  const beiEingabe = (fn) => (e) => { if (e.originalEvent.key === "Enter") fn(e); };
+  K.gruppe.on("clusterclick", gruppeZeigen).on("clusterkeypress", beiEingabe(gruppeZeigen));
+  K.gruppe.on("click", fotoZeigen).on("keypress", beiEingabe(fotoZeigen));
   K.gruppe.addTo(K.karte);
   bereichAuswahl();
 }
@@ -70,6 +77,9 @@ function karteAnlegen() {
 async function kartenHinweis() {
   try { K.info = await api("/api/karte/info"); } catch { return; }
   const h = $("#k-hinweis");
+  K.getrennt = K.info.online && K.info.offline;
+  clearTimeout(K.wiederTimer);
+  if (K.getrennt) K.wiederTimer = setTimeout(wiederVerbinden, 10000);
   if (!K.info.online) {
     h.innerHTML = `Offline-Karte: nur Ländergrenzen${K.info.kacheln ? " und schon geladene Kartenbilder" : ""}. Für Straßen und Orte
       unter <a data-einst>Einstellungen → Karte</a> „Kartenmaterial aus dem Internet laden“ einschalten.`;
@@ -85,6 +95,26 @@ async function kartenHinweis() {
     setTimeout(() => $("#e-karte-online")?.closest(".feld, label, div")?.scrollIntoView({ block: "center" }), 50);
   };
 }
+
+// Keine Verbindung: Der Server versucht es nach einer Pause wieder, Leaflet holt fehlende Kartenbilder aber nicht
+// von selbst nach. Der Hinweis bleibt, bis das erste Bild wirklich angekommen ist (oder erneut scheitert).
+async function wiederVerbinden() {
+  if (!$("#ansicht-karte").classList.contains("aktiv")) return;  // beim nächsten Öffnen prüft ladeKarte
+  let info = null;
+  try { info = await api("/api/karte/info"); } catch { /* Server antwortet nicht: später noch einmal */ }
+  if (!info || (info.online && info.offline)) {
+    clearTimeout(K.wiederTimer);
+    K.wiederTimer = setTimeout(wiederVerbinden, 10000);
+  } else if (!fehlendeKacheln()) kartenHinweis();
+}
+function fehlendeKacheln() {
+  const leer = Object.values(K.kacheln._tiles).filter((k) => k.current && k.el.src === LEERE_KACHEL);
+  leer.forEach((k) => { k.el.src = K.kacheln.getTileUrl(k.coords); });
+  return leer.length;
+}
+
+// Offline gibt es nur Ländergrenzen: nicht so weit hineinzoomen, dass nur noch eine graue Fläche bleibt
+function nahZoom(online) { return K.online ? online : 7; }
 
 function kartenParameter() {
   return new URLSearchParams({ kategorie: $("#k-kategorie").value, jahr: $("#k-jahr").value });
@@ -108,13 +138,13 @@ async function ladePunkte(anpassen) {
   });
   K.gruppe.addLayers(neu);
   gezeigteAuffrischen();
-  $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} Fotos mit Standort`
+  $("#k-zahl").textContent = `${r.punkte.length.toLocaleString("de")} ${r.punkte.length === 1 ? "Foto" : "Fotos"} mit Standort`
     + (r.ohne_gps ? ` · ${r.ohne_gps.toLocaleString("de")} ohne` : "");
   if (anpassen && neu.length) {
     // Der Hinweis oben links liegt über der Karte: Fotos nicht darunter verstecken
     const h = $("#k-hinweis");
     const oben = h.hidden ? 40 : h.offsetTop + h.offsetHeight + 30;
-    K.karte.fitBounds(K.gruppe.getBounds(), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: 14 });
+    K.karte.fitBounds(K.gruppe.getBounds(), { paddingTopLeft: [40, oben], paddingBottomRight: [40, 40], maxZoom: nahZoom(14) });
   }
 }
 
@@ -126,7 +156,11 @@ function gezeigteAuffrischen() {
     : ids.map((i) => K.marker.get(i)).filter(Boolean);
   if (!da.length) { fotosSchliessen(); return; }
   const alt = new Set(ids);
-  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) zeigeFotos(da, grenzen);
+  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
+    const g = $("#k-fotos-gitter"), stand = g.scrollTop;
+    zeigeFotos(da, grenzen);
+    g.scrollTop = stand;
+  }
 }
 
 async function ladeKarte() {
@@ -148,7 +182,9 @@ async function ladeKarte() {
     fotosSchliessen();
     if (K.auswahlModus) K.auswahlEnde();
   }
+  const getrennt = K.getrennt;
   await kartenHinweis();  // vor dem Einpassen, damit die Fotos nicht unter dem Hinweis liegen
+  if (getrennt && !K.getrennt) fehlendeKacheln();  // Verbindung kam wieder, während eine andere Ansicht offen war
   // beim ersten Mal auf die Fotos einpassen, auch wenn die Karte bis eben noch leer war (Indexlauf)
   await ladePunkte((!K.geladen || !K.punkte.length) && !K.ziel);
   K.geladen = true;
@@ -162,9 +198,7 @@ window.kartenbilderNeu = () => { if (K.kacheln) K.kacheln.redraw(); };
 }));
 
 function springeZu({ lat, lon, id }) {
-  // Offline gibt es nur Ländergrenzen: nicht so weit hineinzoomen, dass nur noch eine graue Fläche bleibt
-  const zoom = K.online ? 15 : 7;
-  K.karte.setView([lat, lon], zoom);
+  K.karte.setView([lat, lon], nahZoom(15));
   const m = K.marker.get(id);
   const p = m ? m.getLatLng() : L.latLng(lat, lon);
   // alle Fotos an derselben Stelle zeigen, auch wenn sie bei diesem Zoom noch eine Gruppe bilden
@@ -218,6 +252,7 @@ function zeigeFotos(marker, grenzen) {
     `<img loading="lazy" src="/api/vorschau/${m.bildId}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
     + (marker.length > max ? `<div class="hinweis">… und ${(marker.length - max).toLocaleString("de")} weitere. „In der Suche zeigen“ zeigt alle.</div>` : "");
   $("#k-fotos").hidden = false;
+  $("#k-fotos-gitter").scrollTop = 0;  // sonst begänne die nächste Gruppe dort, wohin die vorige gescrollt war
 }
 
 $("#k-fotos-gitter").addEventListener("click", (e) => {
