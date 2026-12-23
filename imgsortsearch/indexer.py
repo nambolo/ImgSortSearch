@@ -595,6 +595,9 @@ class Indexer:
         gefunden = list({os.path.normcase(str(t[0])): t for t in gefunden}.values())
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
+        zielordner = self._zielordner_durchsuchen(bekannt, erreichbar, gefunden, unlesbar)
+        if self._stop.is_set():
+            return
 
         # Nach einem Schaden aus der Sicherung (nur Pfad, Kategorie, Personen): Metadaten in jedem Fall lesen
         einlesen = {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE fehler=?", (WIEDERHERGESTELLT,))}
@@ -607,7 +610,7 @@ class Indexer:
         # Platte während der Suche abgezogen), ist nicht unbedingt weg: nicht austragen, sonst gingen Namen,
         # Personen und von Hand gesetzte Kategorien verloren
         unlesbar_set = set(unlesbar)
-        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar)
+        weg = [i for pfad, (i, _, _) in bekannt.items() if pfad not in vorhanden and _unter(pfad, erreichbar + zielordner)
                and pfad not in unlesbar_set and not (unlesbar and _unter(pfad, unlesbar))]
         if unlesbar:
             self._fehler(f"{_zahl(len(unlesbar))} Ordner/Dateien ließen sich nicht lesen und wurden übersprungen, "
@@ -615,6 +618,9 @@ class Indexer:
 
         # Kopien, die das Programm selbst in einen Zielordner innerhalb der Quellen gelegt hat,
         # nicht als neue Bilder aufnehmen (sonst ist danach alles doppelt im Index)
+        alle = gefunden
+        if zielordner:  # dort liegt nur Einsortiertes: nichts Neues aufnehmen
+            gefunden = [t for t in gefunden if str(t[0]) in bekannt or _unter(str(t[0]), erreichbar)]
         ziel = (self.e.get("sortieren") or {}).get("ziel")
         if ziel and _unter(str(Path(ziel)), erreichbar) and not any(
                 _unter(q, [str(Path(ziel))]) for q in erreichbar):  # Ziel liegt echt innerhalb einer Quelle
@@ -627,6 +633,14 @@ class Indexer:
         if weg:
             umgezogen = self._verschobene_finden(bekannt, set(weg), gefunden)
             weg = sorted(set(weg) - umgezogen)
+        if weg and len(alle) > len(gefunden):
+            # Von Hand in den Zielordner gezogen (oder darin verschoben): dort Unbekanntes wird nicht aufgenommen,
+            # das Bild flog deshalb samt Personen und Kategorien aus dem Index
+            dabei = {str(t[0]) for t in gefunden}
+            im_ziel = [t for t in alle if str(t[0]) not in dabei and not _unter(str(t[0]), [quarantaene])]
+            umgezogen = self._verschobene_finden(bekannt, set(weg), im_ziel)
+            weg = sorted(set(weg) - umgezogen)
+            gefunden += [t for t in im_ziel if str(t[0]) in bekannt]
         if weg:
             bilder_entfernen(self.db, weg)
 
@@ -643,7 +657,7 @@ class Indexer:
                     neu_oder_geaendert.append(p)
         if einlesen:  # auch außerhalb der Bilder-Ordner, z. B. in den Zielordner sortierte
             neu_oder_geaendert += [Path(p) for p, (i, _, _) in bekannt.items()
-                                   if i in einlesen and not _unter(p, self._quellen_stand) and _datei_da(p)]
+                                   if i in einlesen and not _unter(p, self._quellen_stand + zielordner) and _datei_da(p)]
         if zeitumstellung:
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)
@@ -667,6 +681,22 @@ class Indexer:
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
                 r["id"] for r in self.db.abfrage("SELECT id FROM bilder WHERE suchtext IS NULL OR suchtext=''"))
+
+    def _zielordner_durchsuchen(self, bekannt: dict, erreichbar: list[str], gefunden: list, unlesbar: list) -> list[str]:
+        """In einen Zielordner außerhalb der Bilder-Ordner einsortierte Bilder stehen weiter im Index. Diesen Ordner sah
+        sich kein Lauf an: dort im Explorer gelöschte Bilder blieben für immer in der Suche, verschobene waren nicht mehr
+        zu öffnen, geänderte wurden nie neu eingelesen. Liefert [Zielordner], wenn er durchsucht wurde."""
+        ziel = str((self.e.get("sortieren") or {}).get("ziel") or "").strip()
+        if not ziel or not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
+            return []
+        ziel = str(Path(ziel))
+        if ziel in erreichbar or _unter(ziel, erreichbar) or not any(
+                _unter(p, [ziel]) and not _unter(p, self._quellen_stand) for p in bekannt):
+            return []
+        schon = {os.path.normcase(str(t[0])) for t in gefunden}
+        gefunden += [t for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar)
+                     if os.path.normcase(str(t[0])) not in schon and not _unter(str(t[0]), self._quellen_stand)]
+        return [ziel]
 
     def _verschobene_finden(self, bekannt: dict, weg: set[int], gefunden: list) -> set[int]:
         """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit
@@ -707,6 +737,16 @@ class Indexer:
         """RAW-Bilder, die nur an fehlendem exiftool scheiterten, neu einlesen, sobald es da ist (exiftool-nachladen.bat):
         die Dateien ändern sich dabei nicht, sie blieben sonst für immer als Fehler stehen. Einmalig auch solche
         "ohne Vorschau": bis Runde 6 scheiterten so auch gesperrte Dateien und Pfade mit besonderen Zeichen."""
+        if self.db.meta("png_text_nochmal") != "1":
+            # Heile PNG-Bilder mit viel Text oder großem Farbprofil (siehe modelle.py) und umbenannte "RAW"-Dateien galten
+            # als kaputt, auch in der Dateiprüfung: einmalig noch einmal versuchen
+            with self.db.verbindung() as v:
+                v.execute("UPDATE bilder SET fehler=NULL WHERE fehler LIKE ?", (f"{modelle.KEINE_VORSCHAU}%",))
+                v.execute("UPDATE bilder SET mtime=0, fehler=NULL WHERE fehler LIKE ?",
+                          (f"{modelle.NICHT_UNTERSTUETZT}%.png",))
+                if v.execute("SELECT 1 FROM sqlite_master WHERE name='dateipruefung'").fetchone():
+                    v.execute("DELETE FROM dateipruefung WHERE detail LIKE '%Decompressed data too large%'")
+                v.execute("INSERT OR REPLACE INTO meta VALUES ('png_text_nochmal', '1')")
         if not metadata.exiftool_verfuegbar():
             return
         einmalig = self.db.meta("raw_vorschau_nochmal") != "1"
@@ -1033,6 +1073,11 @@ class Indexer:
             for _ in range(len(stapel_liste)):
                 if self._stop.is_set():
                     return
+                if aus := aktiv - self._aktive_schritte():
+                    # Während des Laufs in den Einstellungen ausgeschaltet: nicht für alle übrigen Bilder zu Ende führen.
+                    # Hier aufhören, _durchgang macht mit den Bildern weiter, denen sonst noch etwas fehlt
+                    aktiv -= aus
+                    break
                 with zeiten.messen("warten_auf_bilder"):
                     ergebnisse = [f.result() for f in vorrat.pop(0)]
                 vorladen()
@@ -1344,6 +1389,11 @@ class Indexer:
         try:
             for i in range(0, len(offen), stapel):
                 if self._stop.is_set():
+                    return
+                jetzt = self.e["beschreibung"]["ausfuehrlich"]
+                if not jetzt["aktiv"] or (jetzt["modell"], jetzt["stufe"]) != (a["modell"], a["stufe"]):
+                    # ausgeschaltet oder anders gewählt: das galt bisher erst beim nächsten Lauf, dieser schrieb unter
+                    # Umständen noch Stunden weiter. Mit neuer Auswahl macht der nächste Durchgang damit weiter
                     return
                 teil, geladen = offen[i:i + stapel], []
                 for z in teil:
