@@ -1,5 +1,6 @@
 """Bugsuche 2026-12-19: Beschreibungen schreiben, Metadaten-Editor, Einordnen nach geänderten Metadaten."""
 import errno
+import os
 import hashlib
 import shutil
 import time
@@ -130,14 +131,16 @@ def test_sicherung_auf_anderem_laufwerk(tmp_path, monkeypatch):
     sich.parent.mkdir()
     ziel.write_bytes(b"neu")
     sich.write_bytes(b"alt")
-    echt = Path.replace
+    echt, gescheitert = os.replace, []
 
-    def replace(self, anderes):
-        if self == sich:
+    def replace(von, anderes):
+        if von == sich:
+            gescheitert.append(1)
             raise OSError(errno.EXDEV, "Invalid cross-device link")
-        return echt(self, anderes)
-    monkeypatch.setattr(Path, "replace", replace)
+        return echt(von, anderes)
+    monkeypatch.setattr(os, "replace", replace)
     sortieren._zurueckholen(sich, ziel)
+    assert gescheitert
     assert ziel.read_bytes() == b"alt" and not sich.exists()
     assert [x.name for x in ziel.parent.iterdir()] == ["a.jpg"]  # keine Zwischendatei übrig
 

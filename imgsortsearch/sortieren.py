@@ -604,6 +604,23 @@ def _loeschen(p: Path) -> None:
             raise
 
 
+def _ersetzen(neu: Path, ziel: Path) -> None:
+    """os.replace, auch wenn ``ziel`` schreibgeschützt ist (Bilder von CD/DVD): Windows ersetzt eine solche Datei
+    sonst nicht, und Rückgängig konnte Metadaten nicht wiederherstellen."""
+    try:
+        os.replace(neu, ziel)
+    except PermissionError:
+        modus = ziel.stat().st_mode
+        if modus & stat.S_IWRITE:
+            raise  # nicht schreibgeschützt, sondern z. B. in einem anderen Programm geöffnet
+        os.chmod(ziel, modus | stat.S_IWRITE)
+        try:
+            os.replace(neu, ziel)
+        except OSError:
+            os.chmod(ziel, modus)
+            raise
+
+
 def _schreibschutz_weg(p: Path) -> None:
     """Eigene Kopie beschreibbar machen (copy2 übernimmt den Schreibschutz des Originals)."""
     modus = p.stat().st_mode
@@ -698,7 +715,7 @@ def _zurueckholen(sicherung: Path, ziel: Path) -> None:
     """Sicherung an die Stelle der Datei setzen. Liegt sie auf einem anderen Laufwerk (Zwischensicherung des
     Metadaten-Editors beim Protokoll), erst daneben kopieren und dann in einem Schritt ersetzen."""
     try:
-        sicherung.replace(ziel)
+        _ersetzen(sicherung, ziel)
         return
     except OSError as ex:
         if ex.errno != errno.EXDEV:
@@ -706,11 +723,12 @@ def _zurueckholen(sicherung: Path, ziel: Path) -> None:
     tmp = ziel.with_name(ziel.name + ".imgsortsearch-zurueck")
     try:
         shutil.copy2(sicherung, tmp)
-        tmp.replace(ziel)
+        _ersetzen(tmp, ziel)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp.exists():
+            _loeschen(tmp)
     try:
-        sicherung.unlink()
+        _loeschen(sicherung)
     except OSError:  # die Datei ist zurück; als Fehler hielte der nächste Versuch sie für seitdem bearbeitet
         pass
 
@@ -720,10 +738,11 @@ def _text_ersetzen(datei: Path, text: str) -> None:
     tmp = datei.with_name(datei.name + TEIL_ENDUNG)
     try:
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, datei)
+        shutil.copymode(datei, tmp)  # ein Schreibschutz bleibt
+        _ersetzen(tmp, datei)
     except BaseException:
         try:
-            tmp.unlink(missing_ok=True)
+            _loeschen(tmp)
         except OSError:
             pass
         raise
@@ -1096,13 +1115,13 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                             # nie zurück
                             if gesichert:
                                 _zurueckholen(sich, xmp)
-                            else:
-                                sich.unlink(missing_ok=True)  # Sicherung selbst nur halb geschrieben
+                            elif sich.exists():
+                                _loeschen(sich)  # Sicherung selbst nur halb geschrieben
                             raise
                         if not ergaenzt:
                             if sich.exists():  # gleicher Inhalt noch einmal geschrieben: auch die Zeit wie vorher,
                                 shutil.copystat(sich, xmp)  # sonst hält Rückgängig die Datei für bearbeitet
-                                sich.unlink()
+                                _loeschen(sich)
                             if neu == a.pfad:  # XMP-Datei war schon auf diesem Stand (oder ließ sich nicht ergänzen)
                                 zaehler["unveraendert"] += 1
                                 continue
@@ -1330,9 +1349,13 @@ def _original_gewandert(eintrag: dict, frueher: dict[str, list[str | None]], vor
     zurückgenommenen Laufs, zählt das Bild, von dem sie stammt, wenn es nachweislich dasselbe ist."""
     da, angelegt = _fruehere_plaetze(eintrag["quelle"], frueher)
     stand = eintrag.get("quelle_stand")
-    if not stand:  # XMP-Dateien und Filme haben keinen Eintrag dazu
-        return angelegt or bool(da) or any(_gleich(p, Path(eintrag["ziel"]))
-                                           for p in _fruehere_plaetze(eintrag["quelle"], kopien)[0])
+    if not stand and (angelegt or da or any(_gleich(p, Path(eintrag["ziel"]))  # XMP-Dateien und Filme: ohne Stand
+                                            for p in _fruehere_plaetze(eintrag["quelle"], kopien)[0])):
+        return True
+    # gerettete Kopie: nie bytegleich mit dem Original, dessen Stand steht deshalb eigens dabei
+    stand = stand or eintrag.get("original_stand")
+    if not stand:
+        return False
 
     def fassungen(st) -> set[tuple]:
         """Dieser Stand und die davor, bevor frühere Läufe Metadaten hineinschrieben."""
@@ -1352,15 +1375,17 @@ def _original_gewandert(eintrag: dict, frueher: dict[str, list[str | None]], vor
 
 def _staende_vor_dem_taggen(protokolle) -> dict[tuple, list[tuple]]:
     """Stand (Größe, Zeit) eines Bildes nach dem Schreiben von Metadaten -> Stände seiner Sicherungen davor. Die Zeit
-    in Nanosekunden bleibt dabei gleich, die Größe ändert sich."""
+    in Nanosekunden bleibt dabei gleich, die Größe ändert sich. Kopien haben keine Sicherung: ihr Stand nach dem
+    Lauf -> Stand der Quelle beim Kopieren."""
     erg: dict[tuple, list[tuple]] = {}
     for datei in protokolle:
+        quelle_stand: dict[str, tuple] = {}
         try:
             text = Path(datei).read_text("utf-8", errors="replace")
         except OSError:
             continue
         for zeile in protokoll_zeilen(text):
-            if '"eingebettet"' not in zeile:
+            if not any(f'"{op}"' in zeile for op in ("eingebettet", "kopie", "stand")):
                 continue
             try:
                 e = json.loads(zeile)
@@ -1368,6 +1393,10 @@ def _staende_vor_dem_taggen(protokolle) -> dict[tuple, list[tuple]]:
                 continue
             if e.get("op") == "eingebettet" and e.get("stand") and e.get("sicherung_stand"):
                 erg.setdefault(tuple(e["stand"]), []).append(tuple(e["sicherung_stand"]))
+            elif e.get("op") == "kopie" and e.get("ziel") and e.get("quelle_stand"):
+                quelle_stand[e["ziel"]] = tuple(e["quelle_stand"])
+            elif e.get("op") == "stand" and e.get("stand") and e.get("ziel") in quelle_stand:
+                erg.setdefault(tuple(e["stand"]), []).append(quelle_stand[e["ziel"]])
     return erg
 
 
@@ -1519,6 +1548,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             frueher = _verschiebungen(fruehere)
         return frueher
 
+    # Bilder, deren Metadaten sich nicht wiederherstellen ließen (z. B. Sicherung gerade gesperrt): sie bleiben, wo sie
+    # sind. Zurückgelegt fände der nächste Versuch sie nicht mehr neben ihrer Sicherung, der Lauf galt als erledigt,
+    # und das Bild behielt die Tags
+    festgehalten: set[str] = set()
     merker = None
 
     def erledigt(e: dict, stand: list | None = None) -> None:
@@ -1556,6 +1589,10 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                 if _bild_von(e["ziel"]) not in gemeldet:
                     gemeldet.add(_bild_von(e["ziel"]))
                     probleme.append(f"Übersprungen (von einem späteren Lauf noch einmal geändert): {ziel}")
+                continue
+            if festgehalten and op not in ("eingebettet", "xmp_ergaenzt", "einbetten_beginn") \
+                    and _bild_von(e["ziel"]) in festgehalten:
+                fehlgeschlagen += 1
                 continue
             if op in ("eingebettet", "xmp_ergaenzt") and e.get("stand") and not ziel.exists():
                 # Ein früherer Lauf wurde schon zurückgenommen, das Bild (mit den Tags dieses Laufs) liegt wieder am
@@ -1690,6 +1727,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                             # gebracht hatte, und hielt dessen Ordner fest
                             sicherungs_orte.add(sicherung.parent)
         except OSError as ex:
+            if op in ("eingebettet", "xmp_ergaenzt", "einbetten_beginn"):
+                festgehalten.add(_bild_von(e["ziel"]))
             fehlgeschlagen += 1
             probleme.append(f"Fehler {ziel}: {fehler_text(ex, ziel)}")
     if merker:

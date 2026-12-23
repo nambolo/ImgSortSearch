@@ -89,13 +89,15 @@ def test_zurueckholen_ueber_laufwerke(tmp_path, monkeypatch):
     sich.parent.mkdir()
     ziel.write_bytes(b"neu")
     sich.write_bytes(b"alt")
-    echt = Path.replace
+    echt, gescheitert = os.replace, []
 
-    def replace(self, target):
-        if self == sich:
+    def replace(von, target):
+        if von == sich:
+            gescheitert.append(1)
             raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-        return echt(self, target)
-    monkeypatch.setattr(Path, "replace", replace)
+        return echt(von, target)
+    monkeypatch.setattr(os, "replace", replace)
     sortieren._zurueckholen(sich, ziel)
+    assert gescheitert
     assert ziel.read_bytes() == b"alt" and not sich.exists()
     assert not list(tmp_path.glob("*.imgsortsearch-zurueck"))
