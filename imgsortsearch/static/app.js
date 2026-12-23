@@ -162,7 +162,7 @@ async function status() {
     $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : `${s.gesamt.toLocaleString("de")} Bilder`;
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
     if (i.laeuft) S.nachholen = 0;
-    const meldung = !i.laeuft && s.hinweis && s.hinweis.art === "wiederhergestellt" ? "Bilder müssen neu eingelesen werden."
+    const meldung = !i.laeuft && s.neu_einlesen ? "Bilder müssen neu eingelesen werden."
       : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
       : i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
       : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.` : i.meldung);
@@ -222,10 +222,7 @@ async function status() {
       if (e.pfade_geaendert) ergebnisNeu();
     }
     if (S.indexLief && !i.laeuft) {
-      if (S.nachholenNachLauf) {  // während des Laufs etwas eingeschaltet: was davon ist noch offen?
-        S.nachholenNachLauf = false;
-        api("/api/index/nachholen").then((n) => { S.nachholen = n.anzahl; }).catch(() => {});
-      }
+      nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
@@ -242,6 +239,9 @@ async function status() {
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
     }
     S.einordnungen = s.einordnungen;
+    // Einstellungen offen: Zeit und Zahlen der letzten Sicherung nachführen
+    if (s.sicherungen !== S.sicherungen && $("#ansicht-einstellungen").classList.contains("aktiv")) sicherungZeigen();
+    S.sicherungen = s.sicherungen;
     setzeInhalt($("#e-status"), statusText(s));
     zeigeAusfuehrlich(s.ausfuehrlich);
   } catch (e) {  // Server startet noch, oder der Index lässt sich nicht mehr lesen
@@ -2524,10 +2524,13 @@ function einstStand() {
 // Änderungen nacheinander speichern: zwei schnelle Klicks konnten sich sonst überholen, und die ältere Wahl galt.
 // daten: Objekt oder Funktion, die es erst beim Senden liefert (Bilder-Ordner)
 let einstKette = Promise.resolve();
-function einstSenden(daten) {
-  const p = einstKette.then(() => api("/api/einstellungen", { json: typeof daten === "function" ? daten() : daten }));
+function einstReihe(fn) {
+  const p = einstKette.then(fn);
   einstKette = p.catch(() => {});
   return p;
+}
+function einstSenden(daten) {
+  return einstReihe(() => api("/api/einstellungen", { json: typeof daten === "function" ? daten() : daten }));
 }
 // Bilder-Ordner, ausführliche Beschreibungen und „Rechner schonen“ werden sofort gespeichert, alles andere mit „Speichern“
 ["input", "change"].forEach((art) => $("#ansicht-einstellungen").addEventListener(art, (ev) => {
@@ -2554,6 +2557,7 @@ function drosselFelder() {
 }
 function ladeEinstellungen() {
   modelleZeigen();
+  sicherungZeigen();
   if (einstGeaendert) {
     // Eingaben behalten; die Kategorien können sich unter „Themen“ inzwischen geändert haben
     zeitKategorien($("#e-az-kat").value, $("#e-fz-kat").value);
@@ -2582,7 +2586,6 @@ function ladeEinstellungen() {
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
   $("#e-karte-online").checked = !!(e.karte && e.karte.online);
   kartenSpeicher();
-  sicherungZeigen();
 }
 async function kartenSpeicher() {
   try {
@@ -2702,9 +2705,10 @@ async function quelleEntfernen(pfad) {
       if (w === false) return;
       ausIndex = w === true;
     }
-    const erg = await api("/api/quellen/entfernen", { json: { pfad, aus_index: ausIndex } });
+    const erg = await einstReihe(() => api("/api/quellen/entfernen", { json: { pfad, aus_index: ausIndex } }));
     S.einst = erg.einstellungen;
     quellen = [...S.einst.quellen];
+    if (S.nachholen) await nachholenLaden().catch(() => {});  // zählte die Bilder dieses Ordners noch mit
     await status();
     zeichneQuellen();
     if (ausIndex) trefferAuffrischen();
@@ -2712,6 +2716,7 @@ async function quelleEntfernen(pfad) {
   } catch (e) { toast(e.message, true); }
 }
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
+// Liefert false, wenn der Ordner abgelehnt wurde
 async function quellenSpeichern(neu) {
   try {
     S.einst = await einstSenden(() => ({ quellen }));
@@ -2719,6 +2724,7 @@ async function quellenSpeichern(neu) {
     zeichneQuellen();
     const fehlt = quellen.filter((q) => S.quellenFehlen.includes(q));
     if (fehlt.length) toast(`Ordner nicht gefunden: ${fehlt.join(", ")}`, true); else toast("Bilder-Ordner gespeichert");
+    return true;
   }
   catch (e) {
     // abgelehnt (z. B. liegt in der Quarantäne): nicht in der Liste stehen lassen, sonst scheiterte
@@ -2728,18 +2734,19 @@ async function quellenSpeichern(neu) {
     // Eingabe zum Verbessern zurückholen, wenn dort nicht schon etwas Neues steht
     if (!$("#e-quelle-neu").value) $("#e-quelle-neu").value = neu;
     toast(e.message, true);
+    return false;
   }
 }
-function quelleHinzufuegen() {
+async function quelleHinzufuegen() {
   const p = pfadAus("#e-quelle-neu");
   $("#e-quelle-neu").value = "";
   // derselbe Ordner mit „\“ am Ende oder anderer Schreibweise (Windows unterscheidet Groß/klein nicht)
   const norm = (x) => x.replace(/[\\/]+$/, "").toLowerCase();
-  if (!p) return;
-  if (quellen.some((q) => norm(q) === norm(p))) { toast("Dieser Ordner ist schon in der Liste."); return; }
+  if (!p) return true;
+  if (quellen.some((q) => norm(q) === norm(p))) { toast("Dieser Ordner ist schon in der Liste."); return true; }
   quellen.push(p);
   zeichneQuellen();
-  quellenSpeichern(p);
+  return quellenSpeichern(p);
 }
 $("#e-quelle-waehlen").onclick = async () => { if (await ordnerWaehlen("#e-quelle-neu")) quelleHinzufuegen(); };
 $("#e-quelle-add").onclick = quelleHinzufuegen;
@@ -2750,8 +2757,9 @@ $("#e-speichern").onclick = async () => {
     toast("Bei der Arbeitszeit sind „von“ und „bis“ gleich. Für den ganzen Tag bitte 00:00 bis 23:59 eintragen.", true);
     return;
   }
+  // Pfad eingetippt, aber nicht auf „Hinzufügen“ geklickt: gehört dazu, sonst hieße es „Gespeichert“ ohne den Ordner
+  if (!await quelleHinzufuegen()) return;
   const neu = {
-    quellen,
     arbeitszeit: {
       aktiv: $("#e-az-aktiv").checked, wochentage: $$("#e-tage button.an").map((b) => +b.dataset.t),
       von: $("#e-von").value, bis: $("#e-bis").value,
@@ -2769,13 +2777,13 @@ $("#e-speichern").onclick = async () => {
   const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
     const alt = S.einst;
-    S.einst = await einstSenden(neu);
+    S.einst = await einstSenden(() => ({ ...neu, quellen }));  // Ordner, wie sie beim Senden sind
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
     modelleZeigen();
     toast("Gespeichert");
-    await nachholenPruefen(alt, S.einst);
+    await nachholenPruefen(alt, S.einst).catch(() => {});  // gespeichert ist trotzdem
   } catch (e) { toast(e.message, true); }
 };
 
@@ -2785,14 +2793,18 @@ async function nachholenPruefen(alt, neu) {
   const an = (e) => [e.gesichter.aktiv, e.beschreibung.aktiv, e.ocr.modus !== "aus", e.ocr.modus === "alle"];
   const vorher = an(alt), nachher = an(neu);
   if (!nachher.some((x, i) => x !== vorher[i])) return;
-  const { anzahl, laeuft } = await api("/api/index/nachholen");
-  S.nachholen = laeuft ? 0 : anzahl;
-  S.nachholenNachLauf = laeuft;
+  const { anzahl, laeuft } = await nachholenLaden();
   if (anzahl && nachher.some((x, i) => x && !vorher[i])) {
     toast(laeuft ? "Gespeichert. Für schon analysierte Bilder gilt das beim nächsten Indexlauf."
       : `Gespeichert. ${anzahl.toLocaleString("de")} schon eingelesene Bilder haben das noch nicht: links unten „Index aktualisieren“ anklicken.`);
   }
   status();
+}
+// Der Server merkt sich bis zum nächsten vollständigen Lauf, dass etwas nachzuholen ist (auch über einen Neustart)
+async function nachholenLaden() {
+  const n = await api("/api/index/nachholen");
+  S.nachholen = n.gemerkt && !n.laeuft ? n.anzahl : 0;
+  return n;
 }
 
 /* ------------------------------------------------------------ Start */
@@ -2840,7 +2852,7 @@ async function programmBeenden() {
   }).catch(() => {});
   await ladeFilter().catch(() => {});
   suchen();
-  status();
+  nachholenLaden().catch(() => {}).then(status);
   if (!S.einst.quellen.length) { zeige("einstellungen"); toast("Willkommen! Füge zuerst den Ordner deines Bilder-Backups hinzu."); }
   try {  // Meldung von vor dem Neuladen (z. B. „Index zurückgesetzt“)
     const m = sessionStorage.getItem("nachLaden");
