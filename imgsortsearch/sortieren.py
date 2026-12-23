@@ -541,6 +541,47 @@ def _zu_lang(ziel: Path, ex: Exception) -> str:
             "Zielordner oder ein kürzeres Schema wählen.)")
 
 
+# Pfadteile (Ordner- oder Dateiname) dürfen unter Windows 255 Zeichen haben, unter Linux 255 Byte
+MAX_NAME = 255
+
+
+def _namenslaenge(name: str) -> int:
+    return len(name.encode("utf-16-le", "surrogatepass")) // 2 if sys.platform == "win32" else len(os.fsencode(name))
+
+
+def _name_zu_lang(pfad: Path) -> str:
+    """Meldung, wenn sich ein Name des Zielpfads nicht anlegen lässt, sonst leer. Gilt schon für die Vorschau:
+    sonst hieß es dort „geplant“, und erst der Lauf scheiterte an jedem Bild."""
+    for teil in pfad.parts:
+        if (n := _namenslaenge(teil)) > MAX_NAME:
+            return (f"Der neue Name „{teil[:40]}…“ ist zu lang ({n} Zeichen, erlaubt sind {MAX_NAME}). Bitte ein "
+                    "kürzeres Namens- oder Ordnerschema wählen.")
+    return ""
+
+
+_FEHLER_TEXTE = {
+    errno.EACCES: "Kein Zugriff (keine Rechte, oder in einem anderen Programm geöffnet)",
+    errno.EPERM: "Kein Zugriff (keine Rechte, oder in einem anderen Programm geöffnet)",
+    errno.ENOENT: "Datei oder Ordner nicht gefunden oder nicht anlegbar",
+    errno.ENOTDIR: "Ein Teil des Pfads ist eine Datei, kein Ordner",
+    errno.ENOSPC: "Auf dem Laufwerk ist kein Platz mehr",
+    errno.EROFS: "Das Laufwerk ist schreibgeschützt",
+    errno.ENAMETOOLONG: "Der Name oder Pfad ist zu lang",
+    errno.EIO: "Lese- oder Schreibfehler auf dem Laufwerk",
+}
+
+
+def fehler_text(ex: BaseException, bekannt: Path | None = None) -> str:
+    """Systemfehler auf Deutsch statt „[Errno 28] No space left on device“. ``bekannt``: Pfad, der in der Meldung
+    schon davor steht; ein anderer betroffener Pfad (z. B. der Zielordner) wird genannt."""
+    text = _FEHLER_TEXTE.get(ex.errno) if isinstance(ex, OSError) else None
+    if text is None:
+        return str(ex)
+    # bei Umbenennen und Kopieren nennt das System beide Pfade
+    pfade = [str(p) for p in (ex.filename, ex.filename2) if p and str(p) != str(bekannt)]
+    return text + (f": {pfade[-1]}" if pfade else "")
+
+
 def _loeschen(p: Path) -> None:
     """Datei löschen, auch wenn sie schreibgeschützt ist (Backups von CD/DVD): Windows verweigert das Löschen
     sonst. Dann blieb beim Verschieben auf ein anderes Laufwerk das Bild doppelt liegen, und Rückgängig konnte
@@ -572,6 +613,8 @@ def _sicher_kopieren(quelle, ziel, **_) -> str:
     abgezogen, Programm beendet), bleibt keine halbe Datei unter dem richtigen Namen liegen."""
     ziel = Path(ziel)
     teil = ziel.with_name(ziel.name + TEIL_ENDUNG)
+    if _namenslaenge(teil.name) > MAX_NAME:  # langer, aber erlaubter Name: an der Zwischendatei darf es nicht scheitern
+        teil = ziel.with_name(hashlib.sha1(os.fsencode(ziel.name)).hexdigest()[:16] + TEIL_ENDUNG)
     try:
         shutil.copy2(quelle, teil)
         if ziel.exists():  # in der Zwischenzeit belegt: nie überschreiben
@@ -796,6 +839,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     vorschau, fehler, pfad_aenderungen = [], [], []
     prot_datei = prot = exif = None
     angehalten = False
+    am_platz = 0  # Vorschau: liegen schon richtig, es werden nur Tags geschrieben
     angelegte_ordner: list[Path] = []
     aenderungen = 0  # Einträge im Protokoll, die etwas an Dateien geändert haben
     if echt:
@@ -838,7 +882,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 prot.write(json.dumps(e, ensure_ascii=False) + "\n")
                 prot.flush()
             except OSError as ex:
-                raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({ex})") from ex
+                raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({fehler_text(ex)})") from ex
             if e["op"] == "einbetten_ende":  # hebt "einbetten_beginn" auf
                 aenderungen -= 1
             elif e["op"] not in ("ordner", "stand"):
@@ -871,7 +915,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 fehlt = not a.pfad.exists()
             except OSError as ex:  # kein Zugriff, Lesefehler der Platte: nur dieses Bild auslassen
                 zaehler["fehler"] += 1
-                fehler.append(f"{a.pfad}: {ex}")
+                fehler.append(f"{a.pfad}: {fehler_text(ex, a.pfad)}")
                 continue
             if fehlt:
                 zaehler["fehlt"] += 1
@@ -884,6 +928,10 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 zeigen(a.pfad, a.pfad, "duplikat")
                 continue
             soll = (a.pfad.parent / rel) if modus == "nur_taggen" else (ziel / rel)
+            if grund := _name_zu_lang(rel):
+                zaehler["fehler"] += 1
+                fehler.append(f"{a.pfad}: {grund}")
+                continue
             try:
                 neu, duplikat = _freier_pfad(soll, a.pfad, belegt, frueher_kopiert, namen_merker)
                 if duplikat and modus == "nur_taggen":
@@ -891,7 +939,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     neu, duplikat = a.pfad, False
             except OSError as ex:  # z. B. Datei gerade nicht lesbar (Vergleich per Hash): nur dieses Bild auslassen
                 zaehler["fehler"] += 1
-                fehler.append(f"{a.pfad}: {ex}")
+                fehler.append(f"{a.pfad}: {fehler_text(ex, a.pfad)}")
                 continue
             if duplikat:
                 zaehler["duplikat"] += 1
@@ -903,6 +951,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 continue
             zeigen(a.pfad, neu, modus)
             if not echt:
+                am_platz += neu == a.pfad
                 zaehler["ok"] += 1
                 continue
             neue_dateien = []  # Kopien und XMP-Dateien dieses Laufs: Stand am Ende merken
@@ -1077,7 +1126,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 break
             except Exception as ex:
                 zaehler["fehler"] += 1
-                fehler.append(f"{a.pfad}: {ex}{_zu_lang(neu, ex)}")
+                fehler.append(f"{a.pfad}: {fehler_text(ex, a.pfad)}{_zu_lang(neu, ex)}")
             finally:
                 # Rückgängig löscht nur, was seitdem niemand verändert hat (z. B. in Lightroom bearbeitet).
                 # Auch nach einem Fehler: die Kopie liegt ja da, nur ohne Tags
@@ -1110,6 +1159,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
         if exif is not None:
             exif.schliessen()
     return {"zaehler": zaehler, "vorschau": vorschau, "fehler": fehler[:100], "angehalten": angehalten,
+            "am_platz": am_platz,
             "protokoll": str(prot_datei) if prot_datei else None, "pfad_aenderungen": pfad_aenderungen}
 
 
@@ -1269,6 +1319,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             eintraege.append(json.loads(z))
         except ValueError:  # z. B. letzte Zeile bei Stromausfall nur halb geschrieben
             probleme.append(f"Unlesbare Zeile im Protokoll übersprungen: {z[:120]}")
+    if not eintraege and not probleme:  # jeder Lauf beginnt mit einem Eintrag
+        probleme.append(f"Die Protokolldatei ist leer: {protokoll}")
     eingebettet = {e.get("ziel") for e in eintraege if e.get("op") in ("eingebettet", "einbetten_ende")}
     spaeter = _spaeter_geaendert(eintraege, spaetere)
     belegt = set().union(*spaeter.values())
@@ -1431,7 +1483,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
         except OSError as ex:
             fehlgeschlagen += 1
-            probleme.append(f"Fehler {ziel}: {ex}")
+            probleme.append(f"Fehler {ziel}: {fehler_text(ex, ziel)}")
     if echt:
         # Leere Ordner wegräumen. Ein Fehler hier (Ordner im Explorer offen, keine Rechte) darf das Ergebnis
         # nicht verschlucken: die Dateien sind schon zurück, der Index muss das erfahren.
@@ -1458,7 +1510,11 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             protokoll.with_suffix(".sicherungen").rmdir()  # nur, wenn alle XMP-Sicherungen zurück sind
         except OSError:
             pass
+    probleme_anzahl = len(probleme)
+    if probleme_anzahl > 100:  # gekürzt: was gescheitert ist, darf nicht hinter Übersprungenem verschwinden
+        probleme.sort(key=lambda t: not t.startswith(("Fehler", "Nicht mehr im Papierkorb", "Angehalten")))
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
+            "probleme_anzahl": probleme_anzahl,
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen,
             "verloren": verloren, "uebersprungen": uebersprungen, "spaeter": {p: len(b) for p, b in spaeter.items()}}
 

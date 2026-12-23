@@ -100,10 +100,11 @@ main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; he
 .spalten .karte { margin: 0; }
 
 .leiste { display: flex; gap: 10px; align-items: center; }
-.suchfeld { flex: 1; display: flex; align-items: center; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 12px; padding: 3px 4px 3px 14px; transition: .2s; }
+.suchfeld { flex: 1; min-width: 0; display: flex; align-items: center; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 12px; padding: 3px 4px 3px 14px; transition: .2s; }
 .suchfeld:focus-within { border-color: var(--akzent); box-shadow: 0 0 0 4px rgba(139,92,246,.18); }
 .suchfeld .lupe { color: var(--text3); font-size: 18px; }
 .suchfeld input { flex: 1; border: none !important; background: transparent !important; box-shadow: none !important; font-size: 15px; padding: 10px; }
+.leiste .datei-knopf, .umschalter { flex: none; white-space: nowrap; }  /* schmales Fenster: Suchfeld wird kürzer, nichts abgeschnitten */
 .suchfeld select { border: none; background: var(--flaeche2); }
 .umschalter { display: flex; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 10px; padding: 3px; }
 .umschalter button { all: unset; cursor: pointer; padding: 6px 11px; border-radius: 7px; color: var(--text2); font-size: 16px; }
@@ -121,7 +122,7 @@ main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; he
 /* ---------- Ergebnisse ---------- */
 .ergebnis { flex: 1; min-height: 0; position: relative; }
 .raster-flaeche { display: none; height: 100%; overflow: auto; padding: 2px 2px 80px; }
-.liste-flaeche { display: none; height: 100%; grid-template-columns: minmax(300px, 380px) 1fr; gap: 16px; padding-bottom: 16px; }
+.liste-flaeche { display: none; height: 100%; grid-template-columns: clamp(190px, 36%, 380px) minmax(0, 1fr); gap: 16px; padding-bottom: 16px; }
 .ergebnis.raster .raster-flaeche { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--kachel), 1fr)); gap: 8px; align-content: start; }
 .ergebnis.liste .liste-flaeche { display: grid; }
 .ergebnis.liste.mit-leiste .liste-flaeche { padding-bottom: var(--leiste, 86px); }

@@ -200,7 +200,8 @@ def _aus_zeitstempel(sekunden: float) -> datetime | None:
         dt = datetime.fromtimestamp(sekunden)
     except (OSError, OverflowError, ValueError):
         return None
-    return None if (dt.year, dt.month, dt.day) in _NULLDATEN else dt
+    # 1.1.1980: Nullpunkt von USB-Sticks, Speicherkarten (FAT) und ZIP-Archiven
+    return None if (dt.year, dt.month, dt.day) in _NULLDATEN | {(1980, 1, 1)} else dt
 
 
 # ---------------------------------------------------------------- exiftool
