@@ -179,6 +179,7 @@ function zeige(ansicht) {
   if (ansicht === "suche" && S.personenGeaendert) personenAuffrischen();
   else if (ansicht === "suche" && S.detailVeraltet && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   if (ansicht === "suche") S.detailVeraltet = false;
+  if (ansicht === "suche" && S.nachOben) { S.nachOben = false; nachOben(); }
   // gleich nach dem Start sind die Einstellungen noch unterwegs: darauf warten, sonst blieb die Karte bis zum
   // Neuladen kaputt und das Formular der Einstellungen leer
   if (laden) (S.einst ? Promise.resolve() : grundlagenDa).then(() => {
@@ -210,6 +211,9 @@ async function status() {
     $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : bilderText(s.gesamt);
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
     if (i.laeuft) S.nachholen = 0;
+    // Lauf zwischen zwei Abfragen begonnen und schon fertig (wenige Bilder): Treffer trotzdem auffrischen
+    if (S.indexStart !== undefined && i.start !== S.indexStart) S.indexLief = true;
+    S.indexStart = i.start ?? null;
     const meldung = !i.laeuft && s.neu_einlesen ? "Bilder müssen neu eingelesen werden."
       : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
       : i.phase === "angehalten" && s.offen ? `Angehalten. ${bilderText(s.offen)} noch nicht analysiert.`
@@ -449,6 +453,14 @@ function filterParameter() {
 let handNr = 0;
 const handSeit = new Map();
 function handMerken(id, werte) { handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
+// Schnell hintereinander geklickt (erst Arbeit, dann Privat): erst die eine Änderung fertig, dann die nächste. Sonst
+// überholten sich die Antworten, und angezeigt blieb die erste Kategorie.
+let handReihe = Promise.resolve();
+function handNacheinander(senden) {
+  const antwort = handReihe.then(senden);
+  handReihe = antwort.catch(() => {});
+  return antwort;
+}
 // seit: handNr beim Absenden der Suche. Spätere Suchen kennen den Stand schon, ältere Antworten zählen nicht mehr.
 function handNachtragen(bilder, seit) {
   if (!handSeit.size) return;
@@ -565,8 +577,10 @@ function neueTreffer() {
   S.letzter = null; S.spanne = [];  // Umschalt+Klick nicht ab einem Bild aus der vorigen Suche
   S.fokus = S.bilder[0]?.id ?? null;
   S.fokusRaster = null;
-  $("#raster").scrollTop = $("#liste").scrollTop = $("#detail").scrollTop = 0;
+  // Treffer kamen, während eine andere Ansicht offen war: verborgen lässt sich nicht scrollen, zeige() holt es nach
+  if ($("#ansicht-suche").classList.contains("aktiv")) nachOben(); else S.nachOben = true;
 }
+function nachOben() { $("#raster").scrollTop = $("#liste").scrollTop = $("#detail").scrollTop = 0; }
 
 // Hinweis-Schild eines Filters mit ✕; lange Dateinamen werden gekürzt, damit das ✕ erreichbar bleibt
 function chip(feld, text, titel, weg) {
@@ -663,6 +677,12 @@ function datumText(d) {
   return isNaN(x) ? d : x.toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" });
 }
 
+// „Canon“ + „Canon EOS 80D“: der Hersteller steht bei vielen Kameras schon im Modell
+function kameraText(b) {
+  const h = (b.hersteller || "").trim(), m = (b.modell || "").trim();
+  return h && m.toLowerCase().startsWith(h.split(/\s+/)[0].toLowerCase()) ? m : [h, m].filter(Boolean).join(" ") || "unbekannt";
+}
+
 function waehle(id, ev) {
   const ids = S.bilder.map((b) => b.id);
   // Umschalt ohne Markierung: in der Liste ist das gezeigte Bild der Anfang (wie im Explorer)
@@ -719,7 +739,7 @@ function auswahlLeiste() {
 
 async function zusatzSetzen(ids, kat, an) {
   try {
-    await api("/api/bilder/zusatz", { json: { ids, kategorie: kat, an } });
+    await handNacheinander(() => api("/api/bilder/zusatz", { json: { ids, kategorie: kat, an } }));
     sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => {
       if (!ids.includes(b.id)) return;
@@ -738,7 +758,7 @@ async function zusatzSetzen(ids, kat, an) {
 // von Hand gesetzte oder entfernte Zusatzkategorien eines Bildes zurücknehmen
 async function zusatzAutomatisch(id, namen) {
   try {
-    for (const kategorie of namen) await api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } });
+    for (const kategorie of namen) await handNacheinander(() => api("/api/bilder/zusatz", { json: { ids: [id], kategorie, an: null } }));
     sortierVorschauVeraltet(namen.length, NEU_EINGEORDNET);
     await bilderNachladen([id]);
     status();
@@ -874,7 +894,7 @@ function scrolleZuFokus() { const el = $(`.eintrag[data-id="${S.fokus}"]`); if (
 
 async function kategorieSetzen(ids, kat) {
   try {
-    await api("/api/bilder/kategorie", { json: { ids, kategorie: kat } });
+    await handNacheinander(() => api("/api/bilder/kategorie", { json: { ids, kategorie: kat } }));
     sortierVorschauVeraltet(ids.length, NEU_EINGEORDNET);
     S.bilder.forEach((b) => { if (ids.includes(b.id)) { b.kategorie = kat || b.kategorie; b.manuell = !!kat; } });
     ids.forEach((id) => (kat ? handMerken(id, { kategorie: kat, manuell: true }) : handSeit.delete(id)));
@@ -894,9 +914,11 @@ async function kategorieSetzen(ids, kat) {
 async function bilderNachladen(ids) {
   for (const id of ids) {
     if (!S.bilder.some((y) => y.id === id)) continue;
-    const b = await api(`/api/bild/${id}`);
+    const hand = handNr, b = await api(`/api/bild/${id}`);
     const werte = { kategorie: b.kategorie_manuell || b.kategorie_auto || "Unklar", manuell: !!b.kategorie_manuell,
       datum: b.datum, stand: b.stand, tags: b.tags || "", ...(b.zusatz ? { zusatz: b.zusatz } : {}) };
+    const h = handSeit.get(id);
+    if (h && h.nr > hand) Object.assign(werte, h.werte);  // während des Abrufs schon wieder von Hand geändert
     handMerken(id, werte);
     // erst jetzt nachsehen: während des Abrufs kann eine Suche die Liste ersetzt haben
     const x = S.bilder.find((y) => y.id === id);
@@ -1073,7 +1095,7 @@ $("#meta-speichern").onclick = async () => {
     const r = await api(`/api/bild/${id}/metadaten`, { json: { aenderungen } });
     if (M.id !== id) {  // inzwischen geschlossen oder ein anderes Bild offen: dessen Felder nicht überschreiben
       toast(r.gespeichert && !r.warnungen.length ? "Metadaten gespeichert." : r.warnungen.join("; "), !!r.warnungen.length);
-      if (S.fokus === id && S.modus === "liste") zeigeDetail(id);
+      if (r.gespeichert) { ladeFilter().catch(() => {}); await bilderNachladen([id]); }
       return;
     }
     M.speichert = null;
@@ -1166,7 +1188,7 @@ async function zeigeDetail(id) {
         ${b.tags ? `<div class="tags">${b.tags.split(",").map((t) => `<span class="tag">${esc(t.trim())}</span>`).join("")}</div>` : ""}
         <dl class="meta">
           <dt>Aufgenommen</dt><dd>${esc(datumText(b.datum))} <span class="hinweis">${datumQuelle(b.datum_quelle)}</span></dd>
-          <dt>Kamera</dt><dd>${esc([b.hersteller, b.modell].filter(Boolean).join(" ") || "unbekannt")}</dd>
+          <dt>Kamera</dt><dd>${esc(kameraText(b))}</dd>
           ${b.gps_lat != null ? `<dt>Ort</dt><dd>${b.ort_stadt ? `<span class="ort-link" id="d-ort" title="Alle Fotos aus ${esc(b.ort_stadt)}">${esc(b.ort || b.ort_stadt)}</span><br>` : (b.ort ? esc(b.ort) + "<br>" : "")}<span class="hinweis">${b.gps_lat.toFixed(5)}, ${b.gps_lon.toFixed(5)}</span> · <span class="ort-link" id="d-karte">auf der Karte</span></dd>` : ""}
           <dt>Größe</dt><dd>${b.breite || "?"} × ${b.hoehe || "?"} · ${groesseText(b.groesse)}</dd>
           <dt>Personen</dt><dd>${(b.gesichter || []).length ? b.gesichter.map((g) => esc(g.name || "unbenannt")).join(", ") : "keine erkannt"}</dd>
