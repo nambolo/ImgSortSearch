@@ -1152,7 +1152,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _upload_bild(daten: bytes) -> Image.Image:
         try:
             img = Image.open(io.BytesIO(daten))
-            img = modelle.richtig_drehen(img).convert("RGB")
+            img = modelle._als_rgb(modelle.richtig_drehen(img))  # Transparenz und 16 Bit wie beim Einlesen
             img.thumbnail((2000, 2000))
             return img
         except Exception:

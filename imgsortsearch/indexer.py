@@ -20,7 +20,7 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
 
@@ -347,7 +347,7 @@ def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: 
 
 
 def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None) -> int:
-    ids, mat = db.clip_matrix()
+    ids, mat = db.clip_matrix(halb=True)
     if nur is not None:
         nur = sorted({int(i) for i in nur})
         maske = np.isin(ids, np.array(nur, dtype=np.int64))
@@ -375,8 +375,9 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
     themen_namen = {t["name"] for t in e["themen"]}
     auswertung = {}
     if themen is not None and len(ids):
-        for i, a in zip(ids, themen.auswerten(mat)):
-            auswertung[int(i)] = a
+        for start in range(0, len(ids), 20000):  # blockweise: alles auf einmal wären bei 260.000 Bildern über 500 MB
+            teil = themen.auswerten(mat[start:start + 20000].astype(np.float32))
+            auswertung.update(zip(ids[start:start + 20000].tolist(), teil))
     updates, tags_neu = [], []
     for z in zeilen:
         d = dict(z)
@@ -1361,18 +1362,19 @@ class Indexer:
         vorgaenger = personen.uebernahme_finden(alte, boxen)
         neue = []
         with self.db.verbindung() as v:
+            nummer = neue_nummern(v, "gesichter", len(gef))  # vor dem Löschen: nie eine alte Nummer wiederverwenden
             v.execute("DELETE FROM gesichter WHERE bild_id=?", (bild_id,))
-            for g, box, alt in zip(gef, boxen, vorgaenger):
+            for gid, (g, box, alt) in enumerate(zip(gef, boxen, vorgaenger), nummer):
                 person_id, fest, ignoriert = None, 0, 0
                 if alt:
                     ignoriert = alt["ignoriert"] or 0
                     # nur Zuordnungen übernehmen, die der Nutzer gesehen hat; der Rest wird neu gruppiert
                     if alt["person_id"] and (alt["person_fest"] or alt["person_bleibt"]):
                         person_id, fest = alt["person_id"], alt["person_fest"] or 0
-                gid = v.execute("INSERT INTO gesichter (bild_id, x, y, w, h, score, qualitaet, modell, vektor, "
-                                "person_id, person_fest, ignoriert) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (bild_id, *box, g["score"], g.get("qualitaet", g["score"]), kennung,
-                                 vektor_zu_blob(g["vektor"]), person_id, fest, ignoriert)).lastrowid
+                v.execute("INSERT INTO gesichter (id, bild_id, x, y, w, h, score, qualitaet, modell, vektor, "
+                          "person_id, person_fest, ignoriert) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (gid, bild_id, *box, g["score"], g.get("qualitaet", g["score"]), kennung,
+                           vektor_zu_blob(g["vektor"]), person_id, fest, ignoriert))
                 neue.append(gid)
                 if alt:
                     v.executemany("INSERT OR IGNORE INTO gesicht_abgelehnt VALUES (?,?)",
@@ -1419,6 +1421,8 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     woerter = [w for w in woerter if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
+    # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
+    woerter = list(dict.fromkeys(woerter))[:200]
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
     # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen

@@ -219,8 +219,13 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
             gruende.append(f"{wort} {zeit} (+{g:g} {k})")
 
     for regel in e.get("regeln", []):
-        if regel.get("kategorie") in punkte and regel_trifft(regel, z):
+        try:
+            if regel.get("kategorie") not in punkte or not regel_trifft(regel, z):
+                continue
             g = float(regel.get("gewicht", 1))
+        except (ValueError, TypeError):  # "gewicht": "viel": die Regel zählt nicht, bricht aber nichts ab
+            continue
+        if math.isfinite(g):
             punkte[regel["kategorie"]] += g
             gruende.append(f"{regel.get('name', 'Regel')} (+{g:g} {regel['kategorie']})")
 
