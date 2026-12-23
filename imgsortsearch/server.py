@@ -276,9 +276,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "vorschau_stand": str(vorschau_stand), "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
-                "neu_einlesen": bool(z.db.meta("wiederhergestellt")),
+                "neu_einlesen": bool(z.db.meta("wiederhergestellt")), "laeufe": _laeufe_stand(),
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
+
+    def _laeufe_stand() -> str:
+        """Ändert sich, sobald unter „Bisherige Läufe“ etwas dazukommt, zurückgenommen wird oder gerade läuft."""
+        r = z.db.eins("SELECT COUNT(*) AS n, MAX(id) AS letzter, SUM(COALESCE(rueckgaengig,0)) AS zurueck FROM protokolle")
+        lauf = z.dateien_lauf_stand
+        return f"{r['n']}-{r['letzter'] or 0}-{r['zurueck'] or 0}-{lauf['text'] if lauf else ''}"
 
     @app.get("/api/index/nachholen")
     def index_nachholen():
@@ -2451,7 +2457,30 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.post("/api/dateipruefung/in-ordnung")
     def pruefung_in_ordnung(daten: dict = Body(...)):
         """Fehlalarm: Datei nicht mehr melden, bis sie sich ändert."""
-        return {"geaendert": dateipruefung.als_ok_markieren(z.db, _auffaellig(daten.get("ids", [])))}
+        ids = _auffaellig(daten.get("ids", []))
+        n = dateipruefung.als_ok_markieren(z.db, ids)
+        _dubletten_ohne_warnung(set(ids))
+        return {"geaendert": n}
+
+    def _dubletten_ohne_warnung(ids: set[int]) -> None:
+        """„Ist in Ordnung“: im Dublettenergebnis galten die Bilder sonst bis zur nächsten Suche weiter als beschädigt,
+        und der Vorschlag sortierte sie deshalb aus."""
+        dubletten_auffrischen()
+        if not z.dubletten_ergebnis or z.dubletten.status["laeuft"]:
+            return
+        geaendert = False
+        for g in z.dubletten_ergebnis["gruppen"]:
+            if not any(b.get("beschaedigt") and b["id"] in ids for b in g["bilder"]):
+                continue
+            neu = dubletten.gruppe_bauen(z.db, [b["id"] for b in g["bilder"]], g["art"])
+            if neu is not None:
+                groesse = {b["id"]: b["groesse"] for b in g["bilder"]}
+                for b in neu["bilder"]:  # die von der Suche: daran erkennt das Bereinigen seitdem veränderte Dateien
+                    b["groesse"] = groesse[b["id"]]
+                g.update(neu)
+                geaendert = True
+        if geaendert:
+            dubletten_merken()
 
     # ------------------------------------------------------------ Oberfläche
 
