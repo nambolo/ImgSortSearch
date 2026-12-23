@@ -184,6 +184,14 @@ def reparieren(protokoll: Path) -> bool:
     return True
 
 
+def ausgeraeumt(protokoll: Path) -> list[str]:
+    """Alte Pfade der Dateien, die dieser Lauf aussortiert hat und die noch aussortiert sind."""
+    zurueck = so._schon_zurueck(protokoll)
+    return [e["quelle"] for e in _eintraege(Path(protokoll)) if e.get("op") in ("verschoben", "papierkorb")
+            and e["nr"] not in zurueck and e.get("quelle") and so._laufwerk_da(Path(e["quelle"]))
+            and not so.vorhanden(e["quelle"])]
+
+
 def pfad_aenderungen(protokoll: Path, pfade: dict[int, str]) -> list[tuple[int, str, str]]:
     """Was der Index von diesem Lauf noch nicht weiß: (Bild, alter, neuer Pfad), gleicher Pfad heißt "Metadaten
     geschrieben". Der Index erfährt neue Pfade nur in Blöcken und beim Rückgängig erst am Schluss. Ohne das hielt der
