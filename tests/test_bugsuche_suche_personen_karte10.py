@@ -189,6 +189,9 @@ def test_ohne_netz_warten_kacheln_nicht_nacheinander(tmp_path):
 def test_ortsname_nicht_aus_altem_standort(zustand, monkeypatch):
     """Standort im Metadaten-Editor geändert, während im Hintergrund die Ortsnamen eingetragen werden."""
     db = zustand.db
+    for t in threading.enumerate():  # das Nachtragen beim Start käme sonst manchmal zuvor
+        if "_nachtragen" in t.name:
+            t.join(30)
     bild(db, 1)
     with db.verbindung() as v:
         v.execute("UPDATE bilder SET gps_lat=48.137, gps_lon=11.575 WHERE id=1")

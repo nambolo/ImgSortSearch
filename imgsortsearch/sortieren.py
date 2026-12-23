@@ -136,7 +136,8 @@ class _Belegungen(dict):
 def _freier_pfad(ziel: Path, quelle: Path, belegt: dict, frueher: dict | None = None,
                  merker: _Belegungen | None = None) -> tuple[Path, bool]:
     """Freier Zielpfad und ob dort schon dasselbe Bild liegt. ``belegt``: in diesem Lauf vergebene Ziele
-    -> ihre Quelle. So erkennt auch die Vorschau (die nichts kopiert) gleiche Bilder innerhalb des Laufs.
+    -> Datei mit dem Inhalt vor dem Taggen (Quelle oder Sicherung). So erkennt auch die Vorschau (die nichts
+    kopiert) gleiche Bilder innerhalb des Laufs, und der echte Lauf die, die schon Tags bekommen haben.
     ``merker``: Zwischenspeicher für einen Lauf."""
     merker = _Belegungen() if merker is None else merker
     b = merker.setdefault(ziel, _Belegung())
@@ -146,7 +147,9 @@ def _freier_pfad(ziel: Path, quelle: Path, belegt: dict, frueher: dict | None = 
         da = frei.exists()
         if not da and frei not in belegt:
             break
-        vorhanden = frei if da else belegt[frei]
+        vorhanden = belegt.get(frei, frei)
+        if da and not vorhanden.exists():
+            vorhanden = frei
         b.anzahl = n
         b.nummer[frei] = n
         merker.besitzer.setdefault(frei, []).append(b)
@@ -159,6 +162,11 @@ def _freier_pfad(ziel: Path, quelle: Path, belegt: dict, frueher: dict | None = 
             k = frueher.get(str(frei))
             if k:
                 b.frueher.setdefault(k[0], []).append((n, frei, k[1]))
+                # und andere Bilder, die der Quelle von damals gleichen: sie sind im Ziel auch schon vorhanden
+                q = Path(k[0])
+                stand = _stand(q)
+                if stand and stand == k[1]:
+                    b.nach_groesse.setdefault(stand[0], []).append([n, frei, q, None])
     if not b.anzahl:
         return frei, False
     treffer = [(b.nummer[quelle], quelle, False)] if quelle in b.nummer else []
@@ -314,6 +322,13 @@ def _hat_aenderung(args: list[str]) -> bool:
 
 # Formate, in die exiftool Metadaten schreiben kann (BMP z. B. nicht: dafür XMP-Datei daneben)
 EINBETTEN_ENDUNGEN = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".heic", ".heif", ".webp", ".gif"}
+
+
+def _exiftool_grund(meldung: str) -> str:
+    """Häufige exiftool-Fehler auf Deutsch, der Rest gekürzt auf die eigentliche Meldung."""
+    if re.search(r"Not a valid|Format error|file is empty|Corrupted|Truncated|Error reading|looks more like", meldung, re.I):
+        return "die Datei ist beschädigt oder hat eine falsche Endung"
+    return re.sub(r"\s*\d+ image files updated.*$", "", meldung)
 
 
 class _Exiftool:
@@ -906,6 +921,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     alte_xmp = _sidecars(a.pfad)
                     begleiter = _begleiter(a.pfad, begleiter_ordner)
                     verschieben(a.pfad, neu, bild_id=a.bild_id)
+                    belegt[neu] = neu  # am alten Platz liegt womöglich bald ein anderes Bild
                     namen_merker.frei_geworden(a.pfad)
                     pfad_aenderungen.append((a.bild_id, str(a.pfad), str(neu)))
                     # vorhandene XMP-Dateien (z. B. Lightroom-Bearbeitungen), .AAE und Live-Foto-Filme
@@ -1002,13 +1018,17 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
 
                     try:
                         geschrieben = _einbetten(neu, a, sicherung and not eigene, exif, schlagwoerter, ueberschreiben)
-                    except Exception:
+                    except Exception as ex:
                         if sicherung and not sich_vorher and sich.exists():
                             if neu.exists() and _gleich(sich, neu):
                                 _loeschen(sich)
                             else:  # nur zum Teil geschrieben: Bild wie vorher
                                 _zurueckholen(sich, neu)
                         nichts_geschrieben()
+                        if isinstance(ex, RuntimeError):  # die Datei selbst ist schon am neuen Platz
+                            getan = ("" if neu == a.pfad else "kopiert, aber " if modus == "kopieren"
+                                     else "umbenannt, aber " if neu.parent == a.pfad.parent else "verschoben, aber ")
+                            raise RuntimeError(f"{getan}Tags nicht geschrieben ({_exiftool_grund(str(ex))})") from ex
                         raise
                     if not geschrieben:
                         if eigene:
@@ -1019,6 +1039,8 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                             zaehler["unveraendert"] += 1
                             continue
                     elif sicherung:
+                        if not sich_vorher:  # sonst älter: der Stand vor einem früheren Taggen
+                            belegt[neu] = sich
                         schreibe({"op": "eingebettet", "ziel": str(neu), "sicherung": str(sich),
                                   "sicherung_stand": _stand(sich), "bild_id": a.bild_id,
                                   "stand": _stand(neu)})

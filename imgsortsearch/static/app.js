@@ -29,7 +29,17 @@ function toast(text, fehler = false) {
 }
 
 // Liefert true (Ja), false (Abbrechen) oder "drittes", wenn ein dritter Knopf angegeben ist
-function frage(titel, html, jaText = "OK", drittesText = "", viertesText = "", nurOk = false) {
+// Ist schon ein Dialog offen (z. B. meldet sich ein fertiger Lauf, während eine Rückfrage steht), wartet der nächste:
+// sonst wechselte der Text unter der Maus, und die erste Frage bekäme nie eine Antwort.
+let dialogReihe = Promise.resolve(), dialogeOffen = 0;
+function frage(...args) {
+  // ohne Wartende sofort zeigen: manche Aufrufer greifen gleich auf ein Eingabefeld im Dialog zu
+  const antwort = dialogeOffen++ ? dialogReihe.then(() => frageZeigen(...args)) : frageZeigen(...args);
+  // der nächste erst einen Takt später: der Aufrufer liest nach der Antwort noch Eingaben aus dem Dialog
+  dialogReihe = antwort.then(() => new Promise((r) => setTimeout(r))).then(() => { dialogeOffen--; });
+  return antwort;
+}
+function frageZeigen(titel, html, jaText = "OK", drittesText = "", viertesText = "", nurOk = false) {
   return new Promise((ok) => {
     $("#dialog-titel").textContent = titel;
     $("#dialog-text").innerHTML = html;
@@ -996,8 +1006,7 @@ async function zeigeDetail(id) {
     $("#detail-img").onclick = (ev) => {
       // das schon geladene Bild sofort zeigen, das scharfe folgt: bei großen Fotos und RAW blieb es sonst sekundenlang schwarz
       const gross = $("#vollbild-img"), scharf = new Image(), vorerst = ev.target.src;
-      gross.src = vorerst;
-      $("#vollbild").hidden = false;
+      vollbildZeigen(vorerst);
       scharf.onload = () => { if (gross.src === vorerst) gross.src = scharf.src; };
       scharf.src = `/api/ansicht/${id}?kante=3000`;
     };
@@ -1138,6 +1147,14 @@ document.addEventListener("keydown", (e) => {
   // nicht, wenn die Eingabetaste gerade einen Knopf (z. B. „Kopieren“ in der Auswahlleiste) drückt
   if (e.key === "Enter" && S.fokus && S.modus === "raster" && !document.activeElement.closest("button, a, label")) { setzeModus("liste"); zeichneErgebnis(); zeigeDetail(S.fokus); scrolleZuFokus(); }
 });
+// Bild groß zeigen. Vom vorigen Bild darf nichts hängen bleiben, auch nicht der Platzhalter „Keine Vorschau“.
+function vollbildZeigen(adresse) {
+  const img = $("#vollbild-img");
+  delete img.dataset.ohneVorschau;
+  img.removeAttribute("title");
+  img.src = adresse;
+  $("#vollbild").hidden = false;
+}
 $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 // Eine Datei, die neben die Ablagefläche fällt, würde sonst das Programmfenster durch das Bild ersetzen
 ["dragover", "drop"].forEach((art) => window.addEventListener(art, (e) => {
@@ -1505,8 +1522,7 @@ async function personOeffnen(id, name, scrollen = true) {
     const i = +el.dataset.i;
     el.onclick = (e) => {
       if (e.target.classList.contains("lupe")) {
-        $("#vollbild-img").src = `/api/ansicht/${PD.gesichter[i].bild_id}?kante=2000`;
-        $("#vollbild").hidden = false;
+        vollbildZeigen(`/api/ansicht/${PD.gesichter[i].bild_id}?kante=2000`);
         return;
       }
       if (e.shiftKey && PD.letzter != null) {
@@ -1703,17 +1719,22 @@ $("#s-ziel-waehlen").onclick = () => ordnerWaehlen("#s-ziel");
 function zeigeSortierErgebnis(r, echt) {
   if (!r) return;
   const z = r.zaehler || {};
+  $("#s-ergebnis-titel").textContent = echt ? "Ergebnis" : "Vorschau";
+  const zeigen = (r.vorschau || []).slice(0, 300);
+  // Vorschau und Fehler sind begrenzt: sagen, dass es mehr gibt
+  const dateien = (z.ok || 0) + (z.duplikat || 0), fehlerMehr = (z.fehler || 0) - (r.fehler || []).length;
   const namen = { ok: echt ? "erledigt" : "geplant", duplikat: "schon vorhanden", fehlt: "fehlen", fehler: "Fehler", unveraendert: "unverändert" };
   $("#s-ergebnis").innerHTML = `
     <div class="zaehler">${!r.zaehler ? "<div>Abgebrochen</div>" : Object.entries(z).filter(([, v]) => v).map(([k, v]) => `<div><b>${v.toLocaleString("de")}</b>${namen[k] || k}</div>`).join("") || "<div>Nichts zu tun</div>"}</div>
-    ${(r.fehler || []).length ? `<div class="vorschau-liste" style="color:var(--schlecht)">${r.fehler.map((f) => `<div>${esc(f)}</div>`).join("")}</div>` : ""}
-    ${(r.vorschau || []).length ? `<div class="vorschau-liste">${r.vorschau.slice(0, 300).map((v) => `<div>${esc(v.von)}${v.von === v.nach ? "" : `<br><span class="pfeil">→</span> ${esc(v.nach)}`}${v.art === "duplikat" ? " <i>(schon vorhanden)</i>" : ""}</div>`).join("")}</div>` : ""}`;
+    ${(r.fehler || []).length ? `<div class="vorschau-liste" style="color:var(--schlecht)">${r.fehler.map((f) => `<div>${esc(f)}</div>`).join("")}${fehlerMehr > 0 ? `<div>… und ${fehlerMehr.toLocaleString("de")} weitere Fehler.</div>` : ""}</div>` : ""}
+    ${(r.vorschau || []).length ? `<div class="vorschau-liste">${zeigen.map((v) => `<div>${esc(v.von)}${v.von === v.nach ? "" : `<br><span class="pfeil">→</span> ${esc(v.nach)}`}${v.art === "duplikat" ? " <i>(schon vorhanden)</i>" : ""}</div>`).join("")}${dateien > zeigen.length ? `<div>… und ${(dateien - zeigen.length).toLocaleString("de")} weitere Dateien.</div>` : ""}</div>` : ""}`;
 }
 
 // Vorschau holen und zeigen. Bei vielen Bildern dauert das: währenddessen Bescheid geben und die Knöpfe sperren.
 // Bei einem Fehler nicht die alte Vorschau stehen lassen, sie gehörte zu anderen Einstellungen.
 async function sortierVorschau(einstellungen, nur) {
   const knoepfe = ["#s-vorschau", "#s-ausfuehren"].map((s) => $(s));
+  $("#s-ergebnis-titel").textContent = "Vorschau";
   $("#s-ergebnis").innerHTML = "Vorschau wird berechnet …";
   knoepfe.forEach((k) => k.disabled = true);
   try {
@@ -1764,7 +1785,7 @@ async function ladeProtokolle() {
   const r = await api("/api/protokolle");
   $("#protokolle").innerHTML = r.protokolle.length ? r.protokolle.map((p) =>
     `<div class="protokoll ${p.rueckgaengig ? "zurueck" : ""}"><div><b>${esc(datumText(p.zeit))}</b><br><span class="hinweis">${esc(p.beschreibung.replace(/\b1 Dateien$/, "1 Datei"))}</span></div>
-      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
+      ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : S.zurueckLaeuft === p.id ? "<span class='hinweis'>Wird zurückgenommen …</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
     : `<div class="hinweis">Noch keine Läufe.</div>`;
   $$("#protokolle [data-p]").forEach((b) => b.onclick = async () => {
     try {
@@ -1779,9 +1800,13 @@ async function ladeProtokolle() {
       }
       const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length === 1 ? "1 Eintrag wird" : `${probleme.length} Einträge werden`} übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
       if (!ok) return;
-      b.disabled = true;  // kein doppelter Klick während des Laufs
+      if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
+      // kein doppelter Klick während des Laufs, auch nicht nach einem Wechsel der Ansicht (dann neu gezeichnet)
+      S.zurueckLaeuft = +b.dataset.p;
+      b.disabled = true;
       b.textContent = "Wird zurückgenommen …";
-      const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" });
+      const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" })
+        .finally(() => { S.zurueckLaeuft = null; });
       const teils = erg.fehlgeschlagen || erg.verloren;
       toast(!erg.anzahl ? "Nichts zurückgeholt" : teils ? "Nur teilweise rückgängig gemacht" : "Rückgängig gemacht", !!teils);
       if (erg.fehlgeschlagen) {
@@ -1800,13 +1825,16 @@ async function ladeProtokolle() {
       if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "") || erg.nicht_im_index) {
         // aussortierte Bilder wurden aus dem Index genommen: zurückgelegt nimmt der Index sie wieder auf
         await api("/api/index/start", { method: "POST" }).catch(() => {});
-        if (!teils) toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
+        if (!teils && erg.anzahl) toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
         status();
       }
-      if (!S.sortiertLaeuft) $("#s-ergebnis").textContent = "Noch keine Vorschau.";  // das alte Ergebnis gilt nicht mehr
+      if (!S.sortiertLaeuft) {  // das alte Ergebnis gilt nicht mehr
+        $("#s-ergebnis-titel").textContent = "Vorschau";
+        $("#s-ergebnis").textContent = "Noch keine Vorschau.";
+      }
       ladeProtokolle();
       ergebnisNeu();
-    } catch (e) { b.disabled = false; b.textContent = "Rückgängig"; toast(e.message, true); }
+    } catch (e) { b.disabled = false; b.textContent = "Rückgängig"; toast(e.message, true); ladeProtokolle().catch(() => {}); }
   });
 }
 
@@ -1884,7 +1912,10 @@ function zeigeDublettenStatus(d) {
   $("#d-suchen").textContent = st.laeuft ? "Anhalten" : (d.ergebnis ? "Erneut suchen" : "Dubletten suchen");
   $("#d-balken-box").hidden = !st.laeuft;
   $("#d-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
+  D.sucht = st.laeuft;
   if (st.laeuft) {
+    dubSperren();
+    $("#d-anzeigen").hidden = true;  // erst nach der Suche wieder, dann mit dem neuen Ergebnis
     $("#d-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`;
     D.timer = setTimeout(() => ladeDubletten().catch(() => {}), 800);
     return;
@@ -2071,7 +2102,7 @@ function zeichneDubletten() {
       <div class="d-kopf"><div><span class="d-art ${g.art}">${g.art === "exakt" ? "Exakt gleich" : "Ähnlich"}</span>
         <span class="hinweis">Vorschlag behalten: ${esc(g.gruende.join(", "))}</span></div>
         <div class="zeile"><span class="hinweis">${weg.length} aussortieren · ${gbText(weg.reduce((s, b) => s + b.groesse, 0))}</span>
-          <button class="knopf" data-bereinigen="${g.nr}" ${weg.length && k.size && !D.arbeitet ? "" : "disabled"}>Gruppe bereinigen</button></div></div>
+          <button class="knopf" data-bereinigen="${g.nr}" ${weg.length && k.size && !D.arbeitet && !D.sucht ? "" : "disabled"}>Gruppe bereinigen</button></div></div>
       <div class="d-bilder">${g.bilder.map((b) => {
         const beh = k.has(b.id);
         const px = (b.breite || 0) * (b.hoehe || 0);
@@ -2089,10 +2120,11 @@ function zeichneDubletten() {
 }
 
 // während des Aussortierens (dauert bei vielen Dateien oder auf ein anderes Laufwerk): Knöpfe sperren
+// Ebenso während einer neuen Suche: der Server lehnt es dann ab, und danach gelten andere Gruppen.
 function dubSperren() {
-  if (!D.arbeitet) return;
+  if (!D.arbeitet && !D.sucht) return;
   $$("#d-alle, #d-ordner-bereinigen, #d-gruppen [data-bereinigen]").forEach((b) => b.disabled = true);
-  $("#d-meldung").textContent = "Dateien werden aussortiert …";
+  if (D.arbeitet) $("#d-meldung").textContent = "Dateien werden aussortiert …";
 }
 
 $("#d-filter").onchange = zeichneDubletten;
@@ -2139,8 +2171,7 @@ $("#d-gruppen").addEventListener("click", (ev) => {
 $("#d-gruppen").addEventListener("dblclick", (ev) => {
   const kachel = ev.target.closest(".d-bild");
   if (!kachel) return;
-  $("#vollbild-img").src = `/api/ansicht/${kachel.dataset.id}?kante=3000`;
-  $("#vollbild").hidden = false;
+  vollbildZeigen(`/api/ansicht/${kachel.dataset.id}?kante=3000`);
 });
 
 // teil: nur die Kopien in gewählten Ordnern aussortieren. Bleiben in einer Gruppe danach noch mehrere
@@ -2152,6 +2183,8 @@ async function dubBereinigen(gruppen, teil = false) {
     .filter((g) => g.weg.length && g.behalten.length);
   const n = auftrag.reduce((s, g) => s + g.weg.length, 0);
   if (!n) return;
+  gruppen = gruppen.filter((g) => wegVon(g).length);  // Gruppen, in denen alles behalten wird, nicht mitzählen
+  const stand = D.stand;
   const ziel = $("input[name=d-ziel]:checked").value;
   const quarantaene = pfadAus("#d-quarantaene");
   const bytes = gruppen.flatMap(wegVon).reduce((s, b) => s + b.groesse, 0);
@@ -2165,7 +2198,7 @@ async function dubBereinigen(gruppen, teil = false) {
   D.arbeitet = true;
   dubSperren();
   try {
-    const r = await api("/api/dubletten/bereinigen", { json: { ziel, quarantaene, gruppen: auftrag } });
+    const r = await api("/api/dubletten/bereinigen", { json: { ziel, quarantaene, gruppen: auftrag, stand } });
     D.arbeitet = false;
     // übrig gebliebene Gruppen bekommen den neuen Vorschlag des Servers statt der alten Auswahl
     if (teil) auftrag.forEach((g) => D.wahl.delete(g.nr));
@@ -2353,14 +2386,12 @@ $("#k-liste").addEventListener("click", (ev) => {
   if (r) { kaputtRetten([+r.dataset.retten]); return; }
   const v = ev.target.closest("[data-vorschau]");
   if (v && v.querySelector("img")) {
-    $("#vollbild-img").src = `/api/vorschau/${v.dataset.vorschau}`;
-    $("#vollbild").hidden = false;
+    vollbildZeigen(`/api/vorschau/${v.dataset.vorschau}`);
     return;
   }
   const g = ev.target.closest("[data-gross]");
   if (g) {
-    $("#vollbild-img").src = `/api/ansicht/${g.dataset.gross}?kante=3000`;
-    $("#vollbild").hidden = false;
+    vollbildZeigen(`/api/ansicht/${g.dataset.gross}?kante=3000`);
     return;
   }
   const cb = ev.target.closest("[data-wahl]");
@@ -2397,7 +2428,7 @@ $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
   const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
-  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); KD.wahl.clear(); ladeKaputt(); } catch (e) { toast(e.message, true); }
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); ids.forEach((i) => KD.wahl.delete(i)); ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
 $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
