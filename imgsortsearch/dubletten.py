@@ -28,7 +28,7 @@ from PIL import Image
 from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
-from .sortieren import MARKER, ProtokollFehler, _hash, _sidecars, _verschieben, ordner_anlegen
+from .sortieren import MARKER, ProtokollFehler, _hash, _laufwerk_da, _sidecars, _verschieben, ordner_anlegen
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -467,10 +467,13 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     prot_datei = protokoll_ordner / prot_name(lauf)
     erledigt, fehler, bytes_ = [], [], 0
     lauf_ordner = quarantaene / lauf
+    angelegt: list[Path] = []
     prot = open(prot_datei, "a", encoding="utf-8")
     try:
         def schreibe(e):
             e["zeit"] = datetime.now().isoformat(timespec="seconds")
+            if e["op"] == "ordner":
+                angelegt.append(Path(e["ziel"]))
             try:
                 prot.write(json.dumps(e, ensure_ascii=False) + "\n")
                 prot.flush()
@@ -562,6 +565,14 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             pass
     if not erledigt:
         prot_datei.unlink(missing_ok=True)
+        # auch die für diesen Lauf angelegten, leer gebliebenen Quarantäne-Ordner wieder entfernen
+        for o in reversed(angelegt):
+            try:
+                if all(x.name == MARKER for x in o.iterdir()):
+                    (o / MARKER).unlink(missing_ok=True)
+                    o.rmdir()
+            except OSError:
+                pass
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
             "fehler": fehler[:100]}
 
@@ -637,7 +648,9 @@ def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
     neu = []
     for g in gruppen:
         ids = [b["id"] for b in g["bilder"]
-               if b["id"] in pfade and pfade[b["id"]] == b["pfad"] and Path(b["pfad"]).is_file()]
+               if b["id"] in pfade and pfade[b["id"]] == b["pfad"]
+               # externe Platte beim Start nicht angesteckt: die Bilder sind nicht weg, ihre Gruppen behalten
+               and (Path(b["pfad"]).is_file() or not _laufwerk_da(Path(b["pfad"])))]
         if len(ids) < 2:
             continue
         if len(ids) != len(g["bilder"]):

@@ -246,7 +246,7 @@ def test_papierkorb_rueckgaengig(tmp_path, monkeypatch):
     ziel = tmp_path / "a.jpg"
     prot.write_text('{"op": "papierkorb", "quelle": "%s", "ziel": "%s"}\n' % (ziel.as_posix(), ziel.as_posix()), "utf-8")
     geholt = []
-    monkeypatch.setattr(papierkorb, "herausholen", lambda p: geholt.append(p) or True)
+    monkeypatch.setattr(papierkorb, "herausholen", lambda p, **_: geholt.append(p) or True)
     r = sortieren.rueckgaengig(prot, echt=True)
     assert r["anzahl"] == 1 and geholt == [Path(ziel.as_posix())]
 

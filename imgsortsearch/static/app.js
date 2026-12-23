@@ -89,6 +89,26 @@ function mitteilung(titel, html) { return frage(titel, html, "OK", "", "", true)
 const anzahlText = (n, eins, viele) => `${n.toLocaleString("de")} ${n === 1 ? eins : viele}`;
 const bilderText = (n) => anzahlText(n, "Bild", "Bilder");
 
+// Datei gelöscht, umbenannt oder Laufwerk ab: im Vollbild die gespeicherte Vorschau statt eines kaputten Symbols
+$("#vollbild-img").addEventListener("error", (ev) => {
+  const img = ev.target, id = (img.src.match(/\/api\/ansicht\/(\d+)/) || [])[1];
+  if (!id) return;
+  delete img.dataset.ohneVorschau;  // von einem früheren Bild
+  img.src = `/api/vorschau/${id}`;
+  if (!$("#vollbild").hidden) toast("Die Datei ist nicht mehr da oder nicht lesbar. Zu sehen ist nur die gespeicherte Vorschau.", true);
+});
+
+// Inhalt nur ersetzen, wenn er sich geändert hat und dort gerade kein Text markiert ist. Die Statusabfrage läuft
+// jede Sekunde: sonst verschwände die Markierung (Fehlermeldung kopieren), und Klicks gingen verloren.
+function setzeInhalt(el, html) {
+  if (el._inhalt === html) return false;
+  const m = window.getSelection();
+  if (m && !m.isCollapsed && m.containsNode(el, true)) return false;
+  el._inhalt = html;
+  el.innerHTML = html;
+  return true;
+}
+
 const S = {
   einst: null, kategorien: [], zusatz: [], farben: {},
   bilder: [], gesamt: 0, gewaehlt: new Set(), letzter: null, spanne: [], fokus: null,
@@ -140,7 +160,9 @@ async function status() {
     $("#index-phase").textContent = { suchen: "Suche Dateien", metadaten: "Metadaten", orte: "Ortsnamen", analyse: "Analyse", beschreibung_lang: "Beschreibungen", einordnen: "Einordnen", fertig: "Index", angehalten: "Angehalten", fehler: "Fehler", bereit: "Index" }[i.phase] || "Index";
     $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : `${s.gesamt.toLocaleString("de")} Bilder`;
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
-    const meldung = i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
+    if (i.laeuft) S.nachholen = 0;
+    const meldung = S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
+      : i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
       : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.` : i.meldung);
     const fehlen = (s.quellen_fehlen || []).length ? ` ${s.quellen_fehlen.length} Bilder-Ordner nicht gefunden.` : "";
     $("#index-meldung").textContent = (meldung || (s.offen ? `${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.` : (s.gesamt ? "Index ist aktuell." : "Noch kein Index erstellt."))) + fehlen;
@@ -165,12 +187,10 @@ async function status() {
     }
     S.katZahlen = s.kategorien;
     const kz = $("#kat-zahlen");
-    const kzHtml = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
-      `<div data-kat="${esc(k)}" title="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
-    // nur bei Änderungen neu zeichnen: sonst ging ein Klick verloren, wenn die Abfrage genau dazwischen kam
-    if (kzHtml !== S.katZahlenHtml) { S.katZahlenHtml = kz.innerHTML = kzHtml; }
+    const neu = setzeInhalt(kz, Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
+      `<div data-kat="${esc(k)}" title="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join(""));
     // die Zahl daneben gilt für alle Bilder: andere Filter und alten Suchtext weg, sonst passt die Trefferzahl nicht
-    $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
+    if (neu) $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
     // Antwort von vor dem Start eines Sortierlaufs: hieße fälschlich „fertig“
     const sortLaeuft = !!(s.sortieren && s.sortieren.laeuft) || sortierNr !== S.sortierNr;
     $("#s-ausfuehren").disabled = sortLaeuft;
@@ -200,6 +220,10 @@ async function status() {
       if (e.pfade_geaendert) ergebnisNeu();
     }
     if (S.indexLief && !i.laeuft) {
+      if (S.nachholenNachLauf) {  // während des Laufs etwas eingeschaltet: was davon ist noch offen?
+        S.nachholenNachLauf = false;
+        api("/api/index/nachholen").then((n) => { S.nachholen = n.anzahl; }).catch(() => {});
+      }
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
@@ -216,7 +240,7 @@ async function status() {
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
     }
     S.einordnungen = s.einordnungen;
-    $("#e-status").innerHTML = statusText(s);
+    setzeInhalt($("#e-status"), statusText(s));
     zeigeAusfuehrlich(s.ausfuehrlich);
   } catch (e) { /* Server startet noch */ }
   // Fenster im Hintergrund oder minimiert: seltener fragen, beim Zurückkommen sofort
@@ -641,20 +665,20 @@ function zeigeAusfuehrlich(a) {
 }
 async function langSpeichern() {
   try {
-    S.einst = await api("/api/einstellungen", { json: { beschreibung: { ausfuehrlich: {
-      aktiv: $("#e-lang").checked, modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } } } });
+    S.einst = await einstSenden({ beschreibung: { ausfuehrlich: {
+      aktiv: $("#e-lang").checked, modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } } });
     $("#e-lang-box").hidden = !$("#e-lang").checked;
     status();
     modelleZeigen();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { langFelder(); toast(e.message, true); }  // nicht gespeichert: Schalter zurück
 }
 // Rechner schonen: gleich speichern, damit es auch im laufenden Indexlauf sofort greift
 async function drosselSpeichern() {
   $("#e-drossel-box").hidden = !$("#e-drossel").checked;
   try {
-    S.einst = await api("/api/einstellungen", { json: { drosselung: {
-      aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value } } });
-  } catch (e) { toast(e.message, true); }
+    S.einst = await einstSenden({ drosselung: {
+      aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value } });
+  } catch (e) { drosselFelder(); toast(e.message, true); }
 }
 $("#e-drossel").onchange = drosselSpeichern;
 $("#e-drossel-stufe").onchange = drosselSpeichern;
@@ -2472,6 +2496,14 @@ function einstStand() {
   $("#e-speichern").textContent = einstGeaendert ? "● Speichern" : "Speichern";
   $("#e-speichern").title = einstGeaendert ? "Es gibt ungespeicherte Änderungen" : "";
 }
+// Änderungen nacheinander speichern: zwei schnelle Klicks konnten sich sonst überholen, und die ältere Wahl galt.
+// daten: Objekt oder Funktion, die es erst beim Senden liefert (Bilder-Ordner)
+let einstKette = Promise.resolve();
+function einstSenden(daten) {
+  const p = einstKette.then(() => api("/api/einstellungen", { json: typeof daten === "function" ? daten() : daten }));
+  einstKette = p.catch(() => {});
+  return p;
+}
 // Bilder-Ordner, ausführliche Beschreibungen und „Rechner schonen“ werden sofort gespeichert, alles andere mit „Speichern“
 ["input", "change"].forEach((art) => $("#ansicht-einstellungen").addEventListener(art, (ev) => {
   if (ev.target.closest(".quellen, #e-quelle-neu, #e-lang, #e-lang-box, #e-modelle, #e-drossel, #e-drossel-box")) return;
@@ -2481,6 +2513,19 @@ function zeitKategorien(arbeit, freizeit) {
   const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
   $("#e-az-kat").innerHTML = opt(arbeit);
   $("#e-fz-kat").innerHTML = opt(freizeit);
+}
+function langFelder() {
+  const lang = S.einst.beschreibung.ausfuehrlich || {};
+  $("#e-lang").checked = !!lang.aktiv;
+  $("#e-lang-modell").value = lang.modell || "microsoft/Florence-2-large";
+  $("#e-lang-stufe").value = lang.stufe || "sehr_detailliert";
+  $("#e-lang-box").hidden = !lang.aktiv;
+}
+function drosselFelder() {
+  const dr = S.einst.drosselung || { aktiv: true, stufe: "leicht" };
+  $("#e-drossel").checked = dr.aktiv !== false;
+  $("#e-drossel-stufe").value = dr.stufe || "leicht";
+  $("#e-drossel-box").hidden = dr.aktiv === false;
 }
 function ladeEinstellungen() {
   modelleZeigen();
@@ -2502,18 +2547,11 @@ function ladeEinstellungen() {
   $("#e-bis").value = az.bis;
   zeitKategorien(az.kategorie, az.kategorie_freizeit);
   $("#e-beschreibung").checked = e.beschreibung.aktiv;
-  const lang = e.beschreibung.ausfuehrlich || {};
-  $("#e-lang").checked = !!lang.aktiv;
-  $("#e-lang-modell").value = lang.modell || "microsoft/Florence-2-large";
-  $("#e-lang-stufe").value = lang.stufe || "sehr_detailliert";
-  $("#e-lang-box").hidden = !lang.aktiv;
+  langFelder();
   $("#e-gesichter").checked = e.gesichter.aktiv;
   $("#e-ocr").value = e.ocr.modus;
   $("#e-beschl").value = e.beschleunigung || "auto";
-  const dr = e.drosselung || { aktiv: true, stufe: "leicht" };
-  $("#e-drossel").checked = dr.aktiv !== false;
-  $("#e-drossel-stufe").value = dr.stufe || "leicht";
-  $("#e-drossel-box").hidden = dr.aktiv === false;
+  drosselFelder();
   $("#e-schwelle").value = e.schwelle;
   $("#e-schwelle-wert").textContent = (+e.schwelle).toLocaleString("de");
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
@@ -2530,6 +2568,7 @@ async function kartenSpeicher() {
 $("#e-karte-leeren").onclick = async () => {
   try {
     await api("/api/karte/leeren", { method: "POST" });
+    S.detailVeraltet = true;   // ebenso die kleine Karte beim Bild
     window.kartenbilderNeu();  // die schon geöffnete Karte zeigte die gelöschten Bilder sonst weiter
     toast("Gespeicherte Kartenbilder gelöscht");
     kartenSpeicher();
@@ -2617,7 +2656,10 @@ window.addEventListener("beforeunload", (ev) => { if (einstGeaendert || themenGe
 function zeichneQuellen() {
   $("#e-quellen").innerHTML = quellen.length ? quellen.map((q, i) => `<div class="quelle ${(S.quellenFehlen || []).includes(q) ? "fehlt" : ""}"><span>${esc(q)}</span>${(S.quellenFehlen || []).includes(q) ? `<small>nicht gefunden</small>` : ""}<button data-i="${i}" title="Entfernen">✕</button></div>`).join("")
     : `<div class="hinweis">Noch kein Ordner. Füge den Ordner deines Bilder-Backups hinzu.</div>`;
-  $$("#e-quellen button").forEach((b) => b.onclick = () => quelleEntfernen(quellen[+b.dataset.i]));
+  $$("#e-quellen button").forEach((b) => b.onclick = (ev) => {
+    // Doppelklick: nach dem ersten Klick ist die Liste nachgerückt, der zweite träfe den nächsten Ordner
+    if (ev.detail < 2) quelleEntfernen(quellen[+b.dataset.i]);
+  });
 }
 // Beim Entfernen fragen, ob die Bilder dieses Ordners auch aus dem Index (und damit aus Suche und Sortieren) sollen
 async function quelleEntfernen(pfad) {
@@ -2644,9 +2686,9 @@ async function quelleEntfernen(pfad) {
   } catch (e) { toast(e.message, true); }
 }
 // Bilder-Ordner werden sofort gespeichert, sonst meldet "Index erstellen" trotzdem "kein Ordner"
-async function quellenSpeichern() {
+async function quellenSpeichern(neu) {
   try {
-    S.einst = await api("/api/einstellungen", { json: { quellen } });
+    S.einst = await einstSenden(() => ({ quellen }));
     await status();
     zeichneQuellen();
     const fehlt = quellen.filter((q) => S.quellenFehlen.includes(q));
@@ -2655,8 +2697,10 @@ async function quellenSpeichern() {
   catch (e) {
     // abgelehnt (z. B. liegt in der Quarantäne): nicht in der Liste stehen lassen, sonst scheiterte
     // danach auch jedes „Speichern“ der übrigen Einstellungen an diesem Ordner
-    quellen = [...S.einst.quellen];
+    quellen = quellen.filter((q) => q !== neu);
     zeichneQuellen();
+    // Eingabe zum Verbessern zurückholen, wenn dort nicht schon etwas Neues steht
+    if (!$("#e-quelle-neu").value) $("#e-quelle-neu").value = neu;
     toast(e.message, true);
   }
 }
@@ -2669,13 +2713,17 @@ function quelleHinzufuegen() {
   if (quellen.some((q) => norm(q) === norm(p))) { toast("Dieser Ordner ist schon in der Liste."); return; }
   quellen.push(p);
   zeichneQuellen();
-  quellenSpeichern();
+  quellenSpeichern(p);
 }
 $("#e-quelle-waehlen").onclick = async () => { if (await ordnerWaehlen("#e-quelle-neu")) quelleHinzufuegen(); };
 $("#e-quelle-add").onclick = quelleHinzufuegen;
 $("#e-quelle-neu").addEventListener("keydown", (e) => { if (e.key === "Enter") quelleHinzufuegen(); });
 $("#e-speichern").onclick = async () => {
   if (!$("#e-von").value || !$("#e-bis").value) { toast("Bitte bei der Arbeitszeit eine Uhrzeit für „von“ und „bis“ eintragen.", true); return; }
+  if ($("#e-az-aktiv").checked && $("#e-von").value === $("#e-bis").value) {
+    toast("Bei der Arbeitszeit sind „von“ und „bis“ gleich. Für den ganzen Tag bitte 00:00 bis 23:59 eintragen.", true);
+    return;
+  }
   const neu = {
     quellen,
     arbeitszeit: {
@@ -2694,14 +2742,32 @@ $("#e-speichern").onclick = async () => {
   };
   const nr = einstNr, karteAlt = JSON.stringify(S.einst.karte);
   try {
-    S.einst = await api("/api/einstellungen", { json: neu });
+    const alt = S.einst;
+    S.einst = await einstSenden(neu);
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
     einstStand();
     modelleZeigen();
     toast("Gespeichert");
+    await nachholenPruefen(alt, S.einst);
   } catch (e) { toast(e.message, true); }
 };
+
+// Gesichter, Beschreibungen oder Texterkennung neu eingeschaltet: die schon eingelesenen Bilder haben das noch nicht.
+// Ohne Hinweis stand links weiter „Index ist aktuell“, und die Personensuche blieb leer.
+async function nachholenPruefen(alt, neu) {
+  const an = (e) => [e.gesichter.aktiv, e.beschreibung.aktiv, e.ocr.modus !== "aus", e.ocr.modus === "alle"];
+  const vorher = an(alt), nachher = an(neu);
+  if (!nachher.some((x, i) => x !== vorher[i])) return;
+  const { anzahl, laeuft } = await api("/api/index/nachholen");
+  S.nachholen = laeuft ? 0 : anzahl;
+  S.nachholenNachLauf = laeuft;
+  if (anzahl && nachher.some((x, i) => x && !vorher[i])) {
+    toast(laeuft ? "Gespeichert. Für schon analysierte Bilder gilt das beim nächsten Indexlauf."
+      : `Gespeichert. ${anzahl.toLocaleString("de")} schon eingelesene Bilder haben das noch nicht: links unten „Index aktualisieren“ anklicken.`);
+  }
+  status();
+}
 
 /* ------------------------------------------------------------ Start */
 

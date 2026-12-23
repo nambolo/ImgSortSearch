@@ -877,6 +877,11 @@ class Indexer:
                                f"schritt_beschreibung FROM bilder WHERE ({' OR '.join(bedingungen)}) "
                                f"AND fehler IS NULL ORDER BY datum DESC")
 
+    def nachzuholen(self) -> int:
+        """Bilder, bei denen nach den jetzigen Einstellungen noch ein Schritt fehlt (z. B. Gesichter erst später
+        eingeschaltet). Die Statusanzeige zählt nur Bilder ganz ohne Analyse."""
+        return len(self._offen())
+
     def _offen_ohne_fehlende(self, aktiv: set[str] | None = None) -> list:
         fehlt = self._fehlt
         return [z for z in self._offen(aktiv) if z["id"] not in fehlt] if fehlt else self._offen(aktiv)

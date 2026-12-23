@@ -183,6 +183,7 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         shutil.copy2(pfad, zwischen)
         args = ["-overwrite_original_in_place"] + args
     umgestellt = False
+    sortieren._rest_entfernen(pfad)
 
     def verwerfen():
         """Nichts gespeichert: auch das Umstellen der alten IPTC-Texte zurücknehmen."""
@@ -218,8 +219,14 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
                "sicherung_stand": sortieren._stand(vorher), "bild_id": bild_id, "stand": sortieren._stand(pfad),
                "pruefsumme": sortieren._hash(pfad),
                "zeit": datetime.now().isoformat(timespec="seconds")}
-    with open(datei, "a", encoding="utf-8") as f:
-        f.write(json.dumps(eintrag, ensure_ascii=False) + "\n")
+    try:
+        with open(datei, "a", encoding="utf-8") as f:
+            f.write(json.dumps(eintrag, ensure_ascii=False) + "\n")
+    except OSError as ex:  # Platte voll: ohne Protokoll keine Änderung, sie ließe sich nicht zurücknehmen
+        sortieren._zurueckholen(vorher, pfad)
+        datei.unlink(missing_ok=True)
+        _weg(zwischen)
+        raise ValueError(f"Nicht gespeichert, das Protokoll lässt sich nicht schreiben ({ex}).") from ex
     return {"protokoll": str(datei), "warnungen": warnungen}
 
 
