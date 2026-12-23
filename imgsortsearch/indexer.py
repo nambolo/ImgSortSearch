@@ -1706,12 +1706,13 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     woerter = list(dict.fromkeys(woerter))[:200]
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
-    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen
+    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen. * ist wie im Explorer einer
+    # ("IMG_01*", "*.png"): als Zeichen gesucht fand es nie etwas
     bed, par = [], []
     for w in woerter:
         formen = list(dict.fromkeys((w, andere[w] or w)))
         bed.append("(" + " OR ".join("suchtext LIKE ? ESCAPE '\\'" for _ in formen) + ")")
-        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for f in formen]
+        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%") + "%" for f in formen]
     return " AND ".join(bed), par
 
 
