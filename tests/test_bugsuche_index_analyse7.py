@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from imgsortsearch import metadata, sortieren
+from imgsortsearch import indexer, metadata, sortieren
 from conftest import mache_bild
 
 braucht_exiftool = pytest.mark.skipif(not shutil.which("exiftool"), reason="exiftool fehlt")
@@ -136,10 +136,10 @@ def test_datum_bei_vorhandenem_index_einmalig_nachgelesen(zustand):
     alt = mache_bild(q / "scan.jpg", datum="1965:07:20 10:00:00")
     kamera = mache_bild(q / "WIN_20230514_12_34_56_Pro.jpg")
     _lauf(zustand)
-    assert zustand.db.meta("datum_nachgeholt") == "fertig"
+    assert zustand.db.meta(indexer.DATUM_STAND) == "fertig"
     # Stand eines Index von einer früheren Version
     with zustand.db.verbindung() as v:
-        v.execute("DELETE FROM meta WHERE schluessel='datum_nachgeholt'")
+        v.execute("DELETE FROM meta WHERE schluessel=?", (indexer.DATUM_STAND,))
         v.execute("UPDATE bilder SET datum='2020-01-01 00:00:00', datum_quelle='dateidatum' WHERE pfad IN (?,?)",
                   (str(alt), str(kamera)))
     _lauf(zustand)
@@ -147,17 +147,17 @@ def test_datum_bei_vorhandenem_index_einmalig_nachgelesen(zustand):
     assert zeilen[str(alt)]["datum"] == "1965-07-20 10:00:00" and zeilen[str(alt)]["datum_quelle"] == "exif"
     assert zeilen[str(kamera)]["datum"] == "2023-05-14 12:34:56"
     assert zeilen[str(alt)]["schritt_clip"] == 1  # keine neue Analyse
-    assert zustand.db.meta("datum_nachgeholt") == "fertig"
+    assert zustand.db.meta(indexer.DATUM_STAND) == "fertig"
 
 
 @braucht_exiftool
 def test_datum_nachlesen_wartet_auf_abgezogene_platte(zustand, heim):
     _lauf(zustand)
     with zustand.db.verbindung() as v:
-        v.execute("DELETE FROM meta WHERE schluessel='datum_nachgeholt'")
+        v.execute("DELETE FROM meta WHERE schluessel=?", (indexer.DATUM_STAND,))
     zustand.e.aktualisieren({"quellen": zustand.e["quellen"] + [str(heim / "abgezogen")]})
     _lauf(zustand)
-    assert zustand.db.meta("datum_nachgeholt") is None
+    assert zustand.db.meta(indexer.DATUM_STAND) is None
 
 
 # ------------------------------------------------------------------ Lauf
