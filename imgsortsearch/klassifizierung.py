@@ -104,8 +104,10 @@ def _im_zeitfenster(t: time, von: time, bis: time) -> bool:
 
 def _uhrzeit(text: str) -> time:
     """"08:00", auch "8:00", "8" oder "8.30" (so schreibt man es in der Konfigurationsdatei gern)."""
-    teile = text.strip().replace(".", ":").split(":")
-    return time(*(int(t) for t in teile))
+    teile = [int(t) for t in text.strip().replace(".", ":").split(":")]
+    if teile[0] == 24 and not any(teile[1:]):  # "18:00-24:00": bis zum Ende des Tages
+        return time.max
+    return time(*teile)
 
 
 def in_arbeitszeit(dt: datetime, az: dict) -> bool:
@@ -162,7 +164,7 @@ def _regel_trifft(regel: dict, z: dict) -> bool:
                 return False
         if "uhrzeit" in regel:
             n += 1
-            von, bis = (_uhrzeit(s) for s in regel["uhrzeit"].split("-"))
+            von, bis = (_uhrzeit(s) for s in regel["uhrzeit"].replace("–", "-").split("-"))
             if not _uhrzeit_bekannt(dt) or not _im_zeitfenster(dt.time(), von, bis):
                 return False
     if "mit_gesichtern" in regel:

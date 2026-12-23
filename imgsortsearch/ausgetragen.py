@@ -113,8 +113,8 @@ def zuruecklegen(db: Datenbank, datei: Path, quellen: list[str]) -> list[int]:
                             or not _wieder_da(z, damals, quellen):
                         continue
                     if v.execute("SELECT 1 FROM bilder WHERE id=?", (i,)).fetchone():
-                        # Nummer inzwischen an ein anderes Bild vergeben
-                        z["id"] = v.execute("SELECT MAX(id)+1 FROM bilder").fetchone()[0]
+                        # Nummer an ein anderes Bild vergeben (z. B. Index inzwischen aus einer Sicherung wiederhergestellt)
+                        z["id"] = neue_nummern(v, "bilder")
                     if clip_alt:
                         z.update(clip=None, schritt_clip=0, beschreibung_lang_vek=None)
                     if gesicht_alt:

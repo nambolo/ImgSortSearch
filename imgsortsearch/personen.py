@@ -237,13 +237,21 @@ def _lade(db: Datenbank):
                         "FROM gesichter WHERE ignoriert=0 AND modell=?", (GESICHT_KENNUNG,))
     if not zeilen:
         return None
+    # falsch gerechnete Vektoren (NaN) nicht gruppieren: jeder Vergleich damit ist "falsch", das Gesicht käme so zur
+    # erstbesten Person und machte auch deren Zentrum unbrauchbar
+    roh = _blobs_zu_matrix([z["vektor"] for z in zeilen])
+    gut = np.isfinite(roh).all(axis=1)
+    if not gut.all():
+        zeilen, roh = [z for z, ok in zip(zeilen, gut) if ok], roh[gut]
+        if not zeilen:
+            return None
     return {
         "id": np.array([z["id"] for z in zeilen], dtype=np.int64),
         "bild": np.array([z["bild_id"] for z in zeilen], dtype=np.int64),
         "person": np.array([z["person_id"] or 0 for z in zeilen], dtype=np.int64),
         "fest": np.array([bool(z["person_fest"]) for z in zeilen]),
         "q": np.array([z["q"] for z in zeilen], dtype=np.float32),
-        "mat": _norm(_blobs_zu_matrix([z["vektor"] for z in zeilen])),
+        "mat": _norm(roh),
     }
 
 
@@ -597,7 +605,7 @@ def _person_mit_namen(db: Datenbank, name: str, ausser: int = 0):
 
 
 def umbenennen(db: Datenbank, person_id: int, name: str) -> int:
-    name = name.strip() or None
+    name = " ".join((name or "").split()) or None
     # gibt es schon eine Person mit diesem Namen: zusammenführen
     vorhanden = _person_mit_namen(db, name, person_id) if name else None
     if vorhanden:
@@ -715,7 +723,7 @@ def kein_gesicht(db: Datenbank, gesicht_ids: list[int]) -> None:
 def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None, name: str = "") -> int:
     """Gesichter fest einer Person zuordnen (vorhandene Person oder neue mit Namen). Liefert die Person."""
     bilder = _bilder_der_gesichter(db, gesicht_ids)
-    name = (name or "").strip()
+    name = " ".join((name or "").split())
     with db.verbindung() as con:
         if not person_id and name:
             r = _person_mit_namen(db, name)
@@ -746,6 +754,14 @@ def namen_treffer(db: Datenbank, anfrage: str) -> tuple[list[int], str, bool]:
     reichen ("Marl" findet Marlena). Liefert (person_ids, übrige Wörter, alle Wörter exakt ein Name)."""
     treffer, _, rest, exakt = _namen_woerter(db, anfrage)
     return treffer, rest, exakt
+
+
+def rest_wie_getippt(anfrage: str, rest: str) -> str:
+    """Der Rest aus ``namen_treffer`` in der eingetippten Schreibweise. Das Bildmodell kennt "Frühstück", aber nicht
+    das für die Textsuche vereinfachte "fruhstuck"."""
+    from .indexer import SATZZEICHEN
+    woerter = set(rest.split())
+    return " ".join(w for w in anfrage.split() if normalisiere(w).strip(SATZZEICHEN) in woerter) or rest
 
 
 def _namen_woerter(db: Datenbank, anfrage: str):
@@ -791,11 +807,25 @@ def bilder_mit_namen(db: Datenbank, anfrage: str) -> list[int]:
     Passt ein Wort zu mehreren Personen ("Anna" bei Anna Schmidt und Anna Müller), genügt eine davon;
     "Anna Müller" findet so nur Anna Müller."""
     _, je_wort, _, _ = _namen_woerter(db, anfrage)
-    menge = None
-    for pids in {frozenset(p) for p in je_wort.values()}:
-        b = set(_bilder_von(db, pids))
-        menge = b if menge is None else menge & b
-    return sorted(menge or ())
+    # Aufeinanderfolgende Wörter, die zu derselben Person passen, meinen diese eine: sonst zählte für "Anna Müller"
+    # auch ein Bild mit Anna Schmidt und Ben Müller
+    gemeint: list[set[int]] = []
+    for i in sorted(je_wort):
+        if gemeint and gemeint[-1] & je_wort[i]:
+            gemeint[-1] = gemeint[-1] & je_wort[i]
+        else:
+            gemeint.append(set(je_wort[i]))
+    lesarten = [gemeint]
+    # "Hans Peter" kann neben Hans Peter auch Hans und Peter meinen, wenn beide genau so heißen
+    einzeln = {z["id"] for z in db.abfrage("SELECT id, name FROM personen WHERE name IS NOT NULL")
+               if len(z["name"].split()) == 1}
+    if len(gemeint) < len(je_wort) and all(p & einzeln for p in je_wort.values()):
+        lesarten.append([p & einzeln for p in je_wort.values()])
+    bilder: set[int] = set()
+    for lesart in lesarten:
+        if lesart:
+            bilder |= set.intersection(*(set(_bilder_von(db, p)) for p in lesart))
+    return sorted(bilder)
 
 
 def aehnliche_gesichter(db: Datenbank, referenz: np.ndarray, schwelle: float = SUCH_SCHWELLE,

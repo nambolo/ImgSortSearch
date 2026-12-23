@@ -21,6 +21,7 @@ from xml.sax.saxutils import escape as _escape
 
 from .metadata import QUARANTAENE_KENNUNG
 
+JPEG_ENDUNGEN = (".jpg", ".jpeg", ".jfif", ".jpe")
 RAW_ENDUNGEN = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"}
 _KEIN_FENSTER = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -54,8 +55,8 @@ class _Datum:
 def _sauber(text: str) -> str:
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", str(text)).strip().rstrip(".")
     text = re.sub(r"\s+", "-", text) or "_"
-    # Gerätenamen: einen Ordner oder eine Datei „Aux“ oder „con.jpg“ kann Windows nicht anlegen
-    return re.sub(r"^(con|prn|aux|nul|com\d|lpt\d)(?=\.|$)", r"\1_", text, flags=re.IGNORECASE)
+    # unter Windows für Geräte reserviert, auch mit Endung (NUL.jpg): Anlegen scheiterte oder die Datei verschwand
+    return re.sub(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?=\.|$)", r"\1_", text)
 
 
 def _fuellen(vorlage: str, werte: dict) -> str:
@@ -265,7 +266,7 @@ def beschreibung_felder(datei: Path) -> list[str]:
     endung = datei.suffix.lower()
     if endung == ".xmp":
         return ["XMP-dc:Description"]
-    if endung in (".jpg", ".jpeg", ".tif", ".tiff"):
+    if endung in (*JPEG_ENDUNGEN, ".tif", ".tiff"):
         return list(BESCHREIBUNG_FELDER)
     if endung == ".gif":
         return ["XMP-dc:Description"]
@@ -331,7 +332,7 @@ def _hat_aenderung(args: list[str]) -> bool:
 
 
 # Formate, in die exiftool Metadaten schreiben kann (BMP z. B. nicht: dafür XMP-Datei daneben)
-EINBETTEN_ENDUNGEN = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".heic", ".heif", ".webp", ".gif"}
+EINBETTEN_ENDUNGEN = {*JPEG_ENDUNGEN, ".tif", ".tiff", ".png", ".heic", ".heif", ".webp", ".gif"}
 
 
 def _exiftool_grund(meldung: str) -> str:
@@ -448,7 +449,7 @@ def _iptc_umstellen(datei: Path, sicherung: bool, exiftool: _Exiftool) -> bool:
     """Alte IPTC-Texte ohne Angabe des Zeichensatzes (meist Latin-1, z. B. aus älteren Bildprogrammen) auf UTF-8
     umschreiben. Wir schreiben IPTC als UTF-8 und geben das in der Datei an; die schon vorhandenen Texte wandelt
     exiftool dabei nicht um, aus "München" würde "M?nchen". Liefert True, wenn die Datei geändert wurde."""
-    if datei.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff"):
+    if datei.suffix.lower() not in (*JPEG_ENDUNGEN, ".tif", ".tiff"):
         return False
     lesen = ["-charset", "filename=utf8", "-charset", "iptc=utf8", "-s", "-G", "-IPTC:all", str(datei)]
     text = exiftool.befehl(lesen)

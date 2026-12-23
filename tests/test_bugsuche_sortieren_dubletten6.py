@@ -220,7 +220,7 @@ def test_aussortiert_und_zurueck_behaelt_kategorie_und_person(zustand, heim):
     assert dict(db.eins("SELECT * FROM bilder WHERE id=?", (d,))) == vorher
 
 
-def test_zurueck_nach_neu_vergebener_nummer_und_anderem_modell(zustand, heim):
+def test_zurueck_mit_belegter_nummer_und_anderem_modell(zustand, heim):
     c, db = _client(zustand), zustand.db
     _index(c)
     ids = {Path(r["pfad"]).name: r["id"] for r in db.abfrage("SELECT id, pfad FROM bilder")}
@@ -231,7 +231,8 @@ def test_zurueck_nach_neu_vergebener_nummer_und_anderem_modell(zustand, heim):
     erg = _aussortieren(c, hoechste, behalten)
     mache_bild(heim / "backup" / "neu.jpg", farbe=(1, 250, 1))
     _index(c)
-    assert Path(db.eins("SELECT pfad FROM bilder WHERE id=?", (hoechste,))["pfad"]).name == "neu.jpg"
+    with db.verbindung() as v:
+        v.execute("UPDATE bilder SET id=? WHERE pfad LIKE '%neu.jpg'", (hoechste,))
     db.meta_setzen("clip_kennung", "anderes")
     c.post(f"/api/protokolle/{erg['protokoll_id']}/rueckgaengig?echt=true")
     r = db.eins("SELECT * FROM bilder WHERE pfad=?", (pfad,))

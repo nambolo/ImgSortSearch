@@ -20,7 +20,7 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, ist_beschaedigt, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
@@ -465,29 +465,27 @@ class Indexer:
         self._ausgesetzt = set()
         self._rueckfall_geprueft = False
         self._lang_spaeter, self._rest = set(), set()
+        nachholen = self.db.meta("nachholen")
         try:
             self._bildmodell_pruefen()
-            for runde in range(5):
-                # Was während des Laufs dazukommt (neuer Bilder-Ordner, "Neu analysieren", "Neu beschreiben"), gleich
-                # mitnehmen: ein Start ist solange nicht möglich, es blieb sonst still bis zum nächsten Lauf liegen.
-                # Die ausführlichen Beschreibungen am Ende eines Durchgangs können Stunden dauern
-                if runde == 0 or set(self.e["quellen"]) - set(self._quellen_stand):
-                    self._einlesen_mit_orten()
-                elif not self._offen_ids() - self._rest and not self._lang_noch_offen():
-                    break
-                self._durchgang(schritte)
-                if self._stop.is_set():
+            for nachlauf in range(3):
+                self._durchgaenge(schritte, einlesen=nachlauf == 0)
+                self._setze(phase="einordnen", meldung="Bilder werden eingeordnet ...")
+                alle_neu_einordnen(self.db, self.e, self.m)
+                for cb in self.nach_lauf:
+                    cb()
+                # auch während des Einordnens und Gruppierens (bei großem Index Minuten) lässt sich kein Lauf starten
+                if self._stop.is_set() or not self._neues_da():
                     break
             if weg := len(self._fehlt - self._gesperrt):
                 self._fehler(f"{_zahl(weg)} Bilder nicht gefunden (Laufwerk getrennt?). "
                              f"Sie werden beim nächsten Lauf analysiert, wenn sie wieder da sind.")
-            self._setze(phase="einordnen", meldung="Bilder werden eingeordnet ...")
-            alle_neu_einordnen(self.db, self.e, self.m)
-            for cb in self.nach_lauf:
-                cb()
             if not self._stop.is_set() and self.db.meta("wiederhergestellt"):  # alles wieder da: Hinweis weg
                 with self.db.verbindung() as v:
                     v.execute("DELETE FROM meta WHERE schluessel='wiederhergestellt'")
+            if not self._stop.is_set() and nachholen:  # während des Laufs neu Eingeschaltetes (anderer Wert) bleibt
+                with self.db.verbindung() as v:
+                    v.execute("DELETE FROM meta WHERE schluessel='nachholen' AND wert=?", (nachholen,))
             self._setze(phase="fertig" if not self._stop.is_set() else "angehalten",
                         meldung="Index ist aktuell." if not self._stop.is_set() else "Angehalten.")
         except Exception as ex:
@@ -496,6 +494,23 @@ class Indexer:
             self.status["fehler"].append(traceback.format_exc(limit=3))
         finally:
             self._setze(laeuft=False)
+
+    def _durchgaenge(self, schritte, einlesen: bool) -> None:
+        for runde in range(5):
+            # Was während des Laufs dazukommt (neuer Bilder-Ordner, "Neu analysieren", "Neu beschreiben"), gleich
+            # mitnehmen: ein Start ist solange nicht möglich, es blieb sonst still bis zum nächsten Lauf liegen.
+            # Die ausführlichen Beschreibungen am Ende eines Durchgangs können Stunden dauern
+            if (einlesen and runde == 0) or set(self.e["quellen"]) - set(self._quellen_stand):
+                self._einlesen_mit_orten()
+            elif not self._neues_da():
+                break
+            self._durchgang(schritte)
+            if self._stop.is_set():
+                break
+
+    def _neues_da(self) -> bool:
+        return bool(set(self.e["quellen"]) - set(self._quellen_stand) or self._offen_ids() - self._rest
+                    or self._lang_noch_offen())
 
     def _einlesen_mit_orten(self):
         self.dateien_einlesen()
@@ -634,6 +649,7 @@ class Indexer:
                 v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)
         neu_pfade = {str(p) for p in neu_oder_geaendert}
         self._scan_stand = {str(p): (g, m) for p, g, m in gefunden if str(p) in neu_pfade}
+        datum_offen = self._datum_offen(bekannt, vorhanden - neu_pfade, len(erreichbar) == len(self._quellen_stand))
         del bekannt, vorhanden, neu_pfade
         gesamt = len(neu_oder_geaendert)
         self._setze(phase="metadaten", gesamt=gesamt, fertig=0,
@@ -643,6 +659,8 @@ class Indexer:
         self._scan_stand = {}
         if not self._stop.is_set():
             self._haengende_nochmal({str(p) for p, _, _ in gefunden})
+        if datum_offen is not None and not self._stop.is_set():
+            self._datum_nachholen(datum_offen)
         if not self._stop.is_set():
             self._raw_drehung_nachholen()
         # ältere Indexe: Bilder, die nie analysiert werden konnten, hatten keinen Suchtext
@@ -751,6 +769,40 @@ class Indexer:
         finally:
             leser.schliessen()
 
+    def _datum_offen(self, bekannt: dict, unveraendert: set[str], alle_da: bool) -> list[tuple[int, str]] | None:
+        """Einmalig: Bilder, die bisher nur das Datum der Datei oder des Dateinamens haben. Seit Runde 5 und 7 werden
+        mehr Angaben erkannt (Fotos vor 1980, Datum ohne Uhrzeit, Windows-Kamera, Facebook ...), unveränderte Dateien
+        liest der Index sonst aber nie wieder. None: nichts (mehr) zu tun."""
+        if self.db.meta("datum_nachgeholt") == "fertig" or not metadata.exiftool_verfuegbar():
+            return None
+        if not bekannt:  # neuer Index: wird gleich alles mit den jetzigen Regeln gelesen
+            self.db.meta_setzen("datum_nachgeholt", "fertig")
+            return None
+        if not alle_da:  # Laufwerk gerade nicht angeschlossen: beim nächsten Lauf
+            return None
+        ab = int(self.db.meta("datum_nachgeholt") or 0)  # nach einem Anhalten dort weitermachen
+        return [(r["id"], r["pfad"]) for r in self.db.abfrage(
+            "SELECT id, pfad FROM bilder WHERE datum_quelle IN ('dateidatum', 'dateiname') AND id>? "
+            "AND COALESCE(fehler, '') NOT IN (?, ?) ORDER BY id", (ab, HAENGT, WIEDERHERGESTELLT))
+            if r["pfad"] in unveraendert]
+
+    def _datum_nachholen(self, offen: list[tuple[int, str]]) -> None:
+        def speichern(infos):
+            with self.db.verbindung() as v:
+                v.executemany("UPDATE bilder SET datum=?, datum_quelle=? WHERE pfad=?",
+                              [(i.datum.isoformat(sep=" "), i.datum_quelle, str(i.pfad)) for i in infos
+                               if i.datum and i.datum_quelle != "dateidatum" and not i.haengt])
+        block = 10 * METADATEN_STAPEL
+        for start in range(0, len(offen), block):
+            teil = offen[start:start + block]
+            # Dateien, die nur in der Cloud liegen, nicht dafür herunterladen
+            self._metadaten_lesen([Path(p) for _, p in teil if not _nur_in_der_cloud(p)], speichern,
+                                  f"Aufnahmedaten werden einmalig nachgelesen ({_zahl(start)} von {_zahl(len(offen))})")
+            if self._stop.is_set():
+                return
+            self.db.meta_setzen("datum_nachgeholt", str(teil[-1][0]))
+        self.db.meta_setzen("datum_nachgeholt", "fertig")
+
     def _raw_drehung_nachholen(self) -> None:
         """Einmalig: hochkant aufgenommene RAW-Bilder lagen bisher quer (siehe modelle.bild_laden), samt Vorschau,
         Gesichtern und Bildvektor. Nur diese neu analysieren."""
@@ -770,7 +822,7 @@ class Indexer:
         caches_entfernen(ids)
         self.db.meta_setzen("raw_drehung", "1")
 
-    def _metadaten_lesen(self, pfade: list[Path]) -> None:
+    def _metadaten_lesen(self, pfade: list[Path], speichern=None, meldung: str = "") -> None:
         """Metadaten in Stapeln lesen, mehrere exiftool parallel. Jeder Stapel wird sofort gespeichert:
         ein Abbruch verliert höchstens die gerade laufenden Stapel, der nächste Lauf macht dort weiter."""
         from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
@@ -811,11 +863,11 @@ class Indexer:
                         infos = f.result()
                     except (CancelledError, InterruptedError):  # angehalten: der nächste Lauf liest diese Dateien
                         continue
-                    self._metadaten_speichern(infos)
+                    (speichern or self._metadaten_speichern)(infos)
                     fertig += len(infos)
                     rest = (len(pfade) - fertig) * (time.time() - t0) / max(1, fertig)
-                    self._setze(fertig=fertig, meldung=f"Lese Metadaten ... {_zahl(fertig)} von {_zahl(len(pfade))}, "
-                                                       f"noch etwa {_dauer_text(rest)}")
+                    self._setze(fertig=fertig, gesamt=len(pfade), meldung=meldung or
+                                f"Lese Metadaten ... {_zahl(fertig)} von {_zahl(len(pfade))}, noch etwa {_dauer_text(rest)}")
                 if self._stop.is_set() and naechster < len(stapel):
                     naechster = len(stapel)  # nichts Neues mehr anfangen, laufende Stapel noch speichern
                 if self._stop.is_set():
@@ -828,7 +880,9 @@ class Indexer:
 
     def _metadaten_speichern(self, infos: list) -> None:
         with self.db.verbindung() as v:
-            for info in infos:
+            # schon bekannte Dateien behalten ihre Nummer (ON CONFLICT), die dafür vorgesehene bleibt ungenutzt
+            erste = neue_nummern(v, "bilder", len(infos))
+            for nummer, info in enumerate(infos, erste):
                 try:
                     st = info.pfad.stat()
                 except OSError:  # inzwischen gelöscht oder Laufwerk weg
@@ -842,16 +896,16 @@ class Indexer:
                                  f"gespeichert oder Laufwerk antwortet nicht), wird übersprungen")
                 try:
                     v.execute("""
-                        INSERT INTO bilder (pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
+                        INSERT INTO bilder (id, pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
                                             gps_lat, gps_lon, breite, hoehe, schlagwoerter, fehler)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(pfad) DO UPDATE SET groesse=excluded.groesse, mtime=excluded.mtime,
                           datum=excluded.datum, datum_quelle=excluded.datum_quelle, hersteller=excluded.hersteller,
                           modell=excluded.modell, kamera=excluded.kamera, gps_lat=excluded.gps_lat,
                           gps_lon=excluded.gps_lon, breite=excluded.breite, hoehe=excluded.hoehe,
                           schlagwoerter=excluded.schlagwoerter, clip=NULL, schritt_clip=0, schritt_ocr=0,
                           schritt_gesichter=0, schritt_beschreibung=0, schritt_lang=0, fehler=excluded.fehler""",
-                              (str(info.pfad), groesse, mtime,
+                              (nummer, str(info.pfad), groesse, mtime,
                                info.datum.isoformat(sep=" ") if info.datum else None, info.datum_quelle,
                                info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                                info.breite, info.hoehe, ", ".join(info.schlagwoerter),
@@ -859,6 +913,8 @@ class Indexer:
                                # ändert sie sich (z. B. heruntergeladen), wird sie neu eingelesen
                                HAENGT if info.haengt else None))
                 except Exception as ex:  # ein Bild mit seltsamen Metadaten bricht nicht den Lauf ab
+                    if ist_beschaedigt(ex):  # liegt nicht am Bild: merken, der nächste Start behebt es
+                        raise
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
         # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
@@ -1411,6 +1467,14 @@ def _datei_da(pfad: str) -> bool:
         return Path(pfad).is_file()
     except OSError:
         return False
+
+
+def _nur_in_der_cloud(pfad: str) -> bool:
+    """OneDrive und Ähnliches unter Windows: beim Öffnen würde die Datei erst heruntergeladen."""
+    try:
+        return bool(getattr(os.stat(pfad), "st_file_attributes", 0) & 0x401000)  # RECALL_ON_DATA_ACCESS | OFFLINE
+    except OSError:
+        return True
 
 
 def _zahl(n: int) -> str:

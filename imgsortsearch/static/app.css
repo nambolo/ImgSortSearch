@@ -137,7 +137,7 @@ main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; he
 
 /* #liste, nicht .liste: sonst greift das auch auf #ergebnis (Klasse „ergebnis liste“) und kostet unten ~100 px */
 #liste { overflow: auto; background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; padding: 6px; }
-.eintrag { display: grid; grid-template-columns: 56px 1fr; gap: 10px; padding: 6px; border-radius: 9px; cursor: pointer; align-items: center; }
+.eintrag { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 6px; border-radius: 9px; cursor: pointer; align-items: center; }
 .eintrag:hover { background: var(--flaeche2); }
 .eintrag.gewaehlt { background: rgba(34,211,238,.12); }
 .eintrag.fokus { box-shadow: inset 0 0 0 1px var(--akzent2); }
@@ -147,12 +147,13 @@ main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; he
 
 .detail { background: var(--flaeche); border: 1px solid var(--linie); border-radius: 14px; overflow: auto; display: flex; flex-direction: column; }
 .detail .leer { margin: auto; color: var(--text3); }
-.detail-bild { flex: none; background: #07080b; display: grid; place-items: center; min-height: min(280px, calc(100vh - 480px)); padding: 10px; }
-.detail-bild img { display: block; max-width: 100%; max-height: min(58vh, calc(100vh - 490px)); object-fit: contain; cursor: zoom-in; }
+.detail-bild { flex: none; background: #07080b; display: grid; place-items: center; min-height: min(280px, max(180px, calc(100vh - 480px))); padding: 10px; }
+.detail-bild img { display: block; max-width: 100%; max-height: min(58vh, max(160px, calc(100vh - 490px))); object-fit: contain; cursor: zoom-in; }
 /* Laptop (1366x768): Bild nur so hoch, dass Name und Kategorie-Knöpfe darunter ohne Scrollen sichtbar bleiben,
-   auch wenn die Auswahlleiste unten Platz braucht */
-.ergebnis.liste.mit-leiste .detail-bild { min-height: min(280px, calc(100vh - 464px - var(--leiste, 86px))); }
-.ergebnis.liste.mit-leiste .detail-bild img { max-height: min(58vh, calc(100vh - 474px - var(--leiste, 86px))); }
+   auch wenn die Auswahlleiste unten Platz braucht. Mindestens 160px: bei kleinem Fenster oder 125 % Anzeigegröße
+   blieb sonst nichts vom Bild übrig */
+.ergebnis.liste.mit-leiste .detail-bild { min-height: min(280px, max(180px, calc(100vh - 464px - var(--leiste, 86px)))); }
+.ergebnis.liste.mit-leiste .detail-bild img { max-height: min(58vh, max(160px, calc(100vh - 474px - var(--leiste, 86px)))); }
 .detail-bild .box { position: absolute; border: 2px solid var(--akzent2); border-radius: 6px; pointer-events: none; }
 .detail-bild .box span { position: absolute; top: 100%; left: -2px; background: var(--akzent2); color: #001; font-size: 11px; padding: 1px 5px; border-radius: 0 0 5px 5px; white-space: nowrap; }
 .detail-fehlt { color: var(--warn); font-size: 13px; }
@@ -279,6 +280,7 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 .d-bild { background: var(--bg2); border: 2px solid var(--linie); border-radius: 11px; overflow: hidden; cursor: pointer; display: flex; flex-direction: column; transition: .15s; user-select: none; }
 .d-bild.behalten { border-color: var(--gut); }
 .d-bild.weg { opacity: .62; border-color: rgba(239,68,68,.55); }
+.d-bild:focus-visible { outline: 2px solid var(--akzent); outline-offset: 2px; opacity: 1; }
 .d-bild img { width: 100%; height: 170px; object-fit: contain; background: #0b0d12; display: block; }
 .d-info { padding: 8px 10px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .d-info b { font-size: 13px; }
@@ -427,3 +429,11 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 
 .d-beschaedigt { color: var(--schlecht); font-weight: 600; font-size: 12px; }
 #ansicht-personen .titel > .zeile { flex: none; }
+/* Personen angehakt: „Auswahl zusammenführen“ bleibt beim Scrollen sichtbar */
+#ansicht-personen > .titel { margin: -22px -26px 6px; padding: 22px 26px 12px; background: var(--bg); }
+#ansicht-personen > .titel.haftet { position: sticky; top: -22px; z-index: 6; }
+#person-detail { scroll-margin-top: 10px; }
+.titel.haftet ~ #person-detail { scroll-margin-top: calc(var(--kopf) + 6px); }
+/* Klick auf ein Gesicht weiter unten in den Vorschlägen: der Vergleich darüber muss zu sehen sein */
+.pv-vergleich { position: sticky; top: -12px; z-index: 5; }
+.titel.haftet ~ #personen-vorschlaege .pv-vergleich { top: calc(var(--kopf) - 22px); }
