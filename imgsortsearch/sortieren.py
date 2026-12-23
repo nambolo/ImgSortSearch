@@ -637,6 +637,12 @@ class ProtokollFehler(OSError):
     """Das Protokoll lässt sich nicht schreiben (z. B. Platte voll): ohne Protokoll keine Änderung."""
 
 
+def protokoll_zeilen(text: str) -> list[str]:
+    """Zeilen eines Protokolls. Nicht splitlines(): das trennt auch an Sonderzeichen, die in Dateinamen vorkommen
+    (U+2028 aus kopierten Webseiten-Titeln, U+0085). Der Eintrag war dann unlesbar und Rückgängig ließ die Datei liegen."""
+    return [z for z in text.split("\n") if z.strip()]
+
+
 def _fruehere_laeufe(protokoll_ordner: Path) -> tuple[set[str], dict[str, tuple[str, list | None]], dict[str, dict]]:
     """Aus den Protokollen früherer Läufe:
     - Sicherungen (*_original), die sie angelegt haben und die noch da sind (ein Rückgängig verbraucht sie).
@@ -652,7 +658,7 @@ def _fruehere_laeufe(protokoll_ordner: Path) -> tuple[set[str], dict[str, tuple[
             text = datei.read_text("utf-8", errors="replace")
         except OSError:
             continue
-        for zeile in text.splitlines():
+        for zeile in protokoll_zeilen(text):
             if '"eingebettet"' not in zeile and '"kopie"' not in zeile and '"verschoben"' not in zeile:
                 continue
             try:
@@ -1094,7 +1100,7 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
             text = Path(datei).read_text("utf-8", errors="replace")
         except OSError:
             continue
-        for zeile in text.splitlines():
+        for zeile in protokoll_zeilen(text):
             try:
                 e = json.loads(zeile)
             except ValueError:
@@ -1121,12 +1127,11 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
         raise FileNotFoundError(f"Die Protokolldatei gibt es nicht mehr: {protokoll}")
     ordner, schritte, probleme, pfad_aenderungen, geloescht = set(), [], [], [], []
     eintraege = []
-    for z in protokoll.read_text("utf-8", errors="replace").splitlines():
-        if z.strip():
-            try:
-                eintraege.append(json.loads(z))
-            except ValueError:  # z. B. letzte Zeile bei Stromausfall nur halb geschrieben
-                probleme.append(f"Unlesbare Zeile im Protokoll übersprungen: {z[:120]}")
+    for z in protokoll_zeilen(protokoll.read_text("utf-8", errors="replace")):
+        try:
+            eintraege.append(json.loads(z))
+        except ValueError:  # z. B. letzte Zeile bei Stromausfall nur halb geschrieben
+            probleme.append(f"Unlesbare Zeile im Protokoll übersprungen: {z[:120]}")
     eingebettet = {e.get("ziel") for e in eintraege if e.get("op") in ("eingebettet", "einbetten_ende")}
     spaeter = _spaeter_geaendert(eintraege, spaetere)
     belegt = set().union(*spaeter.values())
@@ -1315,7 +1320,7 @@ def haengt_an(protokoll: Path, dateien: set[str]) -> int:
         text = Path(protokoll).read_text("utf-8", errors="replace")
     except OSError:
         return 0
-    for zeile in text.splitlines():
+    for zeile in protokoll_zeilen(text):
         try:
             e = json.loads(zeile)
         except ValueError:

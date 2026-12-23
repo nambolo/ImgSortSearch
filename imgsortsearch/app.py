@@ -56,6 +56,7 @@ def main(argv=None) -> int:
         sperre = _zeigen_oder_uebernehmen()
         if sperre is None:
             return 0
+    _instanz_merken(0)  # startet noch; in der Datei steht sonst der Port vom letzten Mal
     import uvicorn
     from .server import Zustand, erstelle_app
 
@@ -117,10 +118,11 @@ def main(argv=None) -> int:
             logging.getLogger(__name__).exception("Eigenes Fenster nicht möglich, öffne den Browser")
             zustand.fenster = None
 
+    zustand.im_browser = True
     webbrowser.open(fenster_url)
     print(f"ImgSortSearch läuft auf {url}  (Beenden mit Strg+C)")
     try:
-        while t.is_alive():
+        while t.is_alive() and not zustand.beenden.is_set():  # „Programm beenden“ in der Oberfläche
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
@@ -148,6 +150,12 @@ def _zeigen_oder_uebernehmen(warten: float = 75.0):
         if sperre is not None:
             return sperre
         if time.monotonic() > ende:
+            if _startet_noch():
+                # z. B. Umbau eines großen Index nach einem Update: hier ja nicht zum Task-Manager raten
+                logging.getLogger(__name__).warning("Das andere ImgSortSearch startet noch")
+                fehler_melden("ImgSortSearch startet gerade noch. Nach einem Update kann das bei vielen Bildern einige "
+                              "Minuten dauern.\n\nBitte warten, das Fenster öffnet sich von selbst.")
+                return None
             logging.getLogger(__name__).warning("Laufendes ImgSortSearch antwortet nicht")
             fehler_melden("ImgSortSearch läuft schon, antwortet aber nicht.\n\nBitte im Task-Manager den Prozess "
                           "„pythonw.exe“ beenden oder den Rechner neu starten und dann erneut starten.")
@@ -190,6 +198,12 @@ def _abhilfe(ex: Exception) -> str:
         return (f"Die Index-Datei ist beschädigt. Deine Bilder sind davon nicht betroffen.\n"
                 f"Bitte im Ordner {ordner} alle Dateien, die mit „index.sqlite“ beginnen, in einen anderen Ordner "
                 "verschieben (nicht löschen) und das Programm neu starten. Der Index muss dann neu erstellt werden.")
+    if isinstance(ex, sqlite3.OperationalError):
+        if "readonly" in str(ex) or "unable to open" in str(ex):
+            return (f"Die Index-Datei lässt sich nicht beschreiben. Bitte prüfen, ob im Ordner {ordner} die Dateien, die mit "
+                    "„index.sqlite“ beginnen, schreibgeschützt sind (Rechtsklick, Eigenschaften).")
+        if "full" in str(ex):
+            return f"Die Festplatte ist voll. Bitte Platz schaffen (Ordner {ordner}) und das Programm neu starten."
     return f"Einzelheiten stehen in {os.path.join(ordner, 'imgsortsearch.log')}"
 
 
@@ -211,7 +225,15 @@ def _instanz_sperren():
     return f
 
 
+def _startet_noch() -> bool:
+    try:
+        return json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"] == 0
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _instanz_merken(port: int) -> None:
+    """Port für den zweiten Start; 0, solange das Programm noch startet."""
     try:
         (daten_ordner() / "instanz.json").write_text(json.dumps({"port": port}), encoding="utf-8")
     except OSError:
@@ -225,6 +247,8 @@ def _vorhandenes_zeigen(warten: float = 20.0) -> bool:
     while True:
         try:
             port = int(json.loads((daten_ordner() / "instanz.json").read_text(encoding="utf-8"))["port"])
+            if not port:
+                raise ConnectionError("startet noch")
             url = f"http://127.0.0.1:{port}/"
             anfrage = urllib.request.Request(url + "api/fenster/vorholen", data=b"", method="POST",
                                              headers={"x-imgsortsearch": "1"})
