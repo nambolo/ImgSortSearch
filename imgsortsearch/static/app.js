@@ -88,6 +88,11 @@ document.addEventListener("error", (ev) => {
 /* Nur eine Mitteilung: ohne „Abbrechen“, es gibt nichts abzubrechen */
 function mitteilung(titel, html) { return frage(titel, html, "OK", "", "", true); }
 
+// Meldungen für einen Dialog: die ersten, und wie viele es noch gibt (der Server schickt höchstens 100)
+function meldungenHtml(liste, anzahl, zeigen = 15) {
+  const n = Math.max(anzahl || 0, liste.length), rest = n - Math.min(liste.length, zeigen);
+  return liste.slice(0, zeigen).map(esc).join("<br>") + (rest > 0 ? `<br>… und ${rest.toLocaleString("de")} weitere.` : "");
+}
 const anzahlText = (n, eins, viele) => `${n.toLocaleString("de")} ${n === 1 ? eins : viele}`;
 const bilderText = (n) => anzahlText(n, "Bild", "Bilder");
 
@@ -197,7 +202,8 @@ async function status() {
     if (neu) $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
     // Antwort von vor dem Start eines Sortierlaufs: hieße fälschlich „fertig“
     const sortLaeuft = !!(s.sortieren && s.sortieren.laeuft) || sortierNr !== S.sortierNr;
-    $("#s-ausfuehren").disabled = sortLaeuft;
+    // auch während eine Vorschau berechnet wird: ein zweiter Klick auf „Ausführen“ fragte sonst doppelt nach
+    $("#s-ausfuehren").disabled = $("#s-vorschau").disabled = sortLaeuft || !!S.sortierVorschau;
     $("#s-anhalten").hidden = !sortLaeuft;
     if (sortLaeuft) {
       // auch nach Neuladen der Seite: am Ende Ergebnis und Läufe zeigen
@@ -1882,7 +1888,7 @@ function zeigeSortierErgebnis(r, echt) {
     ${echt && r.angehalten ? "<div>Angehalten, bevor alle Bilder an der Reihe waren. Der Rest ist unverändert.</div>" : ""}
     <div class="zaehler">${!r.zaehler ? "<div>Abgebrochen</div>" : Object.entries(z).filter(([, v]) => v).map(([k, v]) => `<div><b>${v.toLocaleString("de")}</b>${namen[k] || k}</div>`).join("") || "<div>Nichts zu tun</div>"}</div>
     ${(r.fehler || []).length ? `<div class="vorschau-liste" style="color:var(--schlecht)">${r.fehler.map((f) => `<div>${esc(f)}</div>`).join("")}${fehlerMehr > 0 ? `<div>… und ${fehlerMehr.toLocaleString("de")} weitere Fehler.</div>` : ""}</div>` : ""}
-    ${(r.vorschau || []).length ? `<div class="vorschau-liste">${zeigen.map((v) => `<div>${esc(v.von)}${v.von === v.nach ? "" : `<br><span class="pfeil">→</span> ${esc(v.nach)}`}${v.art === "duplikat" ? " <i>(schon vorhanden)</i>" : ""}</div>`).join("")}${dateien > zeigen.length ? `<div>… und ${(dateien - zeigen.length).toLocaleString("de")} weitere Dateien.</div>` : ""}</div>` : ""}`;
+    ${(r.vorschau || []).length ? `<div class="vorschau-liste">${zeigen.map((v) => `<div>${esc(v.von)}${v.von === v.nach ? "" : `<br><span class="pfeil">→</span> ${esc(v.nach)}`}${v.art === "duplikat" ? " <i>(schon vorhanden)</i>" : ""}</div>`).join("")}${dateien > zeigen.length ? `<div>… und ${anzahlText(dateien - zeigen.length, "weitere Datei", "weitere Dateien")}.</div>` : ""}</div>` : ""}`;
 }
 
 // Vorschau holen und zeigen. Bei vielen Bildern dauert das: währenddessen Bescheid geben und die Knöpfe sperren.
@@ -1894,6 +1900,7 @@ async function sortierVorschau(einstellungen, nur) {
   $("#s-ergebnis-titel").textContent = "Vorschau";
   $("#s-ergebnis").innerHTML = "Vorschau wird berechnet …";
   knoepfe.forEach((k) => k.disabled = true);
+  S.sortierVorschau = true;
   try {
     const r = await api("/api/sortieren/vorschau", { json: { einstellungen, nur } });
     zeigeSortierErgebnis(r, false);
@@ -1904,8 +1911,8 @@ async function sortierVorschau(einstellungen, nur) {
     $("#s-ergebnis").innerHTML = `<span style="color:var(--schlecht)">${esc(e.message)}</span>`;
     throw e;
   } finally {
-    $("#s-vorschau").disabled = false;
-    $("#s-ausfuehren").disabled = !!S.sortiertLaeuft;
+    S.sortierVorschau = false;
+    knoepfe.forEach((k) => k.disabled = !!S.sortiertLaeuft);
   }
 }
 $("#s-vorschau").onclick = async () => {
@@ -1916,16 +1923,26 @@ $("#s-ausfuehren").onclick = async () => {
     // einmal lesen: ausgeführt wird genau das, was die Vorschau gezeigt hat
     const s = sortierEinstellungen(), nur = sortierNur();
     const v = await sortierVorschau(s, nur);
-    if (!v.zaehler.ok) { toast("Nichts zu tun: alle gewählten Bilder sind schon dort oder fehlen."); return; }
+    const vz = v.zaehler;
+    if (!vz.ok) {
+      toast(vz.fehler ? "Keines der Bilder lässt sich so verarbeiten. Die Gründe stehen in der Vorschau."
+        : Object.values(vz).some(Boolean) ? "Nichts zu tun: alle gewählten Bilder sind schon dort oder fehlen."
+        : "In den gewählten Kategorien gibt es keine Bilder.", !!vz.fehler);
+      return;
+    }
     const wort = { kopieren: "kopiert", verschieben: "verschoben", nur_taggen: s.umbenennen ? "umbenannt/getaggt" : "getaggt" }[s.modus];
-    const ok = await frage("Wirklich ausführen?", `<b>${v.zaehler.ok.toLocaleString("de")}</b> Dateien werden ${wort}.<br>Der Lauf kann anschließend unter „Bisherige Läufe“ rückgängig gemacht werden.`, "Ausführen");
+    const dateien = (n, tun) => `<b>${n.toLocaleString("de")}</b> ${n === 1 ? "Datei wird" : "Dateien werden"} ${tun}.`;
+    // „Verschieben“ ein zweites Mal: was schon am richtigen Platz liegt, bekommt nur Tags
+    const hier = s.modus === "verschieben" ? v.am_platz || 0 : 0;
+    const was = [vz.ok > hier ? dateien(vz.ok - hier, wort) : "", hier ? `${dateien(hier, "nur getaggt")} Sie ${hier === 1 ? "liegt" : "liegen"} schon am richtigen Platz.` : ""].filter(Boolean).join("<br>");
+    const ok = await frage("Wirklich ausführen?", `${was}${vz.fehler ? `<br>${anzahlText(vz.fehler, "Bild geht", "Bilder gehen")} nicht (siehe Vorschau) und ${vz.fehler === 1 ? "bleibt" : "bleiben"} unverändert.` : ""}<br>Der Lauf kann anschließend unter „Bisherige Läufe“ rückgängig gemacht werden.`, "Ausführen");
     if (!ok) return;
     await api("/api/sortieren/ausfuehren", { json: { einstellungen: s, nur } });
     S.sortierNr++;
     S.einst.sortieren = { ...S.einst.sortieren, ...s };  // der Server merkt sich die Einstellungen ebenfalls
     S.sortiertLaeuft = true;
     $("#s-balken-box").hidden = false;
-    $("#s-ausfuehren").disabled = true;
+    $("#s-ausfuehren").disabled = $("#s-vorschau").disabled = true;
     $("#s-anhalten").hidden = false;
     toast("Läuft …");
     ladeProtokolle();
@@ -1954,15 +1971,15 @@ async function ladeProtokolle() {
     try {
       const v = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig`, { method: "POST" })
         .finally(() => { b.textContent = "Rückgängig"; });
-      const probleme = v.probleme || [];
+      const probleme = v.probleme || [], nProbleme = Math.max(v.probleme_anzahl || 0, probleme.length);
       if (!v.anzahl) {
         // nichts lässt sich zurücknehmen: nicht so tun als ob, der Lauf bleibt offen
         await mitteilung("Nichts zurückzunehmen", (probleme.length ? "Von diesem Lauf lässt sich gerade nichts zurücknehmen:<br>"
-          + probleme.slice(0, 10).map(esc).join("<br>") + (probleme.length > 10 ? "<br>…" : "")
+          + meldungenHtml(probleme, nProbleme, 10)
           : "Dieser Lauf hat keine Dateien verändert."));
         return;
       }
-      const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length === 1 ? "1 Eintrag wird" : `${probleme.length} Einträge werden`} übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
+      const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${nProbleme === 1 ? "1 Eintrag wird" : `${nProbleme.toLocaleString("de")} Einträge werden`} übersprungen:<br>${meldungenHtml(probleme, nProbleme, 10)}` : ""}`, "Rückgängig machen");
       S.zurueckFrage = false;
       if (!ok) return;
       if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
@@ -1973,7 +1990,9 @@ async function ladeProtokolle() {
       const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" })
         .finally(() => { S.zurueckLaeuft = null; });
       const teils = erg.fehlgeschlagen || erg.verloren;
-      toast(!erg.anzahl ? "Nichts zurückgeholt" : teils ? "Nur teilweise rückgängig gemacht" : "Rückgängig gemacht", !!teils);
+      // Übersprungenes (z. B. von Hand weggelegte Dateien) nennen: „Rückgängig gemacht“ klang, als wäre alles zurück
+      const ausgelassen = erg.probleme_anzahl ? `, ${anzahlText(erg.probleme_anzahl, "Eintrag", "Einträge")} übersprungen` : "";
+      toast(!erg.anzahl ? "Nichts zurückgeholt" : teils ? "Nur teilweise rückgängig gemacht" : `Rückgängig gemacht${ausgelassen}`, !!teils);
       if (erg.fehlgeschlagen) {
         // z. B. Datei in einem anderen Programm offen oder Laufwerk abgezogen: der Lauf bleibt offen
         const fehler = (erg.probleme || []).filter((t) => t.startsWith("Fehler "));
@@ -1990,7 +2009,7 @@ async function ladeProtokolle() {
       if (/^(Dubletten|Kaputte Dateien) aussortiert/.test(b.dataset.art || "") || erg.nicht_im_index) {
         // aussortierte Bilder wurden aus dem Index genommen: zurückgelegt nimmt der Index sie wieder auf
         await api("/api/index/start", { method: "POST" }).catch(() => {});
-        if (!teils && erg.anzahl) toast("Rückgängig gemacht. Die Bilder werden wieder in den Index aufgenommen …");
+        if (!teils && erg.anzahl) toast(`Rückgängig gemacht${ausgelassen}. Die Bilder werden wieder in den Index aufgenommen …`);
         status();
       }
       if (!S.sortiertLaeuft) {  // das alte Ergebnis gilt nicht mehr
@@ -2063,6 +2082,13 @@ function aussortierZielLaden(d) {
   kaputtFelder();
 }
 
+// Abfrage während der Suche gescheitert (Server kurz überlastet): später weiterfragen. Sonst blieb der Fortschritt
+// stehen, „Anhalten“ stand weiter da, und das Ergebnis erschien nie.
+function dubSpaeter() {
+  clearTimeout(D.timer);
+  D.timer = setTimeout(() => ladeDubletten().catch(dubSpaeter), 3000);
+}
+
 async function ladeDubletten() {
   const nr = ++D.abruf;
   let d = await api("/api/dubletten");
@@ -2105,7 +2131,7 @@ function zeigeDublettenStatus(d) {
     dubSperren();
     $("#d-anzeigen").hidden = true;  // erst nach der Suche wieder, dann mit dem neuen Ergebnis
     $("#d-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`;
-    D.timer = setTimeout(() => ladeDubletten().catch(() => {}), 800);
+    D.timer = setTimeout(() => ladeDubletten().catch(dubSpaeter), 800);
     return;
   }
   if (st.phase === "fehler") $("#d-meldung").textContent = st.meldung;
@@ -2162,6 +2188,7 @@ function zeigeDublettenStatus(d) {
       neu.set(g.nr, k && k.size ? k : new Set(vorschlag.length ? vorschlag : [g.bilder[0].id]));
     });
     D.wahl = neu;
+    if (D.gruppen.length) D.hatte = D.stand;
     // gewählte Ordner, in denen keine Dubletten mehr liegen, vergessen
     const ordnerDa = new Set(D.gruppen.flatMap((g) => g.bilder.map((b) => b.ordner)));
     D.ordnerWeg = new Set([...D.ordnerWeg].filter((o) => ordnerDa.has(o)));
@@ -2246,10 +2273,10 @@ function zeichneOrdner() {
   const weg = gr.flatMap(dubWegOrdner);
   const nurHier = gr.filter((g) => g.bilder.every((b) => D.ordnerWeg.has(b.ordner))).length;
   $("#d-ordner-info").innerHTML = D.ordnerWeg.size
-    ? `${D.ordnerWeg.size.toLocaleString("de")} Ordner gewählt, ${gr.length.toLocaleString("de")} Gruppen betroffen.`
+    ? `${D.ordnerWeg.size.toLocaleString("de")} Ordner gewählt, ${anzahlText(gr.length, "Gruppe", "Gruppen")} betroffen.`
       + (nurHier ? ` Bei ${nurHier.toLocaleString("de")} ${nurHier === 1 ? "Gruppe liegen" : "Gruppen liegen"} alle Kopien in gewählten Ordnern: dort bleibt je eine erhalten.` : "")
-    : `${alle.length.toLocaleString("de")} Ordner enthalten Dubletten.`;
-  $("#d-ordner-bereinigen").textContent = `Gewählte Ordner bereinigen (${weg.length.toLocaleString("de")} Dateien)`;
+    : `${anzahlText(alle.length, "Ordner enthält", "Ordner enthalten")} Dubletten.`;
+  $("#d-ordner-bereinigen").textContent = `Gewählte Ordner bereinigen (${anzahlText(weg.length, "Datei", "Dateien")})`;
   $("#d-ordner-bereinigen").disabled = !weg.length;
   $("#d-ordner-leeren").hidden = !D.ordnerWeg.size;
 }
@@ -2274,12 +2301,13 @@ function zeichneDubletten() {
     <div><b>${(D.gruppen.length - exakt).toLocaleString("de")}</b>ähnlich</div>
     <div><b>${gbText(wegAlle.reduce((s, b) => s + b.groesse, 0))}</b>frei durch Aussortieren</div>` : "";
   $("#d-sammel").hidden = !D.gruppen.length;
-  $("#d-alle").textContent = `Alle angezeigten bereinigen (${wegAlle.length.toLocaleString("de")} Dateien)`;
+  $("#d-alle").textContent = `Alle angezeigten bereinigen (${anzahlText(wegAlle.length, "Datei", "Dateien")})`;
   $("#d-alle").disabled = !wegAlle.length;
   zeichneOrdner();
   dubSperren();
   if (!D.gruppen.length) {
-    $("#d-gruppen").innerHTML = `<div class="karte hinweis">Keine Dubletten gefunden.</div>`;
+    // nach dem Bereinigen der letzten Gruppe hieß es, es seien keine gefunden worden
+    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${D.hatte === D.stand ? "Alle Gruppen sind erledigt. Neue Dubletten findet „Erneut suchen“." : "Keine Dubletten gefunden."}</div>`;
     return;
   }
   if (!gr.length) {
@@ -2397,7 +2425,7 @@ async function dubBereinigen(gruppen, teil = false) {
   const aehnlich = gruppen.filter((g) => g.art === "aehnlich").length;
   const ok = await frage(gruppen.length > 1 ? `${gruppen.length.toLocaleString("de")} Gruppen bereinigen?` : "Gruppe bereinigen?",
     `<b>${n.toLocaleString("de")}</b> ${n === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${n === 1 ? "wird" : "werden"} ${ort}<br><br>Je Gruppe bleibt das grün markierte Bild an seinem Platz.`
-    + (aehnlich && gruppen.length > 1 ? `<br>${aehnlich.toLocaleString("de")} Gruppen sind nur ähnlich, nicht exakt gleich. Am besten vorher kurz durchsehen.` : "")
+    + (aehnlich && gruppen.length > 1 ? `<br>${anzahlText(aehnlich, "Gruppe ist", "Gruppen sind")} nur ähnlich, nicht exakt gleich. Am besten vorher kurz durchsehen.` : "")
     + `<br>Rückgängig unter „Sortieren → Bisherige Läufe“.`, "Bereinigen");
   if (!ok || D.arbeitet) return;
   D.arbeitet = true;
@@ -2410,7 +2438,7 @@ async function dubBereinigen(gruppen, teil = false) {
     const m = r.erledigt.length;
     if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
     else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
     await ladeDubletten();
     if ($("#d-filter").value === "ordner" && !D.ordnerWeg.size) {
       // die gewählten Ordner sind jetzt sauber: sonst bliebe nur „Keine Gruppen in gewählten Ordnern“ stehen
@@ -2443,13 +2471,18 @@ $("#d-suchen").onclick = async (ev) => {
     const d = await api("/api/dubletten");
     if (d.status.laeuft && anhalten) { await api("/api/dubletten/stop", { method: "POST" }); D.haelt = true; }
     else if (!d.status.laeuft && !anhalten) await api("/api/dubletten/suchen", { method: "POST" });
-    ladeDubletten();
+    ladeDubletten().catch(dubSpaeter);
   } catch (e) { toast(e.message, true); }
 };
 
 /* ------------------------------------------------------------ Kaputte Dateien */
 
 const KD = { dateien: [], wahl: new Set(), timer: null, abruf: 0 };
+
+function kaputtSpaeter() {  // siehe dubSpaeter
+  clearTimeout(KD.timer);
+  KD.timer = setTimeout(() => ladeKaputt().catch(kaputtSpaeter), 3000);
+}
 
 async function ladeKaputt() {
   const nr = ++KD.abruf;
@@ -2482,7 +2515,7 @@ function zeigeKaputtStatus(d) {
     $("#k-starten").textContent = KD.haelt ? "Wird angehalten …" : "Anhalten";
     $("#k-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`
       + (st.gefunden ? ` · ${st.gefunden.toLocaleString("de")} auffällig` : "");
-    KD.timer = setTimeout(() => ladeKaputt().catch(() => {}), 1000);
+    KD.timer = setTimeout(() => ladeKaputt().catch(kaputtSpaeter), 1000);
     return;
   }
   const u = d.ueberblick;
@@ -2490,7 +2523,7 @@ function zeigeKaputtStatus(d) {
   $("#k-starten").textContent = !u.geprueft ? "Prüfung starten" : offen > 0 ? `Fortsetzen (${offen.toLocaleString("de")} offen)` : "Erneut prüfen";
   let text = st.phase === "fehler" ? st.meldung : st.phase === "angehalten" ? st.meldung : "";
   if (!text) text = !u.geprueft ? "Noch nicht geprüft." : `Zuletzt geprüft ${datumText(u.zeit)}.`
-    + (offen > 0 ? ` ${offen.toLocaleString("de")} Bilder sind neu, geändert oder noch nicht dran.` : " Alle Bilder im Index sind geprüft.");
+    + (offen > 0 ? ` ${anzahlText(offen, "Bild ist", "Bilder sind")} neu, geändert oder noch nicht dran.` : " Alle Bilder im Index sind geprüft.");
   $("#k-meldung").textContent = KD.arbeitet || text;
   KD.dateien = d.dateien || [];
   const ids = new Set(KD.dateien.map((f) => f.id));
@@ -2619,7 +2652,7 @@ async function kaputtRetten(ids) {
     const n = r.gerettet.length;
     if (n === 1 && !r.fehler.length) toast(`Gerettet als ${r.gerettet[0].ziel.split(/[\\/]/).pop()}`);
     else if (n) toast(`${n.toLocaleString("de")} Bilder als Kopie gerettet`);
-    if (r.fehler.length) await mitteilung(n ? "Nicht alles ließ sich retten" : "Nichts zu retten", r.fehler.slice(0, 15).map(esc).join("<br>"));
+    if (r.fehler.length) await mitteilung(n ? "Nicht alles ließ sich retten" : "Nichts zu retten", meldungenHtml(r.fehler, r.fehler_anzahl));
     else if (n) await mitteilung("Gerettet", `${n === 1 ? "Die Kopie liegt" : "Die Kopien liegen"} neben dem Original:<br>`
       + r.gerettet.slice(0, 10).map((g) => `<span class="hinweis">${esc(g.ziel)}</span>`).join("<br>")
       + `<br><br>Das kaputte Original ist unverändert. Wenn die Kopie gut aussieht, kann es aussortiert werden. Der nächste Indexlauf nimmt die Kopien auf.`);
@@ -2633,7 +2666,7 @@ $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
   const ok = await frage("Als in Ordnung markieren?", `${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei wird nicht mehr gemeldet, solange sie sich nicht ändert" : "Dateien werden nicht mehr gemeldet, solange sie sich nicht ändern"}. Sinnvoll bei Fehlalarm, z. B. wenn das Bild in einem anderen Programm einwandfrei aussieht.`, "Ja, ist in Ordnung");
   if (!ok) return;
-  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); ids.forEach((i) => KD.wahl.delete(i)); ladeKaputt(); } catch (e) { toast(e.message, true); }
+  try { await api("/api/dateipruefung/in-ordnung", { json: { ids } }); ids.forEach((i) => KD.wahl.delete(i)); await ladeKaputt(); } catch (e) { toast(e.message, true); }
 };
 $("#k-aussortieren").onclick = async () => {
   const ids = kaputtGewaehlt();
@@ -2658,7 +2691,7 @@ $("#k-aussortieren").onclick = async () => {
     if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`
       + (heil ? `. ${heil.toLocaleString("de")} ${heil === 1 ? "ist inzwischen in Ordnung und bleibt" : "sind inzwischen in Ordnung und bleiben"} liegen.` : ""));
     else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", r.fehler.slice(0, 15).map(esc).join("<br>"));
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
     ergebnisOhne(r.erledigt);
@@ -2688,7 +2721,7 @@ $("#k-starten").onclick = async (ev) => {
       await api("/api/dateipruefung/starten", { json: { modus, alles } });
       $("#k-alles").checked = false;
     }
-    ladeKaputt();
+    ladeKaputt().catch(kaputtSpaeter);
   } catch (e) { toast(e.message, true); }
 };
 
