@@ -146,6 +146,10 @@ KEINE_VORSCHAU = "Keine Vorschau in"
 RAW_ENDUNGEN = {".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf"}
 
 
+def _durchsichtige_farbe(img: Image.Image) -> bool:
+    return img.mode in ("P", "RGB", "L", "1") and "transparency" in img.info
+
+
 def _als_rgb(img: Image.Image) -> Image.Image:
     """RGB ohne Überraschungen: Transparenz auf Weiß (sonst schwarzer Text auf schwarzem Grund
     bei PNG-Screenshots), 16-Bit-Graustufen (TIFF/PNG) richtig skaliert statt fast weiß."""
@@ -156,8 +160,12 @@ def _als_rgb(img: Image.Image) -> Image.Image:
         arr = np.nan_to_num(arr, nan=tief, posinf=hoch, neginf=tief) - tief
         hoch = hoch - tief or 1.0
         return Image.fromarray((arr / hoch * 255).clip(0, 255).astype(np.uint8), "L").convert("RGB")
-    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
-        rgba = img.convert("RGBA")
+    # PNG-Verkleinerer speichern Transparenz auch ohne Alphakanal: eine Farbe gilt als durchsichtig, oft Schwarz
+    if img.mode in ("RGBA", "LA", "PA") or _durchsichtige_farbe(img):
+        try:
+            rgba = img.convert("RGBA")
+        except (ValueError, TypeError):  # Angabe zur durchsichtigen Farbe unbrauchbar: das Bild selbst ist heil
+            return img.convert("RGB")
         weiss = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(weiss, rgba).convert("RGB")
     return img.convert("RGB")
@@ -286,7 +294,7 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
         else:
             img = _vorschau_drehen(img, pfad, exiftool)
     img = richtig_drehen(img)
-    if img.mode != "RGB":
+    if img.mode != "RGB" or _durchsichtige_farbe(img):
         img = _als_rgb(img)
     if max_kante:
         img.thumbnail((max_kante, max_kante))

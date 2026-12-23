@@ -158,3 +158,23 @@ def test_statische_kartendateien_liegen_bei(zustand):
     c = TestClient(erstelle_app(zustand))
     for datei in ("vendor/leaflet.js", "vendor/leaflet.markercluster.js", "vendor/welt.geojson", "karte.js"):
         assert c.get("/" + datei).status_code == 200, datei
+
+
+def test_bilder_ordner_ist_eine_datei(zustand, heim):
+    """Der Pfad eines Fotos statt eines Ordners stand sonst für immer als „nicht gefunden“ in der Liste."""
+    c = TestClient(erstelle_app(zustand), headers={"X-ImgSortSearch": "1"})
+    datei = heim / "foto.jpg"
+    datei.write_bytes(b"x")
+    vorher = c.get("/api/einstellungen").json()["quellen"]
+    r = c.post("/api/einstellungen", json={"quellen": [*vorher, str(datei)]})
+    assert r.status_code == 400 and "kein Ordner" in r.json()["detail"]
+    assert c.get("/api/einstellungen").json()["quellen"] == vorher
+
+
+def test_nur_geaenderte_einstellungen_speichern(zustand):
+    """Die Oberfläche schickt nur das Geänderte: alles andere bleibt, auch innerhalb einer Gruppe."""
+    c = TestClient(erstelle_app(zustand), headers={"X-ImgSortSearch": "1"})
+    c.post("/api/einstellungen", json={"karte": {"online": True}, "arbeitszeit": {"von": "06:00"}})
+    e = c.post("/api/einstellungen", json={"karte": {"detail": False}, "arbeitszeit": {"bis": "15:00"}}).json()
+    assert e["karte"]["online"] is True and e["karte"]["detail"] is False
+    assert (e["arbeitszeit"]["von"], e["arbeitszeit"]["bis"]) == ("06:00", "15:00")

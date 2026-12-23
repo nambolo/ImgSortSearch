@@ -22,7 +22,7 @@ def test_antwort_einer_suche_uebernimmt_handaenderungen_von_unterwegs():
 def test_handaenderungen_werden_gemerkt():
     for name in ("kategorieSetzen", "zusatzSetzen", "bilderNachladen"):
         f = _funktion(name)
-        assert f.index("await api(") < f.index("handMerken("), name
+        assert re.search(r"await (handNacheinander\(\(\) => )?api\(", f).start() < f.index("handMerken("), name
 
 
 def test_fotosuche_schickt_den_gemerkten_inhalt():
