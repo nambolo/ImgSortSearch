@@ -2189,12 +2189,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     # ------------------------------------------------------------ Kaputte Dateien
 
     @app.get("/api/dateipruefung")
-    def pruefung_lesen():
+    def pruefung_lesen(liste: bool = False):
+        """``liste``: die bisherigen Funde auch während einer Prüfung mitschicken (einmal nach dem Öffnen der Seite)."""
         d = z.e.get("dubletten") or {}
         # während des Laufs nur den Fortschritt (die Liste braucht den ganzen Index, die Oberfläche fragt oft)
         arbeitet = (z.dateien_lauf_stand or {}).get("text")
         laeuft = z.pruefung.status["laeuft"] or bool(arbeitet)
-        dateien = None if laeuft else dateipruefung.liste(z.db)
+        dateien = None if arbeitet or (laeuft and not liste) else dateipruefung.liste(z.db)
         if dateien:
             # schon gerettet: die Oberfläche bietet „Retten“ dann nicht erneut an und warnt beim Aussortieren nicht
             schon = _schon_gerettet()
