@@ -442,21 +442,42 @@ function filterParameter() {
   return p;
 }
 
+// Kategorien von Hand geändert, während eine Suche unterwegs war: deren Antwort kennt die Änderung noch nicht und
+// zeigte wieder die alte Kategorie. Gemerkt wird je Bild, was seit dem Absenden gesetzt wurde.
+let handNr = 0;
+const handSeit = new Map();
+function handMerken(id, werte) { handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
+// seit: handNr beim Absenden der Suche. Spätere Suchen kennen den Stand schon, ältere Antworten zählen nicht mehr.
+function handNachtragen(bilder, seit) {
+  if (!handSeit.size) return;
+  bilder.forEach((b) => { const h = handSeit.get(b.id); if (h && h.nr > seit) Object.assign(b, h.werte); });
+  handSeit.clear();
+}
+
 // Suche per Foto (ähnliche Bilder oder Person): die Datei bleibt gemerkt, damit Filter die Treffer eingrenzen können
 // behalten: nur auffrischen, Auswahl und Position bleiben
 async function fotoSuche(anfrage, behalten = false) {
   tippAus();  // eben noch getippt: die verzögerte Textsuche würde die Fotosuche gleich wieder ersetzen
   const neu = anfrage !== S.fotoAnfrage;
   if (neu) sortierungAnpassen(true);
-  const fd = new FormData();
-  fd.append("datei", anfrage.datei);
   const p = filterParameter();
   p.set("sortierung", $("#f-sort").value);
-  const nr = ++suchNr;
+  const nr = ++suchNr, hand = handNr;
   S.fotoLaeuft = anfrage;
   let r;
-  try { r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd }); }
-  catch (e) { if (nr !== suchNr) return null; S.fotoLaeuft = null; throw e; }
+  try {
+    // Inhalt behalten statt nur der Datei: liegt das Foto in einem Bilder-Ordner und wird es verschoben, umbenannt oder
+    // beschrieben (Sortieren, Beschreibung), kann der Browser es nicht noch einmal lesen, und Filter gingen nicht mehr
+    if (!anfrage.gelesen) {
+      const d = anfrage.datei, inhalt = await d.arrayBuffer().catch(() => { throw new Error("Das Foto lässt sich nicht lesen. Ist die Datei noch da?"); });
+      anfrage.datei = new File([inhalt], d.name || "foto", { type: d.type });
+      anfrage.gelesen = true;
+      if (nr !== suchNr) return null;
+    }
+    const fd = new FormData();
+    fd.append("datei", anfrage.datei);
+    r = await api(`${anfrage.pfad}?${p}`, { method: "POST", body: fd });
+  } catch (e) { if (nr !== suchNr) return null; S.fotoLaeuft = null; throw e; }
   if (nr !== suchNr) return null;  // inzwischen neu gesucht oder Filter erneut geändert: nur die letzte Antwort zählt
   S.fotoLaeuft = null;
   if (anfrage.pfad === "/api/personensuche" && !r.gesichter.length) return r;
@@ -466,6 +487,7 @@ async function fotoSuche(anfrage, behalten = false) {
     S.person = S.aehnlich = null;
     $("#f-person-chip").hidden = $("#f-aehnlich-chip").hidden = true;
   }
+  handNachtragen(r.bilder, hand);
   zeigeTreffer(r.gesamt, r.bilder, anfrage.text, behalten);
   S.fotoAnfrage = anfrage;
   return r;
@@ -502,7 +524,7 @@ async function suchen(weiter = false, behalten = false) {
   if (!weiter) frischOffen = !behalten;
   if (!weiter && !behalten) tippAus();  // diese Suche nimmt den eben getippten Text schon mit
   if (!weiter) fotoSucheBeenden();
-  const nr = ++suchNr;
+  const nr = ++suchNr, hand = handNr;
   const offset = weiter ? S.bilder.length : 0;
   // Auffrischen: so viele Bilder wie schon geladen, sonst fielen nachgeladene samt Auswahl und Position weg
   const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length + (beides ? 240 : 0))) : 240;
@@ -510,6 +532,7 @@ async function suchen(weiter = false, behalten = false) {
     const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
     frischOffen = mehrOffen = auffrischOffen = false;
+    handNachtragen(r.bilder, hand);
     S.gesamt = r.gesamt;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
       const schon = new Set(S.bilder.map((b) => b.id));
@@ -675,7 +698,7 @@ function auswahlLeiste() {
   const n = S.gewaehlt.size;
   $("#auswahl-leiste").hidden = n === 0;
   $("#ergebnis").classList.toggle("mit-leiste", n > 0);  // Liste und Bilddetails nicht unter der Leiste verstecken
-  $("#auswahl-zahl").textContent = `${n} ausgewählt`;
+  $("#auswahl-zahl").textContent = `${n.toLocaleString("de")} ausgewählt`;
   $("#auswahl-kategorien").innerHTML = S.kategorien.map((k) =>
     `<button class="kat-knopf" data-kat="${esc(k)}" style="border-color:${farbe(k)}">${esc(k)}</button>`).join("");
   $$("#auswahl-kategorien button").forEach((b) => b.onclick = () => kategorieSetzen([...S.gewaehlt], b.dataset.kat));
@@ -700,6 +723,7 @@ async function zusatzSetzen(ids, kat, an) {
       const z = new Set(b.zusatz || []);
       if (an) z.add(kat); else z.delete(kat);
       b.zusatz = S.zusatz.filter((k) => z.has(k));
+      handMerken(b.id, { zusatz: b.zusatz });
     });
     zeichneErgebnis();
     if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
@@ -848,12 +872,13 @@ async function kategorieSetzen(ids, kat) {
   try {
     await api("/api/bilder/kategorie", { json: { ids, kategorie: kat } });
     S.bilder.forEach((b) => { if (ids.includes(b.id)) { b.kategorie = kat || b.kategorie; b.manuell = !!kat; } });
+    ids.forEach((id) => (kat ? handMerken(id, { kategorie: kat, manuell: true }) : handSeit.delete(id)));
     zeichneErgebnis();
     if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
     toast(kat ? `${ids.length} Bild(er) → ${kat}` : `${ids.length} Bild(er) wieder automatisch`);
     status();  // Zahlen links gleich anpassen, nicht erst beim nächsten Abfragen
     if (!kat) {
-      if (S.bildSuche) await bilderNachladen(ids);  // Fotosuche nicht verwerfen, nur die betroffenen Bilder neu laden
+      if (S.bildSuche || S.fotoLaeuft) await bilderNachladen(ids);  // Fotosuche nicht verwerfen, nur die betroffenen Bilder neu laden
       else suchen(false, true);
     }
   } catch (e) { toast(e.message, true); }
@@ -863,15 +888,14 @@ async function kategorieSetzen(ids, kat) {
 // lassen sich nicht neu abfragen, ohne die Suche zu verwerfen)
 async function bilderNachladen(ids) {
   for (const id of ids) {
-    const x = S.bilder.find((y) => y.id === id);
-    if (!x) continue;
+    if (!S.bilder.some((y) => y.id === id)) continue;
     const b = await api(`/api/bild/${id}`);
-    x.kategorie = b.kategorie_manuell || b.kategorie_auto || "Unklar";
-    x.manuell = !!b.kategorie_manuell;
-    x.datum = b.datum;
-    x.stand = b.stand;
-    x.tags = b.tags || "";
-    if (b.zusatz) x.zusatz = b.zusatz;
+    const werte = { kategorie: b.kategorie_manuell || b.kategorie_auto || "Unklar", manuell: !!b.kategorie_manuell,
+      datum: b.datum, stand: b.stand, tags: b.tags || "", ...(b.zusatz ? { zusatz: b.zusatz } : {}) };
+    handMerken(id, werte);
+    // erst jetzt nachsehen: während des Abrufs kann eine Suche die Liste ersetzt haben
+    const x = S.bilder.find((y) => y.id === id);
+    if (x) Object.assign(x, werte);
   }
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
@@ -1285,7 +1309,7 @@ $("#bild-suche").addEventListener("change", async (e) => {
   toast("Suche ähnliche Bilder …");
   try {
     const r = await fotoSuche({ pfad: "/api/suche-mit-bild", datei: f, text: `Ähnlich wie ${f.name}` });
-    if (r) toast(`${r.gesamt} ähnliche Bilder gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
+    if (r) toast(`${anzahlText(r.gesamt, "ähnliches Bild", "ähnliche Bilder")} gefunden${aktiveFilter().length ? " (mit den gewählten Filtern)" : ""}`);
   } catch (err) { fotoSucheGescheitert(); toast(err.message, true); }
   e.target.value = "";
 });

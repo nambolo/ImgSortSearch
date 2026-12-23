@@ -6,7 +6,7 @@
 <title>ImgSortSearch</title>
 <link rel="stylesheet" href="vendor/leaflet.css">
 <link rel="stylesheet" href="vendor/MarkerCluster.css">
-<link rel="stylesheet" href="app.css?v=2026-12-23w">
+<link rel="stylesheet" href="app.css?v=2026-12-24a">
 </head>
 <body>
 <div class="app">
@@ -94,8 +94,8 @@
         <button class="knopf leicht" id="auswahl-auto" title="Wieder automatisch einordnen">Automatisch</button>
         <button class="knopf leicht" id="auswahl-neu" title="Markierte Bilder neu einordnen oder neu analysieren">Neu bewerten</button>
         <button class="knopf leicht" id="auswahl-beschreibung" title="Bildbeschreibungen der markierten Bilder in die Dateien schreiben (lässt sich rückgängig machen)">Beschreibung → Datei</button>
-        <button class="knopf" id="auswahl-kopieren" title="In die Zwischenablage (Strg+C), im Explorer mit Strg+V einfügen">Kopieren</button>
-        <button class="knopf leicht" id="auswahl-weg">✕</button>
+        <!-- zusammen umbrechen: das ✕ stand in schmalen Fenstern sonst allein in der zweiten Zeile -->
+        <span class="zeile"><button class="knopf" id="auswahl-kopieren" title="In die Zwischenablage (Strg+C), im Explorer mit Strg+V einfügen">Kopieren</button><button class="knopf leicht" id="auswahl-weg">✕</button></span>
       </div>
     </section>
 
@@ -435,7 +435,7 @@
 <div class="programm-version" id="programm-version"></div>
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/leaflet.markercluster.js"></script>
-<script src="app.js?v=2026-12-23w"></script>
-<script src="karte.js?v=2026-12-23w"></script>
+<script src="app.js?v=2026-12-24a"></script>
+<script src="karte.js?v=2026-12-24a"></script>
 </body>
 </html>
