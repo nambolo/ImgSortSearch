@@ -50,7 +50,7 @@ def test_beschaedigter_index_ist_beim_beiseitelegen_nicht_mehr_offen(tmp_path, m
     db, _ = sicherung.index_oeffnen(tmp_path)
     assert offen == []
     assert db.eins("SELECT name FROM personen WHERE id=1")[0] == "Anna"
-    assert db.meta("nummer_bilder") == "900"  # Bildnummern auch danach nicht noch einmal vergeben
+    assert int(db.meta("nummer_bilder")) >= 900  # Bildnummern auch danach nicht noch einmal vergeben
     db.schliessen()
 
 

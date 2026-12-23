@@ -23,12 +23,14 @@ WURZEL = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------- Datenbank und Sicherung
 
-def test_lauf_nach_der_letzten_sicherung_bleibt_ruecknehmbar(zustand, heim):
+def test_lauf_nach_der_letzten_sicherung_bleibt_ruecknehmbar(zustand, heim, monkeypatch):
     """Bilder sortiert, danach (vor der nächsten Sicherung) geht der Index kaputt: der Lauf fehlte in der Liste."""
     zustand.indexer._lauf(None)
     with zustand.db.verbindung() as v:
         v.execute("INSERT INTO personen (name, fest) VALUES ('Anna', 1)")
     zustand.sicherung.sichern(zustand.db.datei)
+    # Stromausfall, bevor am Ende des Laufs gesichert wird
+    monkeypatch.setattr(zustand.sicherung, "bei_bedarf", lambda *a, **k: False)
     c = TestClient(erstelle_app(zustand), headers=KOPF)
     vorher = sorted(p.name for p in (heim / "backup").iterdir())
     r = c.post("/api/sortieren/ausfuehren", json={"einstellungen": {"ziel": str(heim / "ziel"), "modus": "verschieben", "tags": "keine"}})

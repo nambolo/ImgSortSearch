@@ -1462,6 +1462,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     _dubletten_umziehen()
                 except Exception:
                     log.exception("Dubletten-Ergebnis nicht an die neuen Pfade angepasst")
+                z.sicherung.bei_bedarf(z.db, sofort=True)  # neue Pfade verschobener Bilder
                 st["laeuft"] = False
                 # ein Modell für ausführliche Beschreibungen kam während des Sortierens: jetzt loslegen
                 try:
@@ -1687,11 +1688,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not erg.get("fehlgeschlagen") and (erg["anzahl"] or erg["schon_zurueck"]):
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
-                sortieren.merker_loeschen(Path(r["datei"]))
-                try:
-                    ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                # Erst sichern, dann die Merker löschen: ging der Index vor der nächsten Sicherung kaputt, stand der Lauf
+                # danach wieder als offen da und ließ sich nie mehr abschließen, und die Kategorien und Personen
+                # zurückgeholter Bilder waren weg
+                if z.sicherung.bei_bedarf(z.db, sofort=True):
+                    sortieren.merker_loeschen(Path(r["datei"]))
+                    try:
+                        ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
         erg.pop("pfad_aenderungen")
         erg.pop("geloescht")
         return erg
