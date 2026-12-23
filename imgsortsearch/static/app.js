@@ -1418,12 +1418,20 @@ $("#vollbild").onclick = () => { $("#vollbild").hidden = true; };
 
 let themenDaten = null;
 let themenGeaendert = false;  // ungespeicherte Änderungen bleiben beim Wechsel der Ansicht erhalten
+const themenInhalt = (d) => JSON.stringify([d.kategorien.map((k) => [k.name, k.farbe || "", !!k.zusatz]),
+  d.themen.map((t) => [t.name, t.prompt || "", t.kategorie || ""])]);
 async function ladeThemen() {
   if (!themenGeaendert || !themenDaten) {
+    const stand = themenStand;
     const neu = await api("/api/themen");
     vorschauStandSetzen(neu.vorschau_stand);
+    // Nur die Zahlen sind neu (Einordnen fertig): nicht neu zeichnen, sonst klappte ein gerade geöffnetes
+    // Auswahlfeld oder die Farbauswahl wieder zu
+    if (themenDaten && stand === themenStand && themenInhalt(neu) === themenInhalt(themenDaten)) { themenZahlenZeigen(neu); return; }
     await mausGedrueckt;  // sonst ginge ein Klick verloren, der gerade in ein Feld führt
     if (themenGeaendert && themenDaten) return;  // inzwischen etwas geändert: Eingabe nicht überschreiben
+    // inzwischen geändert und schon gespeichert: die Antwort ist von davor, das nächste Speichern machte sonst alles rückgängig
+    if (stand !== themenStand) return ladeThemen();
     themenDaten = neu;
   }
   zeichneThemen();
@@ -1434,6 +1442,9 @@ async function ladeThemen() {
 async function themenZahlen() {
   const neu = await api("/api/themen");
   vorschauStandSetzen(neu.vorschau_stand);
+  themenZahlenZeigen(neu);
+}
+function themenZahlenZeigen(neu) {
   themenDaten.themen.forEach((t, i) => {
     const da = neu.themen.find((x) => x.name === t.name && (x.prompt || "") === (t.prompt || ""));
     if (!da) return;
@@ -1502,9 +1513,12 @@ function zeichneThemen() {
       const ok = await frage("Kategorie entfernen?",
         `${n.toLocaleString("de")} Bilder sind gerade in <b>${esc(k.name)}</b>. Nach dem Speichern werden sie neu eingeordnet, `
         + `auch die, die du von Hand hierher gelegt hast.`, "Entfernen");
-      if (ok !== true || themenDaten.kategorien !== kats || kats[+b.dataset.weg] !== k) return;
+      if (ok !== true) return;
     }
-    const [weg] = kats.splice(+b.dataset.weg, 1);
+    // während der Rückfrage können die Themen neu geladen worden sein: dann die Kategorie dort entfernen
+    const nr = themenDaten.kategorien.findIndex((x) => x.name === k.name);
+    if (nr < 0) return;
+    const [weg] = themenDaten.kategorien.splice(nr, 1);
     // Themen, die auf die entfernte Kategorie zeigten, werden wieder reine Schlagwörter (sonst bliebe sie gespeichert)
     // und gemerkt, falls die Kategorie vor dem Speichern wieder angelegt wird
     themenDaten.themen.forEach((t) => { if (t.kategorie === weg.name) { t.kategorie = ""; t.warIn = weg.name; } });
