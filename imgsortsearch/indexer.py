@@ -20,7 +20,8 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, ist_beschaedigt, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, ist_beschaedigt, mit_umlaut_e, neue_nummern, normalisiere, ohne_umlaut_e, \
+    saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
@@ -358,6 +359,14 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
         # Themen-Vektoren fehlen im Zwischenspeicher (neue Themen, anderes Modell):
         # ohne sie würde der Bildinhalt still ignoriert, also Modell laden.
         themen = lade_themen(db, e, modelle_, laden=True)
+        if themen is None:
+            # Bildmodell lässt sich gerade nicht laden: mit den schon bekannten Themen einordnen. Sonst verlor wegen
+            # eines einzigen neuen Themas jedes Bild die Kategorie, die es aus dem Bildinhalt hatte
+            bekannt = [(t, v) for t in e["themen"]
+                       if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
+            if bekannt:
+                log.warning("Bildmodell nicht verfügbar, neue Themen zählen beim Einordnen noch nicht")
+                themen = Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt]))
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None
@@ -381,9 +390,8 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             auswertung.update(zip(ids[start:start + 20000].tolist(), teil))
     updates, tags_neu = [], []
     for z in zeilen:
-        d = dict(z)
+        d = dict(z)  # einzeln: alle auf einmal wären bei 260.000 Bildern über 100 MB
         inh = auswertung.get(d["id"])
-        erg = einordnen(d, inh, e.werte)
         if inh:
             tags = ", ".join(inh["tags"])
             z_auto = ",".join(dict.fromkeys(thema_zusatz[t] for t in inh["tags"] if t in thema_zusatz))
@@ -393,15 +401,32 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             alt_tags = [t.strip() for t in (d.get("tags") or "").split(",") if t.strip()]
             tags = ", ".join(t for t in alt_tags if t in themen_namen)
             z_auto = (d.get("zusatz_auto") or "") if e["themen"] else ""
-        updates.append((erg["kategorie"], erg["sicherheit"], erg["gruende"], tags, z_auto, d["id"]))
         if tags != (d.get("tags") or ""):
             tags_neu.append(d["id"])
+        if tags != d.get("tags") or z_auto != d.get("zusatz_auto"):
+            updates.append((tags, z_auto, d["id"]))
     with db.verbindung() as v:
-        v.executemany("UPDATE bilder SET kategorie_auto=?, sicherheit=?, gruende=?, tags=?, zusatz_auto=? "
-                      "WHERE id=?", updates)
+        v.executemany("UPDATE bilder SET tags=?, zusatz_auto=? WHERE id=?", updates)
     db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
     db.zusatz_aktualisieren(zusatz, nur)
-    return len(updates)
+    suchtext_neu: dict[int, str] = {}
+    if updates and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
+        # Diese Regeln lesen den Suchtext, und der enthält die Themen: mit dem alten Stand griff eine Regel auf ein
+        # neues Thema erst beim zweiten Einordnen
+        ids_neu = [u[2] for u in updates]
+        for start in range(0, len(ids_neu), 500):
+            teil = ids_neu[start:start + 500]
+            suchtext_neu.update((r["id"], r["suchtext"]) for r in db.abfrage(
+                f"SELECT id, suchtext FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil))
+    kategorien = []
+    for z in zeilen:
+        d = dict(z)
+        d["suchtext"] = suchtext_neu.get(d["id"], d["suchtext"])
+        erg = einordnen(d, auswertung.get(d["id"]), e.werte)
+        kategorien.append((erg["kategorie"], erg["sicherheit"], erg["gruende"], d["id"]))
+    with db.verbindung() as v:
+        v.executemany("UPDATE bilder SET kategorie_auto=?, sicherheit=?, gruende=? WHERE id=?", kategorien)
+    return len(kategorien)
 
 
 class Indexer:
@@ -1496,8 +1521,16 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     """SQL-Bedingung: alle Wörter müssen im Suchtext vorkommen."""
     # Anführungszeichen und Satzzeichen am Wortrand ("„Rechnung“", "Müller,") gehören nicht zum Begriff;
     # Punkte bleiben (Dateinamen wie "IMG_0001.jpg")
-    woerter = [w.strip(SATZZEICHEN) for w in normalisiere(begriffe).split()]
-    woerter = [w for w in woerter if w]
+    paare = []  # (Wort wie im Suchtext, andere Schreibweise oder dasselbe)
+    for roh in (begriffe or "").split():
+        # "München" findet auch den Ordner "Muenchen", "Muenchen" auch München
+        anders = mit_umlaut_e(roh).strip(SATZZEICHEN)
+        for w in (w.strip(SATZZEICHEN) for w in normalisiere(roh).split()):
+            if anders == w and len(w) >= 5:
+                anders = ohne_umlaut_e(w)
+            paare.append((w, anders if " " not in anders else w))
+    andere = dict(paare)
+    woerter = [w for w, _ in paare if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
     # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
@@ -1505,9 +1538,12 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
     # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen
-    maskiert = [w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") for w in woerter]
-    return (" AND ".join("suchtext LIKE ? ESCAPE '\\'" for _ in woerter),
-            [f"%{w}%" for w in maskiert])
+    bed, par = [], []
+    for w in woerter:
+        formen = list(dict.fromkeys((w, andere[w] or w)))
+        bed.append("(" + " OR ".join("suchtext LIKE ? ESCAPE '\\'" for _ in formen) + ")")
+        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for f in formen]
+    return " AND ".join(bed), par
 
 
 __all__ = ["Indexer", "Modelle", "alle_neu_einordnen", "lade_themen", "vorschau_pfad", "np"]
