@@ -15,7 +15,8 @@ GMEM_MOVEABLE = 0x0002
 DROPEFFECT_COPY = 1
 
 
-def dateien_kopieren(pfade: list[str]) -> None:
+def dateien_kopieren(pfade: list[str]) -> int:
+    """Liefert, wie viele der Dateien es noch gibt und kopiert wurden."""
     pfade = [str(Path(p).resolve()) for p in pfade if Path(p).exists()]
     if not pfade:
         raise ValueError("Keine vorhandenen Dateien ausgewählt.")
@@ -26,6 +27,7 @@ def dateien_kopieren(pfade: list[str]) -> None:
     except Exception as ex:  # z. B. Zwischenablage gerade von einem anderen Programm belegt
         log.warning("Zwischenablage direkt nicht möglich (%s), versuche PowerShell", ex)
         _per_powershell(pfade)
+    return len(pfade)
 
 
 def _dropfiles_daten(pfade: list[str]) -> bytes:
