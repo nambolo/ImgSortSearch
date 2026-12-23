@@ -157,7 +157,14 @@ Ortsliste: [GeoNames](https://www.geonames.org) (CC BY 4.0), Ländergrenzen: [Na
 ## Daten
 
 Alles liegt im Ordner `daten`: `index.sqlite` (Suchindex), `vorschau` (Vorschaubilder), `modelle`,
-`protokolle` (für Rückgängig), `kacheln` (Kartenbilder), `einstellungen.json` und `imgsortsearch.log`.
+`sicherung` (Personennamen und Kategorien), `protokolle` (für Rückgängig), `kacheln` (Kartenbilder), `einstellungen.json` und `imgsortsearch.log`.
+
+Sicherung: Personennamen mit Korrekturen, von Hand gesetzte Kategorien und die Liste der Läufe für Rückgängig sichert das
+Programm alle paar Minuten und beim Schließen nach `daten\sicherung` (der aktuelle Stand und bis zu sieben ältere). Ist
+`index.sqlite` beim Start beschädigt oder verschwunden, legt es den Index neu an, spielt die Sicherung ein und zeigt das an;
+danach „Index aktualisieren“ anklicken. Die beschädigte Datei liegt dann in `daten\index-defekt-…` und kann gelöscht werden.
+Gegen einen Ausfall der ganzen Festplatte hilft das nicht, dafür den Ordner `daten\sicherung` und `einstellungen.json` ab und zu
+woanders hin kopieren.
 
 Speicherplatz: Unter Einstellungen > „Modelle und Speicherplatz“ stehen alle heruntergeladenen Modelle mit Größe.
 Modelle für ausgeschaltete Funktionen oder alte Versionen lassen sich dort löschen (mit Bestätigung). Schaltet man die

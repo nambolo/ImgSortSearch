@@ -20,11 +20,12 @@ from PIL import Image
 
 from . import dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
 from .version import programm_version
-from .datenbank import Datenbank
+from .datenbank import SCHADEN_TEXT, ist_beschaedigt
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
     SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+from .sicherung import WIEDERHERGESTELLT, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,9 @@ KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 class Zustand:
     def __init__(self):
         self.e = Einstellungen()
-        self.db = Datenbank(daten_ordner() / "index.sqlite")
+        self.db, self.sicherung = index_oeffnen(daten_ordner())
+        if self.db.meta("wiederhergestellt"):  # Personen und Kategorien gleich zeigen und finden
+            self.db.zusatz_aktualisieren(zusatz_kategorien(self.e.werte))
         try:
             umzug.nachfuehren(self.db, self.e, daten_ordner())
         except Exception:
@@ -80,6 +83,24 @@ class Zustand:
         self.indexer.nach_metadaten.append(lambda: self._orte_zuordnen(im_lauf=True))
         # ältere Indexe: Ortsnamen und Suchtext einmal nachtragen (geht schnell, es wird kein Bild geöffnet)
         threading.Thread(target=self._nachtragen, daemon=True).start()
+
+    def sicherung_starten(self) -> None:
+        threading.Thread(target=self.sicherung.laufend, args=(self.db, self.beenden), daemon=True).start()
+
+    def hinweis(self) -> dict | None:
+        """Meldung über der ganzen Oberfläche: Index beschädigt bzw. nach einem Schaden wiederhergestellt."""
+        if self.db.beschaedigt:
+            return {"art": "beschaedigt", "text": SCHADEN_TEXT}
+        wert = self.db.meta("wiederhergestellt")
+        if not wert:
+            return None
+        i = json.loads(wert)
+        n, m = i["personen"], i["bilder"]
+        zeit = datetime.fromisoformat(i["zeit"]).strftime("%d.%m.%Y, %H:%M Uhr")
+        return {"art": "wiederhergestellt", "text":
+                f"Die Index-Datei war beschädigt oder verschwunden und wurde neu angelegt. Aus der Sicherung vom {zeit} "
+                f"wiederhergestellt: {n} benannte {'Person' if n == 1 else 'Personen'} und {m} {'Bild' if m == 1 else 'Bilder'} mit Kategorien von Hand. "
+                "Bitte links unten „Index aktualisieren“ anklicken, damit alle Bilder wieder eingelesen werden."}
 
     def dateien_sperre(self) -> str:
         if self.sortier_status["laeuft"]:
@@ -196,7 +217,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # "fertig", aber noch die (während des Laufs nur alle paar Sekunden gezählten) alten Zahlen
         index = dict(z.indexer.status)
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
-        return {"index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
+        return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
                 "einordnungen": z.einordnungen,
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
@@ -205,6 +226,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/index/nachholen")
     def index_nachholen():
         return {"anzahl": z.indexer.nachzuholen(), "laeuft": z.indexer.status["laeuft"]}
+
+    @app.get("/api/sicherung")
+    def sicherung_info():
+        stand = z.sicherung.neueste()
+        return {"stand": stand[1] if stand else None, "fehler": z.sicherung.fehler}
+
+    @app.post("/api/sicherung/gelesen")
+    def sicherung_gelesen():
+        with z.db.verbindung() as v:
+            v.execute("DELETE FROM meta WHERE schluessel='wiederhergestellt'")
+        return {"ok": True}
 
     @app.get("/api/version")
     def version():
@@ -828,7 +860,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             v.executemany("UPDATE bilder SET schritt_clip=0, schritt_ocr=0, schritt_gesichter=0, "
                           "schritt_beschreibung=0, schritt_lang=0, fehler=NULL, "
                           # hängen gebliebene Dateien: auch die Metadaten wurden nie gelesen
-                          "mtime=CASE WHEN fehler=? THEN 0 ELSE mtime END WHERE id=?", [(HAENGT, i) for i in ids])
+                          "mtime=CASE WHEN fehler IN (?,?) THEN 0 ELSE mtime END WHERE id=?",
+                          [(HAENGT, WIEDERHERGESTELLT, i) for i in ids])
         gestartet = z.indexer.starten()
         return {"vorgemerkt": len(ids), "gestartet": gestartet}
 
@@ -2094,7 +2127,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.exception_handler(Exception)
     async def fehler(_req, ex):
         log.exception("Fehler")
-        return JSONResponse({"detail": str(ex)}, status_code=500)
+        return JSONResponse({"detail": SCHADEN_TEXT if ist_beschaedigt(ex) else str(ex)}, status_code=500)
 
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     return app

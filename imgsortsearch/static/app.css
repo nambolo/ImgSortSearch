@@ -79,6 +79,11 @@ input[type=range] { accent-color: var(--akzent); }
 
 /* ---------- Hauptbereich ---------- */
 main { min-width: 0; min-height: 0; position: relative; }
+main:has(> .index-hinweis:not([hidden])) { display: flex; flex-direction: column; }
+main:has(> .index-hinweis:not([hidden])) > .ansicht { flex: 1; min-height: 0; height: auto; }
+.index-hinweis { display: flex; align-items: center; gap: 12px; margin: 14px 26px 0; padding: 10px 14px; border: 1px solid var(--warn); border-radius: 10px; background: var(--flaeche); line-height: 1.45; }
+.index-hinweis.beschaedigt { border-color: var(--schlecht); }
+.index-hinweis span { flex: 1; }
 .ansicht { display: none; height: 100%; overflow: auto; padding: 22px 26px; }
 .ansicht.aktiv { display: block; }
 #ansicht-suche.aktiv { display: flex; flex-direction: column; padding-bottom: 0; overflow: hidden; }

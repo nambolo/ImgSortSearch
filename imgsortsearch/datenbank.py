@@ -136,6 +136,14 @@ def neue_nummern(con, tabelle: str, anzahl: int = 1) -> int:
     return erste
 
 
+def ist_beschaedigt(ex: Exception) -> bool:
+    """Meldet SQLite eine beschädigte Index-Datei (nicht: gesperrt, Platte voll, schreibgeschützt)?"""
+    return isinstance(ex, sqlite3.DatabaseError) and ("malformed" in str(ex) or "not a database" in str(ex))
+
+
+SCHADEN_TEXT = ("Die Index-Datei ist beschädigt. Deine Bilder sind davon nicht betroffen. Bitte das Programm schließen und "
+                "neu starten, dann werden Personennamen und Kategorien aus der Sicherung wiederhergestellt.")
+
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 ZAEHL_SPALTEN = f"{KAT}, zusatz, schritt_clip, schritt_lang, fehler IS NULL, beschreibung_lang IS NOT NULL"
 
@@ -166,10 +174,18 @@ class Datenbank:
         self.stand = 0  # zählt jede Schreibtransaktion: Zwischenergebnisse wissen so, ob sie noch gelten
         self._zahlen = None  # (stand, zusatz, zeitpunkt, dauer, ergebnis)
         self._lokal = threading.local()
+        self.beschaedigt = False  # beim Lesen oder Schreiben ist ein Schaden an der Datei aufgefallen
         self.schreib_lock = threading.RLock()
         # je nur ein Durchgang über alle Bilder bzw. Gesichter (Indexlauf und Oberfläche können beides starten)
         self.einordnen_lock = threading.RLock()
         self.gruppieren_lock = threading.Lock()
+        try:
+            self._schema()
+        except BaseException:
+            self.schliessen()  # Windows: sonst ließe sich eine beschädigte Datei nicht beiseitelegen
+            raise
+
+    def _schema(self) -> None:
         with self.verbindung() as v:
             v.executescript(SCHEMA)
             # ältere Indexe ergänzen, ohne etwas neu analysieren zu müssen
@@ -231,6 +247,28 @@ class Datenbank:
             self._lokal.con = con
         return con
 
+    def schliessen(self) -> None:
+        """Verbindung dieses Threads schließen."""
+        con = getattr(self._lokal, "con", None)
+        if con is not None:
+            self._lokal.con = None
+            con.close()
+
+    @staticmethod
+    def schaden_datei(datei: Path) -> Path:
+        return datei.with_name(datei.name + ".beschaedigt")
+
+    def schaden_merken(self, ex: Exception) -> None:
+        """Ist die Datei beschädigt, das für den nächsten Start festhalten (siehe sicherung.index_oeffnen)."""
+        if self.beschaedigt or not ist_beschaedigt(ex):
+            return
+        self.beschaedigt = True
+        log.error("Index-Datei beschädigt: %s", ex)
+        try:
+            self.schaden_datei(self.datei).write_text(str(ex), encoding="utf-8")
+        except OSError:
+            pass
+
     @contextmanager
     def verbindung(self):
         con = self._con()
@@ -238,17 +276,26 @@ class Datenbank:
             try:
                 yield con
                 con.commit()
-            except Exception:
+            except Exception as ex:
+                self.schaden_merken(ex)
                 con.rollback()
                 raise
             finally:
                 self.stand += 1
 
     def abfrage(self, sql: str, params=()) -> list[sqlite3.Row]:
-        return self._con().execute(sql, params).fetchall()
+        try:
+            return self._con().execute(sql, params).fetchall()
+        except sqlite3.DatabaseError as ex:
+            self.schaden_merken(ex)
+            raise
 
     def eins(self, sql: str, params=()):
-        return self._con().execute(sql, params).fetchone()
+        try:
+            return self._con().execute(sql, params).fetchone()
+        except sqlite3.DatabaseError as ex:
+            self.schaden_merken(ex)
+            raise
 
     def zahlen(self, zusatz: list[str], drosseln: bool = False) -> dict:
         """Bilder je Kategorie und offene Schritte für die Statusanzeige, die alle paar Sekunden fragt.
