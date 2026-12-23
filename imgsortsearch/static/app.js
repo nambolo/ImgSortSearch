@@ -284,6 +284,9 @@ async function status() {
       if (e.pfade_geaendert) ergebnisNeu();
       if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
+    // In einem zweiten Fenster aussortiert oder zurückgelegt: die Suche zeigte sonst weiter Bilder, die es nicht mehr gibt
+    if (!i.laeuft && !S.indexLief && S.gesamtStand !== undefined && s.gesamt !== S.gesamtStand) trefferAuffrischen().catch(() => {});
+    S.gesamtStand = s.gesamt;
     if (S.indexLief && !i.laeuft) {
       sortierVorschauVeraltet(1, "lief der Index");
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
@@ -458,7 +461,10 @@ function filterParameter() {
 // zeigte wieder die alte Kategorie. Gemerkt wird je Bild, was seit dem Absenden gesetzt wurde.
 let handNr = 0;
 const handSeit = new Map();
-function handMerken(id, werte) { handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
+// Bilder, die seit dem letzten vollständigen Abruf geändert wurden: sie stehen noch in der Liste, beim Server aber
+// vielleicht an anderer Stelle oder (Filter) gar nicht mehr. „Weitere laden“ muss so viele Plätze früher ansetzen.
+let umgeordnet = new Set();
+function handMerken(id, werte) { umgeordnet.add(id); handSeit.set(id, { nr: ++handNr, werte: { ...(handSeit.get(id) || {}).werte, ...werte } }); }
 // Schnell hintereinander geklickt (erst Arbeit, dann Privat): erst die eine Änderung fertig, dann die nächste. Sonst
 // überholten sich die Antworten, und angezeigt blieb die erste Kategorie.
 let handReihe = Promise.resolve();
@@ -545,20 +551,27 @@ async function suchen(weiter = false, behalten = false) {
   if (!weiter && !behalten) tippAus();  // diese Suche nimmt den eben getippten Text schon mit
   if (!weiter) fotoSucheBeenden();
   const nr = ++suchNr, hand = handNr;
-  const offset = weiter ? S.bilder.length : 0;
+  // von Hand eingeordnete Bilder sind beim Server nach hinten oder aus dem Filter gerutscht, andere nachgerückt: die
+  // würden sonst übersprungen. Doppelte fallen unten heraus.
+  const ueberlappt = weiter ? Math.min(umgeordnet.size, S.bilder.length) : 0;
+  const offset = weiter ? S.bilder.length - ueberlappt : 0;
   // Auffrischen: so viele Bilder wie schon geladen, sonst fielen nachgeladene samt Auswahl und Position weg
-  const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length + (beides ? 240 : 0))) : 240;
+  const limit = behalten && !weiter ? Math.min(5000, Math.max(240, S.bilder.length + (beides ? 240 : 0))) : 240 + ueberlappt;
   try {
     const r = await api("/api/bilder?" + suchParameter(offset, limit));
     if (nr !== suchNr) return;
     frischOffen = mehrOffen = auffrischOffen = false;
+    if (weiter && handNr !== hand) return suchen(true);  // währenddessen noch mehr eingeordnet: Stelle neu bestimmen
+    if (!weiter) umgeordnet = new Set([...handSeit].filter(([, h]) => h.nr > hand).map(([id]) => id));
     handNachtragen(r.bilder, hand);
-    S.gesamt = r.gesamt;
+    // in der Liste stehen gebliebene Bilder zählen weiter mit, sonst verschwände „Weitere laden“ zu früh
+    S.gesamt = r.gesamt + (weiter ? S.bilder.filter((b) => umgeordnet.has(b.id) && !passtZumFilter(b)).length : 0);
+    const vorher = S.bilder;
     if (weiter) {  // läuft der Index nebenher, verschiebt sich die Liste: keine Bilder doppelt anzeigen
       const schon = new Set(S.bilder.map((b) => b.id));
       S.bilder = S.bilder.concat(r.bilder.filter((b) => !schon.has(b.id)));
     } else S.bilder = r.bilder;
-    if (!weiter) { if (behalten) trefferBehalten(); else neueTreffer(); }
+    if (!weiter) { if (behalten) trefferBehalten(vorher); else neueTreffer(); }
     zeichneErgebnis();
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } catch (e) {
@@ -570,11 +583,25 @@ async function suchen(weiter = false, behalten = false) {
   }
 }
 
+// Von Hand geändertes Bild: gehört es noch zu den gewählten Filtern (Kategorie, Jahr)?
+function passtZumFilter(b) {
+  const kat = $("#f-kategorie").value, jahr = $("#f-jahr").value;
+  return (!kat || b.kategorie === kat || (b.zusatz || []).includes(kat)) && (!jahr || (b.datum || "").startsWith(jahr));
+}
+
+// Gezeigtes Bild ist herausgefallen: das nächste an seiner Stelle, sonst spränge man beim Durcharbeiten an den Anfang
+function fokusNachbar(vorher) {
+  const da = new Set(S.bilder.map((b) => b.id)), i = vorher.findIndex((b) => b.id === S.fokus);
+  if (i < 0) return S.bilder[0]?.id ?? null;
+  const b = vorher.slice(i + 1).find((x) => da.has(x.id)) || vorher.slice(0, i).reverse().find((x) => da.has(x.id)) || S.bilder[0];
+  return b?.id ?? null;
+}
+
 // Aufgefrischt: Auswahl behalten, soweit die Bilder noch da sind
-function trefferBehalten() {
+function trefferBehalten(vorher) {
   const da = new Set(S.bilder.map((b) => b.id));
   S.gewaehlt = new Set([...S.gewaehlt].filter((i) => da.has(i)));
-  if (!da.has(S.fokus)) S.fokus = S.bilder[0]?.id ?? null;
+  if (!da.has(S.fokus)) S.fokus = fokusNachbar(vorher);
 }
 
 // Andere Suche: Auswahl weg und oben anfangen, sonst stünde man mitten in den neuen Treffern und sähe die besten nicht
@@ -601,8 +628,9 @@ function zeigeTreffer(gesamt, bilder, text, behalten = false) {
   frischOffen = mehrOffen = auffrischOffen = false;
   S.bildSuche = text;
   chip("#f-foto-chip", text, "Zurück zur normalen Suche", () => suchen());
+  const vorher = S.bilder;
   S.gesamt = gesamt; S.bilder = bilder;
-  if (behalten) trefferBehalten(); else neueTreffer();
+  if (behalten) trefferBehalten(vorher); else neueTreffer();
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
 }
@@ -2424,12 +2452,12 @@ function aussortierAnsichtNeu() {
 // Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
 function ergebnisOhne(ids) {
   if (S.bildSuche) {
-    const weg = new Set(ids);
+    const weg = new Set(ids), vorher = S.bilder;
     S.bilder = S.bilder.filter((b) => !weg.has(b.id));
     S.gesamt = S.bilder.length;
     weg.forEach((i) => S.gewaehlt.delete(i));
     const fokusWeg = weg.has(S.fokus);  // seine Details nicht stehen lassen
-    if (fokusWeg) S.fokus = S.bilder[0]?.id ?? null;
+    if (fokusWeg) S.fokus = fokusNachbar(vorher);
     zeichneErgebnis();
     if (fokusWeg && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } else suchen(false, true);

@@ -1707,16 +1707,19 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     woerter = [w for w, _ in paare if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
+    # "Strand auf Kreta" fand kein Foto von dort, in dessen Texten nicht zufällig auch "auf" vorkam
+    woerter = [w for w in woerter if w not in personen.FUELLWOERTER] or woerter
     # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
     woerter = list(dict.fromkeys(woerter))[:200]
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
-    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen
+    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen. * ist wie im Explorer einer
+    # ("IMG_01*", "*.png"): als Zeichen gesucht fand es nie etwas
     bed, par = [], []
     for w in woerter:
         formen = list(dict.fromkeys((w, andere[w] or w)))
         bed.append("(" + " OR ".join("suchtext LIKE ? ESCAPE '\\'" for _ in formen) + ")")
-        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for f in formen]
+        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%") + "%" for f in formen]
     return " AND ".join(bed), par
 
 
