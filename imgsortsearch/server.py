@@ -27,7 +27,8 @@ from .datenbank import SCHADEN_TEXT, ist_beschaedigt
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad, \
+    vorschau_stand
 from .sicherung import WIEDERHERGESTELLT, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
@@ -267,7 +268,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
         return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
-                "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
+                "vorschau_stand": str(vorschau_stand), "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
                 "neu_einlesen": bool(z.db.meta("wiederhergestellt")),
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
@@ -1045,6 +1046,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/karte/punkte")
     def karte_punkte(kategorie: str = "", jahr: str = "", kamera: str = "", person: int = 0, thema: str = ""):
         """Alle Bilder mit GPS-Daten, kompakt: [id, Breite, Länge, Ortsnummer] und die Liste der Ortsnamen."""
+        stand = str(vorschau_stand)
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema)
         namen: dict[str, int] = {}
         # schmaler Index (ix_bilder_karte) statt ganzer Zeilen; Antwort direkt als JSON (bei 100.000+ Punkten
@@ -1058,7 +1060,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         else:
             punkte = []
         ohne = z.db.eins(f"SELECT COUNT(*) n FROM bilder WHERE {wo} AND (gps_lat IS NULL OR gps_lon IS NULL)", par)["n"]
-        return JSONResponse({"punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
+        return JSONResponse({"vorschau_stand": stand, "punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
 
     @app.get("/api/karte/info")
     def karte_info():
@@ -1124,7 +1126,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             zaehler, beispiele = themen_cache["wert"]
         return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []))
                            for t in z.e["themen"]],
-                "kategorien": z.e["kategorien"]}
+                "kategorien": z.e["kategorien"], "vorschau_stand": str(vorschau_stand)}
 
     # ------------------------------------------------------------ Personen
 
@@ -1571,6 +1573,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     n = z.db.zuruecksetzen()
                 for ordner in ("vorschau", "gesichter"):
                     shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
+                vorschau_stand.weiter()
                 z.dubletten_ergebnis = None
                 z.dubletten_geladen = True
                 dubletten_merken()
@@ -1758,6 +1761,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ergebnis = dubletten.gespeicherte_zusammenfassung(z.dubletten_datei)
         d = z.e.get("dubletten") or {}
         return {"status": z.dubletten.status, "ergebnis": ergebnis, "mit_gruppen": gruppen,
+                "vorschau_stand": str(vorschau_stand),
                 "arbeitet": (z.dateien_lauf_stand or {}).get("text"),
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
@@ -2117,7 +2121,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if x["pfad"] in schon:
                     x["gerettet"] = schon[x["pfad"]]
         return {"status": z.pruefung.status, "arbeitet": arbeitet, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
-                "dateien": dateien,
+                "dateien": dateien, "vorschau_stand": str(vorschau_stand),
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
 

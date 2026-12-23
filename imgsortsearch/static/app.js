@@ -19,6 +19,32 @@ async function api(pfad, opt = {}) {
   return daten;
 }
 
+// Bildadressen in Themen, Karte, Dubletten, Kaputte Dateien und Personen. Der Stand wechselt, wenn der Server ein
+// Vorschaubild ersetzt hat; sonst zeigte der Browser bis zum Neuladen der Seite das alte Bild.
+let vorschauStand = "";
+function vorschauUrl(id) { return `/api/vorschau/${id}?s=${vorschauStand}`; }
+function ansichtUrl(id, kante) { return `/api/ansicht/${id}?kante=${kante}&s=${vorschauStand}`; }
+// Stand aus einer Antwort des Servers übernehmen und schon gezeigte Vorschaubilder nachführen
+function vorschauStandSetzen(stand) {
+  if (!stand || stand === vorschauStand) return;
+  vorschauStand = stand;
+  $$("#ansicht-themen img, #ansicht-karte img, #ansicht-dubletten img, #ansicht-kaputt img").forEach((img) => {
+    const id = ((img.dataset.ohneVorschau || img.src).match(/\/api\/vorschau\/(\d+)\?s=/) || [])[1];
+    if (!id) return;
+    const adresse = vorschauUrl(id);
+    if (!img.naturalWidth) { img.src = adresse; return; }  // noch nicht hingescrollt: lädt erst bei Bedarf
+    // Erst tauschen, wenn das neue Bild da ist: eben aussortierte Bilder stehen noch kurz in der Liste, ihre Vorschau
+    // gibt es aber nicht mehr
+    const neu = new Image();
+    neu.onload = () => {
+      if (adresse !== vorschauUrl(id)) return;
+      if (img.dataset.ohneVorschau) { delete img.dataset.ohneVorschau; if (/^Keine Vorschau/.test(img.title)) img.removeAttribute("title"); }
+      img.src = adresse;
+    };
+    neu.src = adresse;
+  });
+}
+
 function toast(text, fehler = false) {
   const t = $("#toast");
   t.textContent = text;
@@ -80,8 +106,8 @@ const KEINE_VORSCHAU = "data:image/svg+xml," + encodeURIComponent(
 document.addEventListener("error", (ev) => {
   const img = ev.target;
   if (img.tagName !== "IMG" || !/\/api\/(vorschau|gesicht)\//.test(img.src) || img.dataset.ohneVorschau) return;
-  img.dataset.ohneVorschau = "1";
   const adresse = img.src;
+  img.dataset.ohneVorschau = adresse;
   img.src = KEINE_VORSCHAU;
   if (!img.title) img.title = /\/api\/gesicht\//.test(adresse) ? "Die Datei ist nicht mehr da oder nicht lesbar."
     : "Keine Vorschau: Die Datei ließ sich beim Einlesen nicht lesen (siehe „Kaputte Dateien“).";
@@ -100,10 +126,10 @@ const bilderText = (n) => anzahlText(n, "Bild", "Bilder");
 
 // Datei gelöscht, umbenannt oder Laufwerk ab: im Vollbild die gespeicherte Vorschau statt eines kaputten Symbols
 $("#vollbild-img").addEventListener("error", (ev) => {
-  const img = ev.target, id = (img.src.match(/\/api\/ansicht\/(\d+)/) || [])[1];
+  const img = ev.target, [, id, stand] = img.src.match(/\/api\/ansicht\/(\d+)\?kante=\d+&(.*)/) || [];
   if (!id) return;
   delete img.dataset.ohneVorschau;  // von einem früheren Bild
-  img.src = `/api/vorschau/${id}`;
+  img.src = `/api/vorschau/${id}?${stand}`;
   if (!$("#vollbild").hidden) toast("Die Datei ist nicht mehr da oder nicht lesbar. Zu sehen ist nur die gespeicherte Vorschau.", true);
 });
 
@@ -200,9 +226,11 @@ async function status() {
     }
     const bild = $("#index-bild");
     bild.classList.toggle("laeuft", i.laeuft && (i.phase === "analyse" || i.phase === "beschreibung_lang"));
+    // im Lauf werden laufend Bilder ersetzt: nicht jede Sekunde alles neu laden, erst am Ende
+    if (!i.laeuft) vorschauStandSetzen(s.vorschau_stand);
     if (i.laeuft && i.aktuell && i.aktuell !== letzteAktuell) {
       letzteAktuell = i.aktuell;
-      bild.style.backgroundImage = `url(/api/vorschau/${i.aktuell})`;
+      bild.style.backgroundImage = `url(/api/vorschau/${i.aktuell}?s=${s.vorschau_stand})`;
       bild.title = i.aktuell_pfad || "";
       bild.innerHTML = "";
     }
@@ -1362,6 +1390,7 @@ let themenGeaendert = false;  // ungespeicherte Änderungen bleiben beim Wechsel
 async function ladeThemen() {
   if (!themenGeaendert || !themenDaten) {
     const neu = await api("/api/themen");
+    vorschauStandSetzen(neu.vorschau_stand);
     await mausGedrueckt;  // sonst ginge ein Klick verloren, der gerade in ein Feld führt
     if (themenGeaendert && themenDaten) return;  // inzwischen etwas geändert: Eingabe nicht überschreiben
     themenDaten = neu;
@@ -1385,6 +1414,7 @@ function zeigeThemenStand() {
 $("#themen-verwerfen").onclick = async () => {
   try {
     themenDaten = await api("/api/themen");
+    vorschauStandSetzen(themenDaten.vorschau_stand);
     themenStand++;
     themenGeaendert = false;
     // auch halb Eingetipptes: das nächste „Speichern“ nähme es sonst doch noch mit
@@ -1436,7 +1466,7 @@ function zeichneThemen() {
       <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="Bilder zu diesem Thema anzeigen">${bilderText(t.anzahl)}</span></div>
       <input value="${esc(t.prompt || "")}" data-prompt="${i}" placeholder="Beschreibung für das Bildmodell">
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
-      ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="/api/vorschau/${id}" alt="">`).join("")}</div>` : ""}
+      ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="${vorschauUrl(id)}" alt="">`).join("")}</div>` : ""}
     </div>`).join("");
   $$("[data-prompt]").forEach((el) => el.oninput = () => { themenDaten.themen[el.dataset.prompt].prompt = el.value; themenAenderung(); });
   $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { const t = themenDaten.themen[el.dataset.kat]; t.kategorie = el.value; delete t.warIn; themenAenderung(); zeichneThemen(); });
@@ -1784,7 +1814,7 @@ async function personOeffnen(id, name, scrollen = true) {
     const i = +el.dataset.i;
     el.onclick = (e) => {
       if (e.target.classList.contains("lupe")) {
-        vollbildZeigen(`/api/ansicht/${PD.gesichter[i].bild_id}?kante=2000`);
+        vollbildZeigen(ansichtUrl(PD.gesichter[i].bild_id, 2000));
         return;
       }
       if (e.shiftKey && PD.letzter != null) {
@@ -2232,6 +2262,7 @@ async function ladeDubletten() {
   const nr = ++D.abruf;
   let d = await api("/api/dubletten");
   if (D.anzeigen && !d.status.laeuft && !d.arbeitet && d.ergebnis) d = await api("/api/dubletten?gruppen=true");
+  if (!d.status.laeuft) vorschauStandSetzen(d.vorschau_stand);
   if (nr !== D.abruf) return;  // inzwischen neu abgefragt: diese Antwort zeigte wieder den alten Stand
   aussortierZielLaden(d);
   zeigeDublettenStatus(d);
@@ -2482,7 +2513,7 @@ function zeichneDubletten() {
         const beh = k.has(b.id);
         const px = (b.breite || 0) * (b.hoehe || 0);
         return `<div class="d-bild ${beh ? "behalten" : "weg"}" data-id="${b.id}" tabindex="0" role="button" aria-pressed="${beh}" title="Klick: behalten / aussortieren · Doppelklick: groß ansehen">
-          <img src="/api/vorschau/${b.id}" loading="lazy" alt="">
+          <img src="${vorschauUrl(b.id)}" loading="lazy" alt="">
           <div class="d-info"><b>${esc(b.name)}</b><span class="hinweis">${esc(b.ordner)}</span>
             <span class="${px === maxPx && px ? "d-besser" : ""}">${b.breite && b.hoehe ? `${b.breite} × ${b.hoehe}` : "Größe unbekannt"} · ${groesseText(b.groesse)}</span>
             <span>${esc(datumText(b.datum))} <span class="hinweis">${datumQuelle(b.datum_quelle)}</span></span>
@@ -2539,7 +2570,7 @@ $("#d-gruppen").addEventListener("click", (ev) => {
   const k = D.wahl.get(g.nr), id = +kachel.dataset.id;
   // Doppelklick: groß ansehen. Nicht über „dblclick“: der erste Klick zeichnet die Kacheln neu, danach meldet der
   // Browser keinen Doppelklick mehr. Der zweite Klick stellt zugleich die Auswahl von vorher wieder her.
-  if (ev.detail === 2 && D.klick === id) vollbildZeigen(`/api/ansicht/${id}?kante=3000`);
+  if (ev.detail === 2 && D.klick === id) vollbildZeigen(ansichtUrl(id, 3000));
   D.klick = id;
   if (k.has(id)) {
     if (k.size === 1) { if (ev.detail < 2) toast("Mindestens ein Bild der Gruppe bleibt erhalten."); return; }
@@ -2638,6 +2669,7 @@ async function ladeKaputt() {
   const nr = ++KD.abruf;
   const d = await api("/api/dateipruefung");
   if (nr !== KD.abruf) return;  // siehe ladeDubletten
+  if (!d.status.laeuft) vorschauStandSetzen(d.vorschau_stand);
   aussortierZielLaden(d);
   zeigeKaputtStatus(d);
 }
@@ -2725,7 +2757,7 @@ function zeichneKaputt() {
     const e = x.ersatz;
     return `<div class="k-zeile ${KD.wahl.has(x.id) ? "gewaehlt" : ""}" data-id="${x.id}">
       <input type="checkbox" data-wahl="${x.id}" ${KD.wahl.has(x.id) ? "checked" : ""}>
-      <div class="k-bild" data-vorschau="${x.id}" title="Vorschaubild aus dem Index, entstanden beim Einlesen. Die Datei selbst kann inzwischen schlechter aussehen."><img src="/api/vorschau/${x.id}" loading="lazy" alt="" onerror="this.replaceWith('⚠')"></div>
+      <div class="k-bild" data-vorschau="${x.id}" title="Vorschaubild aus dem Index, entstanden beim Einlesen. Die Datei selbst kann inzwischen schlechter aussehen."><img src="${vorschauUrl(x.id)}" loading="lazy" alt="" onerror="this.replaceWith('⚠')"></div>
       <div class="k-info"><b>${esc(x.name)}</b><span class="hinweis">${esc(x.ordner)}</span>
         <span class="k-art ${x.schwere}">${x.schwere === "kaputt" ? "Kaputt" : "Beschädigt"}: ${esc(x.text)}</span>
         <span class="hinweis">${groesseText(x.groesse)}${x.datum ? ` · ${esc(datumText(x.datum))}` : ""}${x.kamera ? ` · ${esc(x.kamera)}` : ""} · ${K_TEXT[x.modus] || ""} geprüft</span>
@@ -2734,7 +2766,7 @@ function zeichneKaputt() {
         ${x.gerettet ? `<span class="gut" title="${esc(x.gerettet)}">✓ Schon gerettet als ${esc(x.gerettet.split(/[\\/]/).pop())}</span>` : ""}
         <div class="k-knoepfe">${kaputtRettbar(x) ? `<button class="knopf leicht" data-retten="${x.id}">Retten (Kopie)</button>` : ""}
           <button class="knopf leicht" data-explorer="${x.id}">Ordner öffnen</button></div></div>
-      <div class="k-ersatz">${e ? `<div class="k-bild" data-gross="${e.id}"><img src="/api/vorschau/${e.id}" loading="lazy" alt=""></div>
+      <div class="k-ersatz">${e ? `<div class="k-bild" data-gross="${e.id}"><img src="${vorschauUrl(e.id)}" loading="lazy" alt=""></div>
         <div class="k-info"><span class="${e.sicher ? "gut" : ""}">${e.sicher ? "✓ Heile Fassung gefunden" : "Vermutlich dasselbe Foto"}</span>
           <b>${esc(e.name)}</b><span class="hinweis">${esc(e.ordner)}</span>
           <span class="hinweis">${e.breite && e.hoehe ? `${e.breite} × ${e.hoehe} · ` : ""}${groesseText(e.groesse)} · ${esc(e.grund)}${e.geprueft ? " · geprüft, in Ordnung" : ""}</span>
@@ -2784,12 +2816,12 @@ $("#k-liste").addEventListener("click", (ev) => {
   if (r) { kaputtRetten([+r.dataset.retten]); return; }
   const v = ev.target.closest("[data-vorschau]");
   if (v && v.querySelector("img")) {
-    vollbildZeigen(`/api/vorschau/${v.dataset.vorschau}`);
+    vollbildZeigen(vorschauUrl(v.dataset.vorschau));
     return;
   }
   const g = ev.target.closest("[data-gross]");
   if (g) {
-    vollbildZeigen(`/api/ansicht/${g.dataset.gross}?kante=3000`);
+    vollbildZeigen(ansichtUrl(g.dataset.gross, 3000));
     return;
   }
   const cb = ev.target.closest("[data-wahl]");
