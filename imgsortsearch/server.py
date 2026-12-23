@@ -1574,6 +1574,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             raise HTTPException(409, "Die Dublettensuche läuft noch.")
         _nicht_beim_sortieren()
         dubletten_auffrischen()
+        if daten.get("stand") and z.dubletten_ergebnis and daten["stand"] != z.dubletten_ergebnis.get("zeit"):
+            # Liste von vor einer neuen Suche (zweites Fenster, Rückfrage stand noch offen): die Gruppennummern
+            # gehören jetzt zu anderen Gruppen
+            raise HTTPException(409, "Inzwischen wurde neu nach Dubletten gesucht. Die Liste wird aktualisiert, "
+                                     "bitte noch einmal ansehen.")
         neu = {k: daten[k] for k in ("ziel", "quarantaene") if k in daten}
         if "quarantaene" in neu:
             neu["quarantaene"] = _pfad_eingabe(neu["quarantaene"])

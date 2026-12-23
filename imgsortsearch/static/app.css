@@ -355,6 +355,15 @@ body:has(#meta:not([hidden])) .toast { right: auto; left: 22px; }
 .d-ordner-pfad { word-break: break-all; }
 .d-ordner-weg { color: var(--schlecht); font-weight: 600; }
 .d-ordner-zeile .knopf.klein { padding: 3px 9px; font-size: 12px; }
+@media (max-width: 1100px) {  /* schmales Fenster: Pfad über die ganze Breite, Zahlen darunter */
+  .d-ordner-zeile { grid-template-columns: 28px 1.2fr .8fr 1.4fr 76px; }
+  .d-ordner-zeile .d-ordner-pfad { grid-column: 2 / -1; }
+  .d-ordner-zeile > :nth-child(3) { grid-column-start: 2; }
+  .d-ordner-zeile.kopf { display: none; }
+  .d-ordner-zeile:not(.kopf) > :nth-child(3)::before { content: "Dubletten: "; color: var(--text3); }
+  .d-ordner-zeile:not(.kopf) > :nth-child(4)::before { content: "Gruppen: "; color: var(--text3); }
+  .d-ordner-zeile:not(.kopf) > :nth-child(5)::before { content: "Aussortieren: "; color: var(--text3); font-weight: 400; }
+}
 #d-ordner-suche { min-width: 240px; }
 #d-ordner-aktion { justify-content: flex-end; flex-wrap: wrap; }
 #d-ordner-info { margin-right: auto; }
