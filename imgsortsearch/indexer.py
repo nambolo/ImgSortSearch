@@ -828,7 +828,9 @@ class Indexer:
 
     def _metadaten_speichern(self, infos: list) -> None:
         with self.db.verbindung() as v:
-            for info in infos:
+            # schon bekannte Dateien behalten ihre Nummer (ON CONFLICT), die dafür vorgesehene bleibt ungenutzt
+            erste = neue_nummern(v, "bilder", len(infos))
+            for nummer, info in enumerate(infos, erste):
                 try:
                     st = info.pfad.stat()
                 except OSError:  # inzwischen gelöscht oder Laufwerk weg
@@ -842,16 +844,16 @@ class Indexer:
                                  f"gespeichert oder Laufwerk antwortet nicht), wird übersprungen")
                 try:
                     v.execute("""
-                        INSERT INTO bilder (pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
+                        INSERT INTO bilder (id, pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
                                             gps_lat, gps_lon, breite, hoehe, schlagwoerter, fehler)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(pfad) DO UPDATE SET groesse=excluded.groesse, mtime=excluded.mtime,
                           datum=excluded.datum, datum_quelle=excluded.datum_quelle, hersteller=excluded.hersteller,
                           modell=excluded.modell, kamera=excluded.kamera, gps_lat=excluded.gps_lat,
                           gps_lon=excluded.gps_lon, breite=excluded.breite, hoehe=excluded.hoehe,
                           schlagwoerter=excluded.schlagwoerter, clip=NULL, schritt_clip=0, schritt_ocr=0,
                           schritt_gesichter=0, schritt_beschreibung=0, schritt_lang=0, fehler=excluded.fehler""",
-                              (str(info.pfad), groesse, mtime,
+                              (nummer, str(info.pfad), groesse, mtime,
                                info.datum.isoformat(sep=" ") if info.datum else None, info.datum_quelle,
                                info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                                info.breite, info.hoehe, ", ".join(info.schlagwoerter),
