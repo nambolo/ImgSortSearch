@@ -1786,6 +1786,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         kaputt, stand der Lauf danach wieder als offen da und ließ sich nie mehr abschließen, und die Kategorien und
         Personen zurückgeholter Bilder waren weg."""
         if z.sicherung.bei_bedarf(z.db, sofort=True):
+            # das Vorhaben zuerst: ohne Merker sähe der Lauf nach einem Absturz aus wie nie zurückgenommen
+            sortieren.vorhaben_loeschen(protokoll)
             sortieren.merker_loeschen(protokoll)
             try:
                 ausgetragen.datei_zu(protokoll).unlink(missing_ok=True)
