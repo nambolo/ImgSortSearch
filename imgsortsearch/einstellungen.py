@@ -173,7 +173,15 @@ class Einstellungen:
 
     @staticmethod
     def _lesen(datei: Path) -> dict:
-        werte = json.loads(datei.read_text("utf-8-sig"))
+        for versuch in range(10):
+            try:
+                text = datei.read_text("utf-8-sig")
+                break
+            except PermissionError:  # Windows: Virenscanner oder Datensicherung hat die Datei gerade offen
+                if versuch == 9:
+                    raise
+                time.sleep(0.1)
+        werte = json.loads(text)
         if not isinstance(werte, dict):
             raise ValueError("keine Einstellungen")
         return werte

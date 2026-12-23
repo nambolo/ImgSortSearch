@@ -305,7 +305,11 @@ class Datenbank:
 
     @contextmanager
     def verbindung(self):
-        con = self._con()
+        try:
+            con = self._con()
+        except sqlite3.DatabaseError as ex:
+            self.schaden_merken(ex)
+            raise
         with self.schreib_lock:
             try:
                 yield con

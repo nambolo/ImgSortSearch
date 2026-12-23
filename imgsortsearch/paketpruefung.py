@@ -8,20 +8,39 @@ Aufruf: python -I imgsortsearch/paketpruefung.py   (gibt die Namen der beschädi
 """
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
 import os
 import shutil
 import sysconfig
 from pathlib import Path
 
 
+def _lang(pfad: str) -> str:
+    # auch Pfade über 260 Zeichen: sonst gälte eine vorhandene Datei als fehlend
+    return "\\\\?\\" + os.path.abspath(pfad) if os.name == "nt" else pfad
+
+
 def _groesse(pfad: str) -> int:
-    if os.name == "nt":  # auch Pfade über 260 Zeichen: sonst gälte eine vorhandene Datei als fehlend
-        pfad = "\\\\?\\" + os.path.abspath(pfad)
     try:
-        return os.stat(pfad).st_size
+        return os.stat(_lang(pfad)).st_size
     except OSError:
         return -1
+
+
+def _genullt(pfad: str, pruefsumme: str) -> bool:
+    """Nach einem Stromausfall: Datei in richtiger Größe, aber voller Nullen. Die Prüfsumme ("sha256=...") nur dann
+    rechnen, wenn der Anfang danach aussieht: alle Dateien ganz zu lesen dauerte Minuten."""
+    try:
+        with open(_lang(pfad), "rb") as f:
+            if any(f.read(64)) or not pruefsumme.startswith("sha256="):
+                return False
+            f.seek(0)
+            ist = hashlib.file_digest(f, "sha256").digest()
+    except OSError:
+        return False
+    return base64.urlsafe_b64encode(ist).decode().rstrip("=") != pruefsumme[7:].rstrip("=")
 
 
 def unvollstaendig(info: Path) -> bool:
@@ -43,6 +62,8 @@ def unvollstaendig(info: Path) -> bool:
         soll = zeile[2] if len(zeile) > 2 else ""
         ist = _groesse(str(info.parent / name))
         if ist < 0 or (ist == 0 and soll.isdigit() and int(soll) > 0):
+            return True
+        if ist > 0 and _genullt(str(info.parent / name), zeile[1] if len(zeile) > 1 else ""):
             return True
     return False
 
