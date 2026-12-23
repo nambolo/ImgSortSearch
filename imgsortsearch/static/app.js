@@ -1955,14 +1955,16 @@ async function ladeProtokolle() {
       const v = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig`, { method: "POST" })
         .finally(() => { b.textContent = "Rückgängig"; });
       const probleme = v.probleme || [];
-      if (!v.anzahl) {
+      // ein früherer Versuch hat alles, was noch da ist, schon zurückgelegt: nur noch abschließen
+      const nurAbschliessen = !v.anzahl && v.schon_zurueck && !v.fehlgeschlagen;
+      if (!v.anzahl && !nurAbschliessen) {
         // nichts lässt sich zurücknehmen: nicht so tun als ob, der Lauf bleibt offen
         await mitteilung("Nichts zurückzunehmen", (probleme.length ? "Von diesem Lauf lässt sich gerade nichts zurücknehmen:<br>"
           + probleme.slice(0, 10).map(esc).join("<br>") + (probleme.length > 10 ? "<br>…" : "")
           : "Dieser Lauf hat keine Dateien verändert."));
         return;
       }
-      const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length === 1 ? "1 Eintrag wird" : `${probleme.length} Einträge werden`} übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
+      const ok = nurAbschliessen || await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length === 1 ? "1 Eintrag wird" : `${probleme.length} Einträge werden`} übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
       S.zurueckFrage = false;
       if (!ok) return;
       if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
@@ -1973,10 +1975,10 @@ async function ladeProtokolle() {
       const erg = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig?echt=true`, { method: "POST" })
         .finally(() => { S.zurueckLaeuft = null; });
       const teils = erg.fehlgeschlagen || erg.verloren;
-      toast(!erg.anzahl ? "Nichts zurückgeholt" : teils ? "Nur teilweise rückgängig gemacht" : "Rückgängig gemacht", !!teils);
+      toast(!erg.anzahl && !(erg.schon_zurueck && !teils) ? "Nichts zurückgeholt" : teils ? "Nur teilweise rückgängig gemacht" : "Rückgängig gemacht", !!teils);
       if (erg.fehlgeschlagen) {
         // z. B. Datei in einem anderen Programm offen oder Laufwerk abgezogen: der Lauf bleibt offen
-        const fehler = (erg.probleme || []).filter((t) => t.startsWith("Fehler "));
+        const fehler = (erg.probleme || []).filter((t) => /^Fehler[ :]/.test(t));
         mitteilung("Nicht alles ließ sich zurücklegen",
           `${erg.fehlgeschlagen.toLocaleString("de")} ${erg.fehlgeschlagen === 1 ? "Schritt ist" : "Schritte sind"} gescheitert:<br>`
           + fehler.slice(0, 10).map(esc).join("<br>")
