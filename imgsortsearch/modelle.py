@@ -170,6 +170,16 @@ def voruebergehend(ex: BaseException) -> bool:
     return isinstance(ex, (PermissionError, MemoryError)) or (isinstance(ex, OSError) and ex.errno is not None)
 
 
+def _ganz_lesbar(pfad: Path) -> bool:
+    try:
+        with open(pfad, "rb") as f:
+            while f.read(1 << 20):
+                pass
+        return True
+    except OSError:
+        return False
+
+
 def richtig_drehen(img: Image.Image) -> Image.Image:
     """Nach der EXIF-Angabe drehen. Unlesbare EXIF-Daten (kommen bei PNG und WebP vor) machen das Bild selbst
     nicht kaputt: dann bleibt es, wie es ist."""
@@ -240,7 +250,9 @@ def bild_laden(pfad: Path, max_kante: int | None = None) -> Image.Image:
                     img.draft("RGB", (max(1, int(w * f)), max(1, int(h * f))))
             img.load()
         except Exception as ex:
-            if voruebergehend(ex):
+            # EINVAL: in einer beschädigten Datei zeigt eine Angabe an eine unmögliche Stelle, oder das Laufwerk (OneDrive)
+            # will gerade nicht. Lässt sich die Datei ganz lesen, ist sie beschädigt: sonst versuchte es jeder Lauf erneut
+            if voruebergehend(ex) and not (getattr(ex, "errno", None) == errno.EINVAL and _ganz_lesbar(pfad)):
                 # Datei gerade gesperrt, Laufwerk hakt oder Arbeitsspeicher voll: das Bild ist nicht kaputt. Nicht
                 # auf das winzige eingebettete Vorschaubild ausweichen, der Aufrufer versucht es später noch einmal
                 raise
@@ -654,12 +666,19 @@ class ClipModell(_GeraetMitRueckfall):
     def vorbereiten(self, bild: Image.Image):
         """Bild auf 224x224 bringen und normieren (Prozessor). Läuft beim Indexlauf schon in den Lade-Threads,
         damit die Grafikkarte nicht darauf warten muss."""
+        kurz, lang = sorted(bild.size)
+        if lang > 20 * kurz:
+            # Trennlinie, 2000x1 Pixel: erst auf 448000x224 vergrößert (400 MB), dann blieb davon nur die Mitte. Gleich
+            # nur die Mitte nehmen
+            b, h = (min(s, 4 * kurz) for s in bild.size)
+            x, y = (bild.width - b) // 2, (bild.height - h) // 2
+            bild = bild.crop((x, y, x + b, y + h))
         return self.preprocess(bild)
 
     def _bilder(self, bilder):
         torch = self.torch
         with torch.no_grad():
-            x = torch.stack([b if isinstance(b, torch.Tensor) else self.preprocess(b) for b in bilder]).to(self.geraet)
+            x = torch.stack([b if isinstance(b, torch.Tensor) else self.vorbereiten(b) for b in bilder]).to(self.geraet)
             f = self.model.encode_image(x).float()
             f = f / f.norm(dim=-1, keepdim=True)
         return f.cpu().numpy()
@@ -725,6 +744,7 @@ def gesichtsmodelle_laden() -> tuple[Path, Path]:
     if all(z.exists() and z.stat().st_size > 0 for z in ziele):
         return ziele[0], ziele[1]
     import zipfile
+    import zlib
     zip_pfad = lade_datei(BUFFALO, ordner / "buffalo_l.zip")
     try:
         with zipfile.ZipFile(zip_pfad) as zf:
@@ -734,7 +754,7 @@ def gesichtsmodelle_laden() -> tuple[Path, Path]:
                 with zf.open(eintrag) as quelle, open(tmp, "wb") as f:
                     shutil.copyfileobj(quelle, f)
                 _fertig(tmp, ziel)
-    except (zipfile.BadZipFile, StopIteration) as e:
+    except (zipfile.BadZipFile, StopIteration, zlib.error, EOFError) as e:  # zlib: Lücken mitten in den Daten
         zip_pfad.unlink(missing_ok=True)  # beim nächsten Start neu laden
         raise RuntimeError(f"Gesichtsmodell-Archiv unbrauchbar: {e}")
     zip_pfad.unlink(missing_ok=True)
@@ -1091,6 +1111,8 @@ class GesichtsModell:
 
 LANG_AB = 2.5           # Höhe zu Breite, ab der ein Bild in Abschnitten gelesen wird
 LANG_MAX_PIXEL = 80_000_000
+OCR_MIN_KANTE = 8       # Pixel; auf schmaleren Bildern (Trennlinien) ist keine Schrift lesbar
+OCR_HOCH_AB = 4         # Höhe zu Breite, ab der RapidOCR einen Rand an den Seiten bekommt
 
 
 def ist_lang(breite: int | None, hoehe: int | None) -> bool:
@@ -1169,6 +1191,9 @@ class OCR:
         raise RuntimeError(f"keine Windows-Texterkennung für '{sprache}' installiert ({letzter})")
 
     def lesen(self, img: Image.Image) -> str:
+        kurz, lang = sorted(img.size)
+        if kurz < OCR_MIN_KANTE or lang > 100 * kurz:
+            return ""
         if self.backend == "windows":
             try:
                 erg = self._winocr.recognize_pil_sync(img.convert("RGB"), self.sprache)
@@ -1191,7 +1216,14 @@ class OCR:
         return " ".join(t for t in (self.lesen(teil) for teil in abschnitte(img)) if t)
 
     def _rapid_lesen(self, img: Image.Image) -> str:
-        res, _ = self._rapid(np.asarray(img.convert("RGB")))
+        img = img.convert("RGB")
+        if img.height > OCR_HOCH_AB * img.width:
+            # RapidOCR vergrößert die kurze Seite auf 736 Pixel: aus 20x2000 wurden 736x73600, das brauchte viele GB
+            # Arbeitsspeicher und konnte das Programm beenden. (Breite Bilder ergänzt es selbst.)
+            breit = Image.new("RGB", (img.height // OCR_HOCH_AB, img.height), img.getpixel((0, 0)))
+            breit.paste(img, ((breit.width - img.width) // 2, 0))
+            img = breit
+        res, _ = self._rapid(np.asarray(img))
         return " ".join(r[1] for r in (res or []))
 
 

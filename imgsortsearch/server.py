@@ -27,7 +27,8 @@ from .datenbank import SCHADEN_TEXT, ist_beschaedigt
 from .drossel import Drossel
 from .einstellungen import Einstellungen, daten_ordner
 from .indexer import HAENGT, Indexer, Modelle, alle_neu_einordnen, bilder_entfernen, bilder_im_ordner, lade_themen, \
-    SATZZEICHEN, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, vorschau_pfad
+    SATZZEICHEN, bekannte_themen, jpeg_speichern, quarantaene_ordner, text_suche_bedingung, vorschau_erzeugen, \
+    vorschau_pfad, vorschau_stand
 from .sicherung import WIEDERHERGESTELLT, index_oeffnen
 from .klassifizierung import UNKLAR, haupt_kategorien, zusatz_kategorien
 
@@ -188,7 +189,14 @@ class Zustand:
 
     def _personen_zuordnen(self):
         self.indexer.status["meldung"] = "Gesichter werden Personen zugeordnet ..."
-        personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
+        erg = personen.neu_gruppieren(self.db, self.e.werte, nur_wenn_geaendert=True)
+        # Eingeordnet wurde vor dem Gruppieren: eine Regel "beschreibung_enthaelt: Anna" kannte die neuen Bilder von
+        # Anna da noch nicht und griff erst beim nächsten Indexlauf
+        if erg.get("geaendert") and self.regeln_mit("beschreibung_enthaelt"):
+            alle_neu_einordnen(self.db, self.e, self.m)
+
+    def regeln_mit(self, *bedingungen: str) -> bool:
+        return any(b in r for r in self.e.get("regeln") or [] for b in bedingungen)
 
 
 def _pfad_eingabe(text) -> str:
@@ -267,7 +275,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         zahlen = z.db.zahlen(zusatz_kategorien(z.e.werte), drosseln=index["laeuft"])
         return {"hinweis": z.hinweis(), "index": index, "kategorien": zahlen["kategorien"], "gesamt": zahlen["gesamt"],
                 "offen": zahlen["offen"], "modell_fehler": z.m.fehler, "geraete": z.m.geraete(), "exiftool": shutil.which("exiftool") is not None,
-                "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
+                "vorschau_stand": str(vorschau_stand), "einordnungen": z.einordnungen, "sicherungen": z.sicherung.zaehler,
                 "neu_einlesen": bool(z.db.meta("wiederhergestellt")),
                 "sortieren": z.sortier_status, "ausfuehrlich": z.ausfuehrlich_info(zahlen),
                 "quellen_fehlen": [q for q in z.e["quellen"] if not os.path.isdir(q)]}
@@ -816,10 +824,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             log.exception("Metadaten nach dem Bearbeiten nicht lesbar: %s", p)
             return
         with z.db.verbindung() as v:
-            _pruefstand_mitfuehren(v, bild_id, st)
+            r = v.execute("SELECT groesse, mtime FROM bilder WHERE id=?", (bild_id,)).fetchone()
+            groesse, mtime = st.st_size, st.st_mtime
+            if r and _von_aussen_geaendert(r, st, True):  # das Bild selbst muss noch neu analysiert werden
+                groesse, mtime = r["groesse"], r["mtime"]
+            else:
+                _pruefstand_mitfuehren(v, bild_id, st)
             v.execute("UPDATE bilder SET groesse=?, mtime=?, datum=?, datum_quelle=?, hersteller=?, modell=?, kamera=?, "
                       "gps_lat=?, gps_lon=?, schlagwoerter=? WHERE id=?",
-                      (st.st_size, st.st_mtime, info.datum.isoformat(sep=" ") if info.datum else None,
+                      (groesse, mtime, info.datum.isoformat(sep=" ") if info.datum else None,
                        info.datum_quelle, info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                        ", ".join(info.schlagwoerter), bild_id))
             _pruefsumme_vergessen(v, [bild_id])
@@ -1045,6 +1058,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/karte/punkte")
     def karte_punkte(kategorie: str = "", jahr: str = "", kamera: str = "", person: int = 0, thema: str = ""):
         """Alle Bilder mit GPS-Daten, kompakt: [id, Breite, Länge, Ortsnummer] und die Liste der Ortsnamen."""
+        stand = str(vorschau_stand)
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema)
         namen: dict[str, int] = {}
         # schmaler Index (ix_bilder_karte) statt ganzer Zeilen; Antwort direkt als JSON (bei 100.000+ Punkten
@@ -1058,7 +1072,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         else:
             punkte = []
         ohne = z.db.eins(f"SELECT COUNT(*) n FROM bilder WHERE {wo} AND (gps_lat IS NULL OR gps_lon IS NULL)", par)["n"]
-        return JSONResponse({"punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
+        return JSONResponse({"vorschau_stand": stand, "punkte": punkte, "orte": list(namen), "ohne_gps": ohne})
 
     @app.get("/api/karte/info")
     def karte_info():
@@ -1112,6 +1126,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     @app.get("/api/themen")
     def themen_uebersicht():
         themen = lade_themen(z.db, z.e, z.m, laden=False)
+        offen = set()
+        if themen is None and z.e["themen"]:
+            # Neues Thema, und das Bildmodell lädt noch oder fehlt: nur dieses ist offen. Sonst stand bei allen „0 Bilder“
+            themen = bekannte_themen(z.db, z.e, z.m)
+            offen = {t["name"] for t in z.e["themen"]} - {t["name"] for t in (themen.themen if themen else [])}
         ids, mat = z.db.clip_matrix(halb=True)
         zaehler, beispiele = {}, {}
         # nach einem Wechsel des Bildmodells passen die alten Bildvektoren bis zum nächsten Indexlauf nicht
@@ -1122,9 +1141,10 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 themen_cache["wert"] = _themen_zaehlen(themen, ids, mat)
                 themen_cache["schluessel"] = schluessel
             zaehler, beispiele = themen_cache["wert"]
-        return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []))
+        return {"themen": [dict(t, anzahl=zaehler.get(t["name"], 0), beispiele=beispiele.get(t["name"], []),
+                                offen=bool(len(ids)) and t["name"] in offen)
                            for t in z.e["themen"]],
-                "kategorien": z.e["kategorien"]}
+                "kategorien": z.e["kategorien"], "vorschau_stand": str(vorschau_stand)}
 
     # ------------------------------------------------------------ Personen
 
@@ -1138,9 +1158,25 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             "AND g.modell IS NOT ? LIMIT 1", (modelle.GESICHT_KENNUNG,)) is not None
         return {"personen": personen.personen_liste(z.db), "gesichter_offen": offen, "modellwechsel": bool(wechsel)}
 
+    regeln_wartet = threading.Event()
+
+    def _regeln_anwenden(*bedingungen: str):
+        """Personen oder Gesichtszahlen haben sich geändert: Regeln, die davon abhängen (Name im Suchtext, "mit/ohne
+        Gesichter"), gleich neu anwenden. Ein laufender Indexlauf ordnet am Ende selbst neu ein."""
+        def lauf():
+            with z.db.einordnen_lock:
+                regeln_wartet.clear()  # ab hier Geändertes braucht einen weiteren Durchgang
+                z.neu_einordnen()
+        if z.regeln_mit(*bedingungen) and not z.indexer.status["laeuft"] and not regeln_wartet.is_set():
+            regeln_wartet.set()  # viele Korrekturen nacheinander: nicht für jede alle Bilder durchgehen
+            threading.Thread(target=lauf, daemon=True).start()
+
     @app.post("/api/personen/neu-gruppieren")
     def personen_gruppieren():
-        return personen.neu_gruppieren(z.db, z.e.werte)
+        erg = personen.neu_gruppieren(z.db, z.e.werte)
+        if erg.get("geaendert"):
+            _regeln_anwenden("beschreibung_enthaelt")
+        return erg
 
     def personen_pruefen(*ids) -> None:
         """Gibt es diese Personen noch? Nach einem Neugruppieren (läuft nach jedem Indexlauf von selbst)
@@ -1161,7 +1197,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def person_benennen(person_id: int, daten: dict = Body(...)):
         with z.db.schreib_lock:
             personen_pruefen(person_id)
-            return {"id": personen.umbenennen(z.db, person_id, daten.get("name", ""))}
+            pid = personen.umbenennen(z.db, person_id, daten.get("name", ""))
+        _regeln_anwenden("beschreibung_enthaelt")
+        return {"id": pid}
 
     vorschlag_cache: dict = {}
 
@@ -1180,6 +1218,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             personen_pruefen(daten["ziel"], *daten.get("ja", []), *daten.get("nein", []))
             ziel = personen.vorschlag_anwenden(z.db, int(daten["ziel"]), [int(i) for i in daten.get("ja", [])],
                                                [int(i) for i in daten.get("nein", [])])
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ziel": ziel}
 
     @app.post("/api/personen/verschieden")
@@ -1194,6 +1233,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         with z.db.schreib_lock:
             personen_pruefen(daten["ziel"], *daten["quellen"])
             ziel = personen.zusammenfuehren(z.db, int(daten["ziel"]), [int(i) for i in daten["quellen"]])
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ok": True, "ziel": ziel}
 
     @app.get("/api/personen/{person_id}/gesichter")
@@ -1233,18 +1273,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
                                              "neu laden und es noch einmal versuchen.")
             personen.nicht_diese_person(z.db, ids)
+        _regeln_anwenden("beschreibung_enthaelt")
         return {"ok": True}
-
-    def _regeln_mit_gesichtern_anwenden():
-        """Die Gesichtszahl eines Bildes hat sich geändert: Regeln "mit/ohne Gesichter" gleich neu anwenden."""
-        if any("mit_gesichtern" in r for r in z.e.get("regeln") or []) and not z.indexer.status["laeuft"]:
-            threading.Thread(target=z.neu_einordnen, daemon=True).start()
 
     @app.post("/api/gesichter/kein-gesicht")
     def gesichter_ignorieren(daten: dict = Body(...)):
         with z.db.schreib_lock:
             personen.kein_gesicht(z.db, _gesicht_ids(daten))
-        _regeln_mit_gesichtern_anwenden()
+        _regeln_anwenden("mit_gesichtern", "beschreibung_enthaelt")
         return {"ok": True}
 
     @app.post("/api/gesichter/zuweisen")
@@ -1254,7 +1290,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 personen_pruefen(daten["person"])
             pid = personen.zuweisen(z.db, _gesicht_ids(daten), int(daten.get("person") or 0) or None,
                                     daten.get("name", ""))
-        _regeln_mit_gesichtern_anwenden()
+        _regeln_anwenden("mit_gesichtern", "beschreibung_enthaelt")
         return {"person": pid}
 
     @app.post("/api/gesicht/{gesicht_id}/entfernen")
@@ -1462,6 +1498,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     _dubletten_umziehen()
                 except Exception:
                     log.exception("Dubletten-Ergebnis nicht an die neuen Pfade angepasst")
+                z.sicherung.bei_bedarf(z.db, sofort=True)  # neue Pfade verschobener Bilder
                 st["laeuft"] = False
                 # ein Modell für ausführliche Beschreibungen kam während des Sortierens: jetzt loslegen
                 try:
@@ -1496,6 +1533,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         geaendert, veraltet, neuer_inhalt = [], [], []
         if not aenderungen:
             return
+        beschrieben = {pfad for _id, alt, pfad in aenderungen if pfad == alt}  # Metadaten geschrieben oder zurückgesetzt
         with z.db.verbindung() as v:
             for _bild_id, alt, pfad in aenderungen:
                 if pfad == alt:  # vor stat(): beim Rückgängig ist die Datei hier oft schon weitergewandert
@@ -1506,7 +1544,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     st = Path(pfad).stat()
                 except OSError:  # Datei inzwischen weg: der nächste Indexlauf räumt auf
                     continue
-                r = v.execute("SELECT id FROM bilder WHERE pfad=?", (alt,)).fetchone()
+                r = v.execute("SELECT id, groesse, mtime FROM bilder WHERE pfad=?", (alt,)).fetchone()
                 if not r:  # nicht (mehr) im Index: der nächste Indexlauf nimmt die Datei auf
                     continue
                 if pfad != alt:
@@ -1519,12 +1557,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                         veraltet.append(alt_eintrag[0])
                         v.execute("UPDATE bilder SET pfad=? WHERE id=?",
                                   (f"{pfad}\0veraltet{alt_eintrag[0]}", alt_eintrag[0]))
-                if pfad == alt:
+                if _von_aussen_geaendert(r, st, bool(beschrieben & {alt, pfad})):
+                    # Größe und Zeit bleiben die alten: daran erkennt der nächste Indexlauf die Änderung
+                    v.execute("UPDATE OR IGNORE bilder SET pfad=? WHERE id=?", (pfad, r[0]))
+                else:
+                    # Größe mitführen (eingebettete Tags ändern sie), sonst gilt das Bild als geändert
+                    # und wird beim nächsten Lauf komplett neu analysiert
                     _pruefstand_mitfuehren(v, r[0], st)
-                # Größe mitführen (eingebettete Tags ändern sie), sonst gilt das Bild als geändert
-                # und wird beim nächsten Lauf komplett neu analysiert
-                v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
-                          (pfad, st.st_mtime, st.st_size, r[0]))
+                    v.execute("UPDATE OR IGNORE bilder SET pfad=?, mtime=?, groesse=? WHERE id=?",
+                              (pfad, st.st_mtime, st.st_size, r[0]))
                 geaendert.append(r[0])
                 if pfad != alt:
                     z.pfad_umzug.append((r[0], alt, pfad))
@@ -1532,6 +1573,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if veraltet:
             bilder_entfernen(z.db, veraltet)
         z.db.suchtext_aktualisieren_viele(geaendert)  # neuer Dateiname soll gefunden werden
+
+    def _von_aussen_geaendert(zeile, st: os.stat_result, beschrieben: bool) -> bool:
+        """Wurde die Datei seit dem letzten Indexlauf in einem anderen Programm bearbeitet (z. B. zugeschnitten)? Beim
+        Verschieben, Taggen und Rückgängig bleibt die Änderungszeit gleich (exiftool -P; FAT rundet auf 2 Sekunden),
+        die Größe ändert sich nur, wenn wir Metadaten geschrieben haben (``beschrieben``). Übernähme der Index den
+        neuen Stand trotzdem, bemerkte kein Indexlauf die Bearbeitung: Vorschau, Gesichter und Suche blieben alt."""
+        return (abs(st.st_mtime - (zeile["mtime"] or 0)) > 2
+                or not beschrieben and zeile["groesse"] is not None and st.st_size != zeile["groesse"])
 
     def _pruefstand_mitfuehren(v, bild_id: int, st: os.stat_result) -> None:
         """Nur Metadaten geändert, die Bilddaten nicht: das Ergebnis der Dateiprüfung gilt weiter. Sonst meldete sie
@@ -1571,6 +1620,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     n = z.db.zuruecksetzen()
                 for ordner in ("vorschau", "gesichter"):
                     shutil.rmtree(daten_ordner() / ordner, ignore_errors=True)
+                vorschau_stand.weiter()
                 z.dubletten_ergebnis = None
                 z.dubletten_geladen = True
                 dubletten_merken()
@@ -1687,11 +1737,15 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             if not erg.get("fehlgeschlagen") and (erg["anzahl"] or erg["schon_zurueck"]):
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
-                sortieren.merker_loeschen(Path(r["datei"]))
-                try:
-                    ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                # Erst sichern, dann die Merker löschen: ging der Index vor der nächsten Sicherung kaputt, stand der Lauf
+                # danach wieder als offen da und ließ sich nie mehr abschließen, und die Kategorien und Personen
+                # zurückgeholter Bilder waren weg
+                if z.sicherung.bei_bedarf(z.db, sofort=True):
+                    sortieren.merker_loeschen(Path(r["datei"]))
+                    try:
+                        ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
         erg.pop("pfad_aenderungen")
         erg.pop("geloescht")
         return erg
@@ -1745,12 +1799,41 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if geaendert:
             dubletten_merken()
 
+    def _dubletten_abgleichen():
+        """Ein Indexlauf hat gelöschte Bilder ausgetragen oder verschobene umgetragen: im Ergebnis nachführen. Sonst
+        blieben ihre Gruppen bis zum Neustart stehen, und das Bereinigen scheiterte jedes Mal wieder daran."""
+        if (not z.dubletten_ergebnis or z.dubletten.status["laeuft"] or z.indexer.status["laeuft"]
+                or z.sortier_status["laeuft"] or z.aussortieren_lock.locked()):
+            return
+        erg = z.dubletten_ergebnis
+        if not any(dubletten.seit_dem_index_anders(z.db, erg)):
+            return
+        if not z.aussortieren_lock.acquire(blocking=False):  # nur zum Ändern sperren, das Bereinigen gäbe sonst 409
+            return
+        try:
+            if z.dubletten_ergebnis is not erg or z.sortier_status["laeuft"]:
+                return
+            weg, umzug = dubletten.seit_dem_index_anders(z.db, erg)
+            for g in erg["gruppen"]:
+                for b in g["bilder"]:
+                    if b["id"] in umzug:
+                        p = Path(umzug[b["id"]])
+                        b.update(pfad=str(p), name=p.name, ordner=str(p.parent))
+            if weg:
+                _dubletten_ohne(weg)
+            else:
+                dubletten_merken()
+        finally:
+            z.aussortieren_lock.release()
+
     @app.get("/api/dubletten")
     def dubletten_lesen(gruppen: bool = False):
         """Ohne ``gruppen`` nur Status und Zahlen (schnell, auch beim Abfragen während der Suche).
         Mit ``gruppen=true`` das ganze Ergebnis; ein gespeichertes wird dabei erst geladen und geprüft."""
         if gruppen:
             dubletten_auffrischen()
+        _dubletten_abgleichen()
+        if gruppen:
             ergebnis = z.dubletten_ergebnis
         elif z.dubletten_ergebnis is not None or z.dubletten_geladen:
             ergebnis = dubletten.zusammenfassung(z.dubletten_ergebnis)
@@ -1758,6 +1841,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             ergebnis = dubletten.gespeicherte_zusammenfassung(z.dubletten_datei)
         d = z.e.get("dubletten") or {}
         return {"status": z.dubletten.status, "ergebnis": ergebnis, "mit_gruppen": gruppen,
+                "vorschau_stand": str(vorschau_stand),
                 "arbeitet": (z.dateien_lauf_stand or {}).get("text"),
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
@@ -2117,7 +2201,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 if x["pfad"] in schon:
                     x["gerettet"] = schon[x["pfad"]]
         return {"status": z.pruefung.status, "arbeitet": arbeitet, "ueberblick": None if laeuft else dateipruefung.ueberblick(z.db),
-                "dateien": dateien,
+                "dateien": dateien, "vorschau_stand": str(vorschau_stand),
                 "ziel": d.get("ziel", "quarantaene"), "quarantaene": str(quarantaene_ordner(z.e)),
                 "papierkorb": papierkorb.verfuegbar()}
 

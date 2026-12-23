@@ -713,6 +713,28 @@ def ergebnis_laden(datei: Path, db: Datenbank) -> dict | None:
     return erg
 
 
+def seit_dem_index_anders(db: Datenbank, erg: dict) -> tuple[set[int], dict[int, str]]:
+    """Was ein Indexlauf seit der Suche geändert hat: Bilder, die nicht mehr im Index stehen (im Explorer gelöscht,
+    Ordner entfernt), und neue Pfade (im Explorer verschoben). Die Nummer eines gelöschten Bildes vergibt SQLite neu:
+    nur bei gleicher Größe, gleichen Maßen und gleichem Datum ist es noch dasselbe Bild."""
+    bilder = {b["id"]: b for g in erg.get("gruppen") or [] for b in g["bilder"]}
+    ids, weg, umzug = list(bilder), set(), {}
+    for a in range(0, len(ids), 900):
+        teil = ids[a:a + 900]
+        zeilen = {r["id"]: r for r in db.abfrage(
+            f"SELECT id, pfad, groesse, breite, hoehe, datum FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)}
+        for i in teil:
+            r, b = zeilen.get(i), bilder[i]
+            if r is None:
+                weg.add(i)
+            elif r["pfad"] != b["pfad"]:
+                if (r["groesse"] or 0) == b["groesse"] and all(r[k] == b[k] for k in ("breite", "hoehe", "datum")):
+                    umzug[i] = r["pfad"]
+                else:
+                    weg.add(i)
+    return weg, umzug
+
+
 def pfade_auffrischen(db: Datenbank, erg: dict) -> None:
     """Wurde während der Suche sortiert, stehen im Ergebnis noch alte Pfade: an den Index anpassen (gleiche
     Nummer und Größe). Sonst hieße es beim Bereinigen „Das Bild zum Behalten ist nicht mehr da“."""

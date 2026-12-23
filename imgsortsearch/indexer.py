@@ -135,6 +135,26 @@ class FehlerFolge:
             return ids
 
 
+class VorschauStand:
+    """Ändert sich, sobald ein schon vorhandenes Vorschaubild ersetzt oder entfernt wird (Datei geändert, Nummer neu
+    vergeben). Die Oberfläche hängt ihn an die Bildadressen, sonst zeigte der Browser bis zum Neuladen das alte Bild."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # mit der Startzeit: nach einem Neustart des Programms darf in einer offenen Seite kein alter Wert wiederkommen
+        self._start, self._nr = f"{time.time_ns() // 1_000_000:x}", 0
+
+    def weiter(self) -> None:
+        with self._lock:
+            self._nr += 1
+
+    def __str__(self) -> str:
+        return f"{self._start}-{self._nr}"
+
+
+vorschau_stand = VorschauStand()
+
+
 def vorschau_pfad(bild_id: int) -> Path:
     p = daten_ordner() / "vorschau" / f"{bild_id // 1000:03d}" / f"{bild_id}.jpg"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +173,7 @@ def caches_entfernen(bild_ids=(), gesicht_ids=()) -> None:
             p.unlink(missing_ok=True)
         except OSError:
             pass
+    vorschau_stand.weiter()
 
 
 def _unter(pfad: str, ordner: list[str]) -> bool:
@@ -217,7 +238,10 @@ def vorschau_erzeugen(bild_id: int, img) -> Path:
     p = vorschau_pfad(bild_id)
     klein = img.copy()
     klein.thumbnail((VORSCHAU_KANTE, VORSCHAU_KANTE))
+    ersetzt = p.exists()
     jpeg_speichern(p, klein, quality=82)
+    if ersetzt:
+        vorschau_stand.weiter()
     return p
 
 
@@ -346,6 +370,13 @@ def lade_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle, laden: bool 
     return Themen(themen, vek) if vek is not None else None
 
 
+def bekannte_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> Themen | None:
+    """Nur die Themen, deren Vektoren schon im Zwischenspeicher liegen, ohne das Bildmodell zu laden."""
+    bekannt = [(t, v) for t in e["themen"]
+               if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
+    return Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt])) if bekannt else None
+
+
 def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None = None) -> int:
     """Wendet Themen, Arbeitszeit und Regeln auf alle Bilder an (ohne neue Analyse).
     ``nur``: nur diese Bilder (z. B. nachdem ihr Datum im Metadaten-Editor geändert wurde).
@@ -370,11 +401,9 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
         if themen is None:
             # Bildmodell lässt sich gerade nicht laden: mit den schon bekannten Themen einordnen. Sonst verlor wegen
             # eines einzigen neuen Themas jedes Bild die Kategorie, die es aus dem Bildinhalt hatte
-            bekannt = [(t, v) for t in e["themen"]
-                       if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
-            if bekannt:
+            themen = bekannte_themen(db, e, modelle_)
+            if themen is not None:
                 log.warning("Bildmodell nicht verfügbar, neue Themen zählen beim Einordnen noch nicht")
-                themen = Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt]))
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None
@@ -634,6 +663,9 @@ class Indexer:
 
         # Nach einem Schaden aus der Sicherung (nur Pfad, Kategorie, Personen): Metadaten in jedem Fall lesen
         einlesen = {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE fehler=?", (WIEDERHERGESTELLT,))}
+        # Früher übernommene Daten in ferner Zukunft (verstellte Kamerauhr): noch einmal lesen, danach gibt es sie nicht mehr
+        einlesen |= {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE datum>=?",
+                                                      (str(metadata.spaetestes_jahr() + 1),))}
 
         bekannt = self._schreibweise_angleichen(bekannt, gefunden)
 
@@ -1350,7 +1382,10 @@ class Indexer:
                     continue
                 textlastig = r["textlastig"] or 0
             pfad = Path(z["pfad"])
-            lohnt = (e["ocr"]["modus"] == "alle" or textlastig >= 0.5
+            modus = e["ocr"]["modus"]
+            if modus == "aus":  # gerade ausgeschaltet: offen lassen, sonst galt das Bild auch nach dem Einschalten als gelesen
+                continue
+            lohnt = (modus == "alle" or textlastig >= 0.5
                      or pfad.suffix.lower() in TEXT_ENDUNGEN or any(w in pfad.name.lower() for w in ("screenshot", "bildschirmfoto")))
             if lohnt:
                 try:
@@ -1365,7 +1400,9 @@ class Indexer:
                     continue
                 self._als_erledigt("schritt_ocr", folge.erfolg())
             with self.db.verbindung() as v:
-                v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
+                # Inzwischen auf "alle" umgestellt: das Bild wurde nur übersprungen und soll noch gelesen werden
+                if lohnt or e["ocr"]["modus"] == modus:
+                    v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
 
     def _text_lesen(self, ocr, pfad: Path, img) -> str:
         if img.height > modelle.LANG_AB * img.width and hasattr(ocr, "lesen_lang"):

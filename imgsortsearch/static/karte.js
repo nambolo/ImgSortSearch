@@ -44,13 +44,9 @@ function zoomKnoepfe(karte) {
   L.control.zoom({ zoomInTitle: "Vergrößern", zoomOutTitle: "Verkleinern" }).addTo(karte);
 }
 
-// Nach einem Indexlauf oder dem Bearbeiten von Metadaten (Foto gedreht) neue Adressen: sonst zeigte der Browser bis zum
-// Neuladen der Seite weiter das alte Bild
-function vorschauAdresse(id) { return `/api/vorschau/${id}?v=${S.bilderNr}`; }
-
 function fotoIcon(id) {
   return L.divIcon({ className: "", iconSize: [38, 38], iconAnchor: [19, 19],
-    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(${vorschauAdresse(id)})"></div>` });
+    html: `<div class="foto-punkt" style="width:38px;height:38px;background-image:url(${vorschauUrl(id)})"></div>` });
 }
 
 function gruppenIcon(gruppe) {
@@ -58,7 +54,7 @@ function gruppenIcon(gruppe) {
   const groesse = n < 10 ? 46 : n < 100 ? 54 : 62;
   const erstes = gruppe.getAllChildMarkers()[0];
   return L.divIcon({ className: "", iconSize: [groesse, groesse], iconAnchor: [groesse / 2, groesse / 2],
-    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(${vorschauAdresse(erstes.bildId)})"><b>${n.toLocaleString("de")}</b></div>` });
+    html: `<div class="foto-gruppe" style="width:${groesse}px;height:${groesse}px;background-image:url(${vorschauUrl(erstes.bildId)})"><b>${n.toLocaleString("de")}</b></div>` });
 }
 
 function karteAnlegen() {
@@ -220,6 +216,7 @@ async function ladePunkte(anpassen) {
   }
   if (nr !== K.ladeNr) return false;
   K.filter = filter;
+  vorschauStandSetzen(r.vorschau_stand);
   K.einpassen = false;
   K.gruppeNr = nr;  // was von den vorigen Fotos noch in die Gruppe sollte, entfällt
   K.punkte = r.punkte;
@@ -252,12 +249,12 @@ async function ladePunkte(anpassen) {
 // Inzwischen aussortierte Fotos aus der offenen Leiste nehmen (und neue im gewählten Rechteck zeigen)
 function gezeigteAuffrischen() {
   if (!K.gezeigt) return;
-  const { ids, grenzen, bilderNr } = K.gezeigt;
+  const { ids, grenzen } = K.gezeigt;
   const da = grenzen ? [...K.marker.values()].filter((m) => imRechteck(grenzen, m))
     : ids.map((i) => K.marker.get(i)).filter(Boolean);
   if (!da.length) { fotosSchliessen(); return; }
   const alt = new Set(ids);
-  if (bilderNr !== S.bilderNr || da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
+  if (da.length !== ids.length || da.some((m) => !alt.has(m.bildId))) {
     const g = $("#k-fotos-gitter"), stand = g.scrollTop;
     zeigeFotos(da, grenzen);
     g.scrollTop = stand;
@@ -354,12 +351,12 @@ function zeigeFotos(marker, grenzen) {
   if (!marker.length) { $("#k-fotos").hidden = true; return; }
   // Gruppe oder Foto angeklickt: ein vorher aufgezogenes Rechteck gehört nicht zu diesen Fotos
   if (!grenzen && K.rechteck) { K.rechteck.remove(); K.rechteck = null; }
-  K.gezeigt = { bilderNr: S.bilderNr, ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
+  K.gezeigt = { ids: marker.map((m) => m.bildId), grenzen: grenzen || null, ort: ortsText(marker) };
   $("#k-fotos-titel").textContent = `${marker.length.toLocaleString("de")} ${marker.length === 1 ? "Foto" : "Fotos"}`;
   $("#k-fotos-ort").textContent = K.gezeigt.ort.text || "Ort unbekannt";
   const max = 300;
   $("#k-fotos-gitter").innerHTML = marker.slice(0, max).map((m) =>
-    `<img loading="lazy" tabindex="0" role="button" src="${vorschauAdresse(m.bildId)}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
+    `<img loading="lazy" tabindex="0" role="button" src="${vorschauUrl(m.bildId)}" data-id="${m.bildId}" title="${esc(K.orte[m.ort] || "")}" alt="">`).join("")
     + (marker.length > max ? `<div class="hinweis">… und ${(marker.length - max).toLocaleString("de")} weitere. „In der Suche zeigen“ zeigt alle.</div>` : "");
   $("#k-fotos").hidden = false;
   $("#k-fotos-gitter").scrollTop = 0;  // sonst begänne die nächste Gruppe dort, wohin die vorige gescrollt war
@@ -368,7 +365,7 @@ function zeigeFotos(marker, grenzen) {
 $("#k-fotos-gitter").addEventListener("click", (e) => {
   const img = e.target.closest("img[data-id]");
   if (!img) return;
-  vollbildZeigen(`/api/ansicht/${img.dataset.id}?kante=3000&v=${S.bilderNr}`);
+  vollbildZeigen(ansichtUrl(img.dataset.id, 3000));
 });
 $("#k-fotos-gitter").addEventListener("keydown", (e) => {  // mit der Tabulatortaste erreicht: Eingabetaste wie Klick
   if (e.key === "Enter" && e.target.matches("img[data-id]")) { e.preventDefault(); e.target.click(); }
