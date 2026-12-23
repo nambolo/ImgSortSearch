@@ -144,6 +144,13 @@ _EXIF_TEILDATUM = re.compile(r"\s*(\d{4})(?:[:\-/.](\d{2}))?[:\-/. ]*$")
 # Kameras ohne gestellte Uhr schreiben den Nullpunkt ihrer Zeitrechnung (mit Zeitzone auch den Tag davor)
 _NULLDATEN = {(1900, 1, 1), (1903, 12, 31), (1904, 1, 1), (1969, 12, 31), (1970, 1, 1), (1979, 12, 31)}
 FRUEHESTES_JAHR = 1839  # erstes Foto
+
+
+def spaetestes_jahr() -> int:
+    """Verstellte Kamerauhr (2099): galt bisher, das Bild stand für immer ganz oben und bekam einen Ordner 2099."""
+    return datetime.now().year + 1
+
+
 _NAME_MUSTER = [re.compile(m, re.IGNORECASE) for m in (
     # IMG_20230514_123456, PXL_20230514_123456789, 20230514_123456
     r"(?<!\d)(?P<j>20\d{2}|19\d{2})(?P<m>\d{2})(?P<t>\d{2})[_\-T ]?(?P<h>\d{2})(?P<min>\d{2})(?P<s>\d{2})",
@@ -182,10 +189,10 @@ def _exif_datum(wert) -> tuple[datetime | None, str]:
     else:
         jahr, monat, tag = (int(g) for g in m.groups()[:3])
         zeit = tuple(int(g or 0) for g in m.groups()[3:])
-    if not FRUEHESTES_JAHR <= jahr:
+    if not FRUEHESTES_JAHR <= jahr <= spaetestes_jahr():
         return None, ""
     if not monat or not tag:  # auch "1965:00:00 00:00:00"
-        if jahr > datetime.now().year + 1 or monat > 12:
+        if monat > 12:
             return None, ""
         return datetime(jahr, monat or 1, 1), "monat" if monat else "jahr"
     try:
@@ -257,7 +264,7 @@ def _aus_zeitstempel(sekunden: float) -> datetime | None:
     except (OSError, OverflowError, ValueError):
         return None
     # 1.1.1980: Nullpunkt von USB-Sticks, Speicherkarten (FAT) und ZIP-Archiven
-    return None if (dt.year, dt.month, dt.day) in _NULLDATEN | {(1980, 1, 1)} else dt
+    return None if (dt.year, dt.month, dt.day) in _NULLDATEN | {(1980, 1, 1)} or dt.year > spaetestes_jahr() else dt
 
 
 # ---------------------------------------------------------------- exiftool
@@ -462,6 +469,11 @@ def _als_liste(wert) -> list[str]:
     return [s.strip() for s in str(wert).split(",") if s.strip()]
 
 
+def _pixel(wert) -> int | None:
+    """In beschädigten Dateien steht als Breite auch Text ("Canon", "8 8 8"): Rechnen mit Breite mal Höhe ging damit schief."""
+    return wert if isinstance(wert, int) and not isinstance(wert, bool) and 0 < wert < 2 ** 31 else None
+
+
 def _aus_exiftool(info: BildInfo, d: dict) -> None:
     # DateCreated: eingescannte Fotos, deren Datum in Lightroom, Photoshop oder Picasa eingetragen wurde. Vor
     # CreateDate, denn dort steht bei ihnen der Tag des Scannens
@@ -475,8 +487,7 @@ def _aus_exiftool(info: BildInfo, d: dict) -> None:
     lat, lon = d.get("GPSLatitude"), d.get("GPSLongitude")
     if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and _gps_gueltig(lat, lon):
         info.gps_lat, info.gps_lon = float(lat), float(lon)
-    info.breite = d.get("ImageWidth")
-    info.hoehe = d.get("ImageHeight")
+    info.breite, info.hoehe = _pixel(d.get("ImageWidth")), _pixel(d.get("ImageHeight"))
     info.schlagwoerter = sorted(set(_als_liste(d.get("Subject")) + _als_liste(d.get("Keywords"))))
 
 
