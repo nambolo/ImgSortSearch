@@ -155,8 +155,10 @@ async function status() {
     }
     S.katZahlen = s.kategorien;
     const kz = $("#kat-zahlen");
-    kz.innerHTML = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
+    const kzHtml = Object.entries(s.kategorien).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
       `<div data-kat="${esc(k)}" title="${esc(k)}"><span><span class="punkt" style="background:${farbe(k)}"></span>${esc(k)}</span><b>${n.toLocaleString("de")}</b></div>`).join("");
+    // nur bei Änderungen neu zeichnen: sonst ging ein Klick verloren, wenn die Abfrage genau dazwischen kam
+    if (kzHtml !== S.katZahlenHtml) { S.katZahlenHtml = kz.innerHTML = kzHtml; }
     // die Zahl daneben gilt für alle Bilder: andere Filter und alten Suchtext weg, sonst passt die Trefferzahl nicht
     $$("div", kz).forEach((d) => d.onclick = () => { alleFilterLeeren(); $("#q").value = ""; $("#f-kategorie").value = d.dataset.kat; zeige("suche"); suchen(); });
     // Antwort von vor dem Start eines Sortierlaufs: hieße fälschlich „fertig“
@@ -270,6 +272,7 @@ async function ladeFilter() {
   o.innerHTML = `<option value="">Alle Orte</option>`
     + ((f.laender || []).length ? `<optgroup label="Länder">${f.laender.map((l) => `<option value="land:${esc(l.name)}">${esc(l.name)} (${n(l)})</option>`).join("")}</optgroup>` : "")
     + (orte.length ? `<optgroup label="Orte">${orte.map((x) => `<option value="ort:${esc(x.name)}">${esc(x.name)} (${n(x)})</option>`).join("")}</optgroup>` : "");
+  if (altOrt && altOrt === S.ortSelten) seltenerOrt(altOrt);
   geaendert = behalte(o, altOrt) || geaendert;
   o.hidden = !(f.laender || []).length;
   geaendert = geaendert || $("#f-kategorie").value !== altKat || $("#f-jahr").value !== altJahr || $("#f-kamera").value !== altKamera;
@@ -337,8 +340,9 @@ async function fotoSuche(anfrage) {
   return r;
 }
 
-// Foto nicht lesbar oder kein Gesicht: „Beste Treffer zuerst“ nicht stehen lassen, wenn keine Suche läuft
-function fotoSucheGescheitert() { if (!S.bildSuche) sortierungAnpassen(); }
+// Foto nicht lesbar oder kein Gesicht: „Beste Treffer zuerst“ nicht stehen lassen, wenn keine Suche läuft, und
+// einen eben eingetippten Text doch noch suchen (seine Suche hat die Fotosuche verdrängt)
+function fotoSucheGescheitert() { if (!S.bildSuche) suchen(false, true); }
 
 // Ein Filter hat sich geändert: eine laufende Suche per Foto bleibt bestehen und wird nur eingegrenzt
 function filterGeaendert() {
@@ -365,7 +369,7 @@ async function suchen(weiter = false, behalten = false) {
     if (!weiter && behalten) {
       S.gewaehlt = new Set([...S.gewaehlt].filter((i) => da.has(i)));
       if (!da.has(S.fokus)) S.fokus = S.bilder[0]?.id ?? null;
-    } else if (!weiter) { S.gewaehlt.clear(); S.fokus = S.bilder[0]?.id ?? null; }
+    } else if (!weiter) neueTreffer();
     zeichneErgebnis();
     if (!weiter && S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
   } catch (e) {
@@ -376,14 +380,29 @@ async function suchen(weiter = false, behalten = false) {
   }
 }
 
+// Andere Suche: Auswahl weg und oben anfangen, sonst stünde man mitten in den neuen Treffern und sähe die besten nicht
+function neueTreffer() {
+  S.gewaehlt.clear();
+  S.letzter = null; S.spanne = [];  // Umschalt+Klick nicht ab einem Bild aus der vorigen Suche
+  S.fokus = S.bilder[0]?.id ?? null;
+  S.fokusRaster = null;
+  $("#raster").scrollTop = $("#liste").scrollTop = $("#detail").scrollTop = 0;
+}
+
+// Hinweis-Schild eines Filters mit ✕; lange Dateinamen werden gekürzt, damit das ✕ erreichbar bleibt
+function chip(feld, text, titel, weg) {
+  const c = $(feld);
+  c.hidden = false;
+  c.innerHTML = `<span title="${esc(text)}">${esc(text)}</span> <button title="${titel}">✕</button>`;
+  $("button", c).onclick = weg;
+}
+
 function zeigeTreffer(gesamt, bilder, text) {
   ++suchNr;  // eine noch laufende normale Suche darf das Ergebnis nicht mehr überschreiben
   S.bildSuche = text;
-  const c = $("#f-foto-chip");
-  c.hidden = false;
-  c.innerHTML = `${esc(text)} <button title="Zurück zur normalen Suche">✕</button>`;
-  $("button", c).onclick = () => suchen();
-  S.gesamt = gesamt; S.bilder = bilder; S.gewaehlt.clear(); S.fokus = bilder[0]?.id ?? null;
+  chip("#f-foto-chip", text, "Zurück zur normalen Suche", () => suchen());
+  S.gesamt = gesamt; S.bilder = bilder;
+  neueTreffer();
   zeichneErgebnis();
   if (S.modus === "liste" && S.fokus) zeigeDetail(S.fokus);
 }
@@ -410,7 +429,8 @@ function zeichneErgebnis() {
         <div><div class="n">${esc(b.name)}</div><div class="m">${esc(datumText(b.datum))} · <span style="color:${farbe(b.kategorie)}">${esc(b.kategorie)}</span>${zusatzText(b)}${b.tags ? " · " + esc(b.tags) : ""}</div></div></div>`).join("") + mehr;
     if (!S.bilder.length) $("#detail").innerHTML = `<div class="leer">Keine Treffer</div>`;
   }
-  const m = $("#mehr-laden");
+  // im gezeigten Teil suchen: Raster und Liste behalten ihren Inhalt, „Weitere laden“ gibt es dann zweimal
+  const m = $(S.modus === "raster" ? "#raster #mehr-laden" : "#liste #mehr-laden");
   if (m) m.onclick = () => suchen(true);
   if (!S.bilder.length) {
     // Keine Treffer: zeigen, welche Filter die Suche einschränken, und sie mit einem Klick entfernen
@@ -422,7 +442,7 @@ function zeichneErgebnis() {
           : "Lege unter Einstellungen einen Bilder-Ordner an und starte den Index.") : ""}`;
     if (S.modus === "raster") $("#raster").innerHTML = `<div class="mehr hinweis">${text}</div>`;
     else $("#detail").innerHTML = `<div class="leer">${text}</div>`;
-    const weg = $("#filter-weg");
+    const weg = $(S.modus === "raster" ? "#raster #filter-weg" : "#detail #filter-weg");
     if (weg) weg.onclick = filterEntfernen;
   }
   auswahlLeiste();
@@ -682,6 +702,7 @@ async function bilderNachladen(ids) {
     x.kategorie = b.kategorie_manuell || b.kategorie_auto || "Unklar";
     x.manuell = !!b.kategorie_manuell;
     x.datum = b.datum;
+    x.tags = b.tags || "";
     if (b.zusatz) x.zusatz = b.zusatz;
   }
   zeichneErgebnis();
@@ -690,7 +711,7 @@ async function bilderNachladen(ids) {
 // Mit vielen Kategorien wird die Auswahlleiste zweizeilig: so viel Platz unter Raster und Liste freihalten
 new ResizeObserver(() => {
   const h = $("#auswahl-leiste").offsetHeight;
-  if (h) $("#ergebnis").style.setProperty("--leiste", `${h + 26}px`);
+  if (h) document.documentElement.style.setProperty("--leiste", `${h + 26}px`);
 }).observe($("#auswahl-leiste"));
 $("#auswahl-auto").onclick = () => kategorieSetzen([...S.gewaehlt], null);
 $("#auswahl-weg").onclick = () => { S.gewaehlt.clear(); aktualisiereAuswahl(); };
@@ -716,6 +737,7 @@ async function beschreibungInDatei(ids) {
     beschreibung_ueberschreiben: $("#bd-ueber").checked };
   try {
     await api("/api/sortieren/ausfuehren", { json: { einstellungen: einst, ids, merken: false } });
+    S.sortierNr++;  // eine Statusantwort von vorher hieße „fertig“ und meldete das Ergebnis des vorigen Laufs
     S.sortiertLaeuft = true;
     S.sortierAusAuswahl = true;
     toast("Beschreibungen werden geschrieben …");
@@ -891,8 +913,9 @@ $("#meta-filter").addEventListener("input", metaZeichnen);
 $("#meta-nur-schreibbar").addEventListener("change", metaZeichnen);
 
 async function kopieren(nur) {
-  const ids = nur || (S.gewaehlt.size ? [...S.gewaehlt] : (S.fokus ? [S.fokus] : []));
-  if (!ids.length) return;
+  // ohne Auswahl das Bild, dessen Details zu sehen sind; im Raster ist dann keins erkennbar gemeint
+  const ids = nur || (S.gewaehlt.size ? [...S.gewaehlt] : (S.modus === "liste" && S.fokus ? [S.fokus] : []));
+  if (!ids.length) { if (S.bilder.length) toast("Erst Bilder markieren, dann kopieren."); return; }
   try {
     const r = await api("/api/bilder/kopieren", { json: { ids } });
     toast(`${r.kopiert} Datei(en) kopiert. Im Explorer mit Strg+V einfügen.`);
@@ -946,7 +969,14 @@ async function zeigeDetail(id) {
       img.src = `/api/vorschau/${id}`;
       $(".detail-info", d).insertAdjacentHTML("afterbegin", `<div class="detail-fehlt">Die Datei ist nicht mehr da oder nicht lesbar. Zu sehen ist nur die gespeicherte Vorschau.</div>`);
     };
-    $("#detail-img").onclick = () => { $("#vollbild-img").src = `/api/ansicht/${id}?kante=3000`; $("#vollbild").hidden = false; };
+    $("#detail-img").onclick = (ev) => {
+      // das schon geladene Bild sofort zeigen, das scharfe folgt: bei großen Fotos und RAW blieb es sonst sekundenlang schwarz
+      const gross = $("#vollbild-img"), scharf = new Image(), vorerst = ev.target.src;
+      gross.src = vorerst;
+      $("#vollbild").hidden = false;
+      scharf.onload = () => { if (gross.src === vorerst) gross.src = scharf.src; };
+      scharf.src = `/api/ansicht/${id}?kante=3000`;
+    };
     $("#d-aehnlich").onclick = () => aehnlicheZeigen(id, b.name);
     $("#d-meta").onclick = () => metadatenZeigen(id, b);
     $("#d-explorer").onclick = () => api(`/api/bilder/${id}/explorer`, { method: "POST" }).catch((e) => toast(e.message, true));
@@ -959,17 +989,21 @@ async function zeigeDetail(id) {
 function aehnlicheZeigen(id, name) {
   $("#q").value = "";  // „Ähnliche“ beachtet keinen Suchtext
   S.aehnlich = id;
-  const c = $("#f-aehnlich-chip");
-  c.hidden = false;
-  c.innerHTML = `Ähnlich wie ${esc(name)} <button title="Filter entfernen">✕</button>`;
-  $("button", c).onclick = () => { S.aehnlich = null; c.hidden = true; suchen(); };
+  chip("#f-aehnlich-chip", `Ähnlich wie ${name}`, "Filter entfernen", () => { S.aehnlich = null; $("#f-aehnlich-chip").hidden = true; suchen(); });
   zeige("suche");
   suchen();
 }
 
+// Die Ortsauswahl enthält nur die häufigsten Orte: einen selteneren ergänzen, sonst tat der Klick auf den Ort nichts
+function seltenerOrt(wert) {
+  if ([...$("#f-ort").options].some((o) => o.value === wert)) return;
+  $("#f-ort").add(new Option(wert.replace(/^ort:/, ""), wert));
+  S.ortSelten = wert;
+}
+
 async function ortFilter(wert) {
   await ladeFilter().catch(() => {});
-  if (![...$("#f-ort").options].some((o) => o.value === wert)) return;
+  seltenerOrt(wert);
   // „Alle Fotos aus …“: Person, „Ähnlich wie“, Kategorie, Jahr usw. gelten nicht, sonst fehlen Fotos des Orts
   alleFilterLeeren();
   $("#f-ort").value = wert;
@@ -983,10 +1017,7 @@ function bereichEntfernen() { S.bereich = null; $("#f-bereich-chip").hidden = tr
 // Von der Karte: Fotos in einem Rechteck (süd,west,nord,ost) zeigen, mit den Filtern der Karte
 window.bereichFilter = (bereich, text, filter = {}) => {
   S.bereich = bereich;
-  const c = $("#f-bereich-chip");
-  c.hidden = false;
-  c.innerHTML = `⌖ ${esc(text)} <button title="Filter entfernen">✕</button>`;
-  $("button", c).onclick = () => { bereichEntfernen(); suchen(); };
+  chip("#f-bereich-chip", `⌖ ${text}`, "Filter entfernen", () => { bereichEntfernen(); suchen(); });
   $("#q").value = "";
   $("#f-thema").value = $("#f-kamera").value = $("#f-ort").value = "";
   $("#f-kategorie").value = filter.kategorie || "";
@@ -1009,10 +1040,7 @@ function personFilter(id, name) {
 }
 function personChip(name) {
   S.personName = name || "";
-  const c = $("#f-person-chip");
-  c.hidden = false;
-  c.innerHTML = `Person: ${esc(name || "unbenannt")} <button title="Filter entfernen">✕</button>`;
-  $("button", c).onclick = () => { S.person = null; c.hidden = true; suchen(); };
+  chip("#f-person-chip", `Person: ${name || "unbenannt"}`, "Filter entfernen", () => { S.person = null; $("#f-person-chip").hidden = true; suchen(); });
 }
 
 function setzeModus(m) {
@@ -1039,7 +1067,10 @@ function aehnlichBeiText() { if (S.aehnlich && $("#q").value.trim()) { S.aehnlic
 $("#q").addEventListener("input", () => { clearTimeout(tipp); tipp = setTimeout(() => { aehnlichBeiText(); suchen(); }, 350); });
 $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(tipp); aehnlichBeiText(); suchen(); } });
 ["#art", "#f-kategorie", "#f-thema", "#f-jahr", "#f-kamera", "#f-ort", "#f-sort"].forEach((s) => $(s).addEventListener("change", () => filterGeaendert()));
-$("#groesse").addEventListener("input", (e) => document.documentElement.style.setProperty("--kachel", e.target.value + "px"));
+function kachelGroesse() { document.documentElement.style.setProperty("--kachel", $("#groesse").value + "px"); }
+$("#groesse").value = localStorage.getItem("kachel") || 180;  // gewählte Größe über den Neustart behalten
+kachelGroesse();
+$("#groesse").addEventListener("input", (e) => { localStorage.setItem("kachel", e.target.value); kachelGroesse(); });
 
 $("#bild-suche").addEventListener("change", async (e) => {
   const f = e.target.files[0];
@@ -1074,7 +1105,8 @@ document.addEventListener("keydown", (e) => {
     let i = Math.max(0, ids.indexOf(S.fokus));
     const spalten = S.modus === "raster" ? Math.max(1, Math.round($("#raster").clientWidth / ($(".kachel")?.offsetWidth + 8 || 190))) : 1;
     const schritt = { ArrowDown: spalten, ArrowUp: -spalten, ArrowRight: 1, ArrowLeft: -1 }[e.key];
-    i = Math.min(ids.length - 1, Math.max(0, i + schritt));
+    // im Raster ist ohne Auswahl kein Bild hervorgehoben: der erste Druck markiert es, statt es zu überspringen
+    if (S.modus !== "raster" || S.gewaehlt.size) i = Math.min(ids.length - 1, Math.max(0, i + schritt));
     waehle(ids[i], e);
     const el = $(`[data-id="${ids[i]}"]`);
     if (el) el.scrollIntoView({ block: "nearest" });
@@ -2651,6 +2683,20 @@ async function ladeGrundlagen() {
   S.einst.kategorien.forEach((k, i) => { S.farben[k.name] = k.farbe || FARBEN[i % FARBEN.length]; });
 }
 
+async function programmBeenden() {
+  const ok = await frage("Programm beenden?",
+    "Den Browser-Tab zu schließen genügt nicht, ImgSortSearch läuft dann im Hintergrund weiter.<br><br>" +
+    "Läuft gerade der Index, wird er angehalten und beim nächsten Mal fortgesetzt. Beim Sortieren wird die aktuelle Datei noch fertig." +
+    (einstGeaendert || themenGeaendert ? "<br><br><b>Achtung:</b> Ungespeicherte Änderungen gehen verloren." : ""), "Beenden");
+  if (!ok) return;
+  try { await api("/api/beenden", { method: "POST" }); } catch (e) { toast(e.message, true); return; }
+  einstGeaendert = themenGeaendert = false;
+  const seite = `<!doctype html><meta charset="utf-8"><title>ImgSortSearch</title>
+    <body style="background:#0f1115;color:#e6e8ee;font:16px system-ui;display:grid;place-items:center;height:90vh">
+    <p>ImgSortSearch ist beendet. Du kannst diesen Tab schließen.</p>`;
+  location.replace(URL.createObjectURL(new Blob([seite], { type: "text/html" })));
+}
+
 (async function start() {
   setzeModus(S.modus);
   for (let i = 0; i < 50; i++) {
@@ -2661,6 +2707,13 @@ async function ladeGrundlagen() {
     const feld = document.getElementById("programm-version");
     feld.textContent = v.text;
     feld.title = v.commit ? `Programmstand ${v.commit}${v.datum ? " vom " + v.datum : ""} (wie in der Ausgabe von update.bat)` : "Kein git-Stand gefunden";
+    if (v.im_browser) {  // ohne eigenes Fenster: den Tab zu schließen beendet das Programm nicht
+      const knopf = document.createElement("button");
+      knopf.id = "programm-beenden";
+      knopf.textContent = "Programm beenden";
+      knopf.onclick = programmBeenden;
+      feld.append(" · ", knopf);
+    }
   }).catch(() => {});
   await ladeFilter().catch(() => {});
   suchen();
