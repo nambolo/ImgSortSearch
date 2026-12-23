@@ -134,11 +134,17 @@ class Suche:
             if self._abbruch():
                 return self._fertig(None)
             c = cache[i]
+            # Seit dem letzten Indexlauf bearbeitet (z. B. Bewertung im Explorer: gleich groß, anderer Inhalt)? Dann
+            # gilt die gemerkte Prüfsumme nicht, und die neue gehört nicht zum Stand im Index: nicht merken
+            anders = seitdem_geaendert(info[i])
+            if anders:
+                c["sha1"] = None
             if not c["sha1"]:
                 try:
                     with self.drossel.arbeit(self.stop):
                         c["sha1"] = _hash(Path(info[i]["pfad"]))
-                    geaendert.append(c)
+                    if not anders:
+                        geaendert.append(c)
                 except OSError:
                     pass
             if n % 200 == 0:
@@ -171,7 +177,7 @@ class Suche:
                                 c["dhash"] = dhash(img)
                         else:
                             c["dhash"] = dhash(modelle.bild_laden(Path(z["pfad"]), max_kante=720))
-                    geaendert.append(c)
+                    geaendert.append(dict(c, sha1=None) if c["sha1"] and seitdem_geaendert(z) else c)
                 except Exception:
                     pass
             if n % 200 == 0:
@@ -295,6 +301,43 @@ class Suche:
                            meldung="Angehalten." if abgebrochen else
                            (f"{len(gruppen)} Gruppen gefunden." if gruppen else "Keine Dubletten gefunden."))
         return erg
+
+
+def seitdem_geaendert(z) -> bool:
+    """Hat die Datei eine andere Größe oder Änderungszeit als im Index?"""
+    try:
+        st = os.stat(z["pfad"])
+    except OSError:
+        return False
+    return st.st_size != z["groesse"] or abs(st.st_mtime - (z["mtime"] or 0)) > 1
+
+
+def nicht_mehr_gleich(db: Datenbank, behalten: int, weg: list[int]) -> set[int]:
+    """Exakt gleiche Gruppe vor dem Aussortieren: welche von ``weg`` haben nicht mehr denselben Inhalt wie das Bild,
+    das bleibt? Gelesen werden nur Dateien, wenn eine Änderungszeit nicht mehr zum Index passt."""
+    ids = [behalten] + [i for i in weg if i != behalten]
+    zeilen = {}
+    for a in range(0, len(ids), 900):
+        teil = ids[a:a + 900]
+        zeilen.update({r["id"]: r for r in db.abfrage(
+            f"SELECT id, pfad, groesse, mtime FROM bilder WHERE id IN ({','.join('?' * len(teil))})", teil)})
+    anders = {i for i, z in zeilen.items() if seitdem_geaendert(z)}
+    if not anders or behalten not in zeilen:
+        return set()
+
+    def summe(i: int) -> str | None:
+        try:
+            return _hash(Path(zeilen[i]["pfad"]))
+        except OSError:
+            return None
+
+    soll = summe(behalten)
+    erg = {i for i in anders - {behalten} if summe(i) != soll}
+    if behalten in anders:  # die unveränderten sind untereinander gleich: eines vergleichen reicht
+        gleich = [i for i in ids if i in zeilen and i not in anders and vorhanden(zeilen[i]["pfad"])]
+        if gleich and summe(gleich[0]) != soll:
+            erg |= set(gleich)
+    return erg
 
 
 def _seitenverhaeltnis(z) -> float:
