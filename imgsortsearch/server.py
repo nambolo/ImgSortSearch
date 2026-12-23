@@ -536,7 +536,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     if art in ("beides", "bedeutung"):
                         clip = z.m.clip()
                         if clip is not None:
-                            sem_p = _vektor_rang(clip.texte([rest])[0], schwelle=0.17, max_n=600, nur=bilder_p,
+                            sem_p = _vektor_rang(clip.texte([personen.rest_wie_getippt(q, rest)])[0], schwelle=0.17, max_n=600, nur=bilder_p,
                                                  erlaubt=erlaubt, abstand=0.05)
                             for i, s in sem_p.items():
                                 if i not in teil:
@@ -1125,7 +1125,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.post("/api/gesichter/nicht-diese-person")
     def gesichter_ablehnen(daten: dict = Body(...)):
-        personen.nicht_diese_person(z.db, _gesicht_ids(daten))
+        ids = _gesicht_ids(daten)
+        if daten.get("person"):
+            # Nach einem Neugruppieren gehört ein Gesicht der offenen Ansicht womöglich schon jemand anderem: es würde
+            # sonst dort abgelehnt, bei der Person, zu der es richtig gehört
+            da = z.db.eins("SELECT COUNT(*) n FROM gesichter WHERE person_id=? AND id IN (SELECT value FROM "
+                           "json_each(?))", (int(daten["person"]), json.dumps(ids)))["n"]
+            if da < len(set(ids)):
+                raise HTTPException(409, "Die Personen wurden inzwischen neu gruppiert. Bitte die Ansicht "
+                                         "neu laden und es noch einmal versuchen.")
+        personen.nicht_diese_person(z.db, ids)
         return {"ok": True}
 
     def _regeln_mit_gesichtern_anwenden():
