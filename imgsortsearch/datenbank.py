@@ -464,9 +464,13 @@ class Datenbank:
         cache = getattr(self, "_clip_cache", None)
         if cache is None or cache[0] != stand:
             ids, blobs = [], []
-            for z in self._con().execute("SELECT id, clip FROM bilder WHERE clip IS NOT NULL"):
-                ids.append(z[0])
-                blobs.append(z[1])
+            try:
+                for z in self._con().execute("SELECT id, clip FROM bilder WHERE clip IS NOT NULL"):
+                    ids.append(z[0])
+                    blobs.append(z[1])
+            except sqlite3.DatabaseError as ex:
+                self.schaden_merken(ex)  # die Bildvektoren sind der größte Teil des Index: hier fällt ein Schaden zuerst auf
+                raise
             laengen = {len(b) for b in blobs}
             if len(laengen) > 1:  # gemischte Modelle (Wechsel läuft gerade): nur die häufigste Länge
                 haeufig = max(laengen, key=[len(b) for b in blobs].count)

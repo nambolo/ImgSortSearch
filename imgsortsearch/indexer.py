@@ -20,7 +20,7 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, ist_beschaedigt, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
@@ -859,6 +859,8 @@ class Indexer:
                                # ändert sie sich (z. B. heruntergeladen), wird sie neu eingelesen
                                HAENGT if info.haengt else None))
                 except Exception as ex:  # ein Bild mit seltsamen Metadaten bricht nicht den Lauf ab
+                    if ist_beschaedigt(ex):  # liegt nicht am Bild: merken, der nächste Start behebt es
+                        raise
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
         # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
