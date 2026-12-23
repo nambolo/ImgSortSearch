@@ -20,7 +20,7 @@ import numpy as np
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
-from .datenbank import Datenbank, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
+from .datenbank import Datenbank, ist_beschaedigt, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
 from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
@@ -828,7 +828,9 @@ class Indexer:
 
     def _metadaten_speichern(self, infos: list) -> None:
         with self.db.verbindung() as v:
-            for info in infos:
+            # schon bekannte Dateien behalten ihre Nummer (ON CONFLICT), die dafür vorgesehene bleibt ungenutzt
+            erste = neue_nummern(v, "bilder", len(infos))
+            for nummer, info in enumerate(infos, erste):
                 try:
                     st = info.pfad.stat()
                 except OSError:  # inzwischen gelöscht oder Laufwerk weg
@@ -842,16 +844,16 @@ class Indexer:
                                  f"gespeichert oder Laufwerk antwortet nicht), wird übersprungen")
                 try:
                     v.execute("""
-                        INSERT INTO bilder (pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
+                        INSERT INTO bilder (id, pfad, groesse, mtime, datum, datum_quelle, hersteller, modell, kamera,
                                             gps_lat, gps_lon, breite, hoehe, schlagwoerter, fehler)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(pfad) DO UPDATE SET groesse=excluded.groesse, mtime=excluded.mtime,
                           datum=excluded.datum, datum_quelle=excluded.datum_quelle, hersteller=excluded.hersteller,
                           modell=excluded.modell, kamera=excluded.kamera, gps_lat=excluded.gps_lat,
                           gps_lon=excluded.gps_lon, breite=excluded.breite, hoehe=excluded.hoehe,
                           schlagwoerter=excluded.schlagwoerter, clip=NULL, schritt_clip=0, schritt_ocr=0,
                           schritt_gesichter=0, schritt_beschreibung=0, schritt_lang=0, fehler=excluded.fehler""",
-                              (str(info.pfad), groesse, mtime,
+                              (nummer, str(info.pfad), groesse, mtime,
                                info.datum.isoformat(sep=" ") if info.datum else None, info.datum_quelle,
                                info.hersteller, info.modell, info.kamera, info.gps_lat, info.gps_lon,
                                info.breite, info.hoehe, ", ".join(info.schlagwoerter),
@@ -859,6 +861,8 @@ class Indexer:
                                # ändert sie sich (z. B. heruntergeladen), wird sie neu eingelesen
                                HAENGT if info.haengt else None))
                 except Exception as ex:  # ein Bild mit seltsamen Metadaten bricht nicht den Lauf ab
+                    if ist_beschaedigt(ex):  # liegt nicht am Bild: merken, der nächste Start behebt es
+                        raise
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
         # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon

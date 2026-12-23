@@ -61,11 +61,13 @@ function frageZeigen(titel, html, jaText = "OK", drittesText = "", viertesText =
       $("#dialog-ja").onclick = $("#dialog-nein").onclick = $("#dialog-drittes").onclick = $("#dialog-viertes").onclick = null;
       ok(w);
     };
-    $("#dialog-ja").onclick = () => fertig(true);
+    // Doppelklick auf „OK“: der zweite Klick darf nicht schon den nächsten, noch ungelesenen Dialog beantworten
+    const seit = Date.now(), knopf = (w) => (ev) => { if (ev.detail < 2 || Date.now() - seit > 500) fertig(w); };
+    $("#dialog-ja").onclick = knopf(true);
     $$("#dialog-text input").forEach((i) => i.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); fertig(true); } }));
-    $("#dialog-nein").onclick = () => fertig(false);
-    $("#dialog-drittes").onclick = () => fertig("drittes");
-    $("#dialog-viertes").onclick = () => fertig("viertes");
+    $("#dialog-nein").onclick = knopf(false);
+    $("#dialog-drittes").onclick = knopf("drittes");
+    $("#dialog-viertes").onclick = knopf("viertes");
   });
 }
 
@@ -216,6 +218,11 @@ async function status() {
           : `Beschreibung in ${(z.ok || 0).toLocaleString("de")} Datei(en) geschrieben`
             + (z.unveraendert ? `, ${z.unveraendert} unverändert (keine Beschreibung oder schon eine vorhanden)` : "")
             + ((e.fehler || []).length ? `, ${e.fehler.length} Fehler (siehe Sortieren)` : ""), !!(e.fehler || []).length);
+      } else if (s.sortieren.ergebnis) {  // auch in einer anderen Ansicht: sonst blieb „Läuft …“ das letzte Wort
+        const z = e.zaehler || {}, fehler = z.fehler || (e.fehler || []).length;
+        toast(!e.zaehler ? `Sortieren abgebrochen: ${(e.fehler || [])[0] || "unbekannter Fehler"}`
+          : `Sortieren ${e.angehalten ? "angehalten" : "fertig"}: ${anzahlText(z.ok || 0, "Datei", "Dateien")} erledigt`
+            + (fehler ? `, ${fehler.toLocaleString("de")} Fehler (siehe Sortieren)` : ""), !e.zaehler || !!fehler);
       }
       ladeProtokolle();
       // umbenannt oder verschoben: Suchergebnis und Detailansicht zeigten sonst weiter die alten Namen und Pfade
@@ -1179,6 +1186,21 @@ function pfeilZu(i, ev) {
   $(`${S.modus === "raster" ? ".kachel" : ".eintrag"}[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
+
+// Tab bleibt im offenen Fenster: sonst wanderte der Fokus zu den Knöpfen dahinter, und die Leertaste drückte sie
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const fenster = ["#vollbild", "#dialog", "#meta"].map((s) => $(s)).find((f) => !f.hidden);
+  if (!fenster) return;
+  const ziele = $$("button, input, select, textarea, a[href]", fenster).filter((x) => !x.disabled && x.offsetParent);
+  if (!ziele.length) { e.preventDefault(); return; }
+  const i = ziele.indexOf(document.activeElement);
+  if (i > 0 && i < ziele.length - 1) return;
+  if (i === 0 && !e.shiftKey && ziele.length > 1) return;
+  if (i === ziele.length - 1 && i > 0 && e.shiftKey) return;
+  e.preventDefault();
+  ziele[e.shiftKey ? ziele.length - 1 : 0].focus();
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("#vollbild").hidden) { $("#vollbild").hidden = true; return; }
@@ -1642,7 +1664,7 @@ async function pdAktion(pfad, daten, meldung) {
     await ladePersonen();  // aktualisiert auch die offene Gesichter-Ansicht
   } catch (e) { personenFehler(e); }
 }
-$("#pd-nicht").onclick = () => pdAktion("/api/gesichter/nicht-diese-person", {}, "Entfernt. Ähnliche Gesichter werden dieser Person nicht mehr zugeordnet.");
+$("#pd-nicht").onclick = () => pdAktion("/api/gesichter/nicht-diese-person", { person: PD.id }, "Entfernt. Ähnliche Gesichter werden dieser Person nicht mehr zugeordnet.");
 $("#pd-kein").onclick = () => pdAktion("/api/gesichter/kein-gesicht", {}, "Als „kein Gesicht“ markiert");
 $("#pd-ziel").onchange = async (e) => {
   const wert = e.target.value;
@@ -1797,15 +1819,28 @@ async function ordnerWaehlen(feld) {
 }
 $("#s-ziel-waehlen").onclick = () => ordnerWaehlen("#s-ziel");
 
+// Einstellungen, zu denen die gezeigte Vorschau gehört. Danach geändert: dazusagen, sonst sieht es so aus,
+// als gälte sie auch für die neuen
+let sortierVorschauStand = null;
+function sortierStand() { return JSON.stringify([sortierEinstellungen(), $$("#s-nur input:checked").map((i) => i.value)]); }
+function sortierVorschauPruefen() {
+  if (sortierVorschauStand === null) return;
+  $("#s-ergebnis-titel").textContent = sortierStand() === sortierVorschauStand ? "Vorschau" : "Vorschau (Einstellungen seitdem geändert)";
+}
+// capture: „Wählen …“ löst ein input-Ereignis aus, das nicht nach oben steigt
+["input", "change"].forEach((art) => $("#ansicht-sortieren").addEventListener(art, sortierVorschauPruefen, true));
+
 function zeigeSortierErgebnis(r, echt) {
   if (!r) return;
   const z = r.zaehler || {};
+  if (echt) sortierVorschauStand = null;
   $("#s-ergebnis-titel").textContent = echt ? "Ergebnis" : "Vorschau";
   const zeigen = (r.vorschau || []).slice(0, 300);
   // Vorschau und Fehler sind begrenzt: sagen, dass es mehr gibt
   const dateien = (z.ok || 0) + (z.duplikat || 0), fehlerMehr = (z.fehler || 0) - (r.fehler || []).length;
   const namen = { ok: echt ? "erledigt" : "geplant", duplikat: "schon vorhanden", fehlt: "fehlen", fehler: "Fehler", unveraendert: "unverändert" };
   $("#s-ergebnis").innerHTML = `
+    ${echt && r.angehalten ? "<div>Angehalten, bevor alle Bilder an der Reihe waren. Der Rest ist unverändert.</div>" : ""}
     <div class="zaehler">${!r.zaehler ? "<div>Abgebrochen</div>" : Object.entries(z).filter(([, v]) => v).map(([k, v]) => `<div><b>${v.toLocaleString("de")}</b>${namen[k] || k}</div>`).join("") || "<div>Nichts zu tun</div>"}</div>
     ${(r.fehler || []).length ? `<div class="vorschau-liste" style="color:var(--schlecht)">${r.fehler.map((f) => `<div>${esc(f)}</div>`).join("")}${fehlerMehr > 0 ? `<div>… und ${fehlerMehr.toLocaleString("de")} weitere Fehler.</div>` : ""}</div>` : ""}
     ${(r.vorschau || []).length ? `<div class="vorschau-liste">${zeigen.map((v) => `<div>${esc(v.von)}${v.von === v.nach ? "" : `<br><span class="pfeil">→</span> ${esc(v.nach)}`}${v.art === "duplikat" ? " <i>(schon vorhanden)</i>" : ""}</div>`).join("")}${dateien > zeigen.length ? `<div>… und ${(dateien - zeigen.length).toLocaleString("de")} weitere Dateien.</div>` : ""}</div>` : ""}`;
@@ -1815,12 +1850,16 @@ function zeigeSortierErgebnis(r, echt) {
 // Bei einem Fehler nicht die alte Vorschau stehen lassen, sie gehörte zu anderen Einstellungen.
 async function sortierVorschau(einstellungen, nur) {
   const knoepfe = ["#s-vorschau", "#s-ausfuehren"].map((s) => $(s));
+  const stand = sortierStand();
+  sortierVorschauStand = null;
   $("#s-ergebnis-titel").textContent = "Vorschau";
   $("#s-ergebnis").innerHTML = "Vorschau wird berechnet …";
   knoepfe.forEach((k) => k.disabled = true);
   try {
     const r = await api("/api/sortieren/vorschau", { json: { einstellungen, nur } });
     zeigeSortierErgebnis(r, false);
+    sortierVorschauStand = stand;
+    sortierVorschauPruefen();  // während der Berechnung schon weitergetippt
     return r;
   } catch (e) {
     $("#s-ergebnis").innerHTML = `<span style="color:var(--schlecht)">${esc(e.message)}</span>`;
@@ -1869,8 +1908,13 @@ async function ladeProtokolle() {
       ${p.rueckgaengig ? "<span class='hinweis'>rückgängig gemacht</span>" : p.laeuft ? "<span class='hinweis'>läuft gerade</span>" : S.zurueckLaeuft === p.id ? "<span class='hinweis'>Wird zurückgenommen …</span>" : `<button class="knopf leicht" data-p="${p.id}" data-art="${esc(p.beschreibung)}">Rückgängig</button>`}</div>`).join("")
     : `<div class="hinweis">Noch keine Läufe.</div>`;
   $$("#protokolle [data-p]").forEach((b) => b.onclick = async () => {
+    // Doppelklick: sonst kam dieselbe Rückfrage zweimal hintereinander. Bei großen Läufen dauert das Nachsehen.
+    if (S.zurueckFrage) return;
+    S.zurueckFrage = true;
+    b.textContent = "Wird geprüft …";
     try {
-      const v = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig`, { method: "POST" });
+      const v = await api(`/api/protokolle/${b.dataset.p}/rueckgaengig`, { method: "POST" })
+        .finally(() => { b.textContent = "Rückgängig"; });
       const probleme = v.probleme || [];
       if (!v.anzahl) {
         // nichts lässt sich zurücknehmen: nicht so tun als ob, der Lauf bleibt offen
@@ -1880,6 +1924,7 @@ async function ladeProtokolle() {
         return;
       }
       const ok = await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${probleme.length === 1 ? "1 Eintrag wird" : `${probleme.length} Einträge werden`} übersprungen:<br>${probleme.slice(0, 10).map(esc).join("<br>")}` : ""}`, "Rückgängig machen");
+      S.zurueckFrage = false;
       if (!ok) return;
       if (S.zurueckLaeuft) { toast("Es wird gerade schon ein Lauf zurückgenommen."); return; }
       // kein doppelter Klick während des Laufs, auch nicht nach einem Wechsel der Ansicht (dann neu gezeichnet)
@@ -1910,12 +1955,14 @@ async function ladeProtokolle() {
         status();
       }
       if (!S.sortiertLaeuft) {  // das alte Ergebnis gilt nicht mehr
+        sortierVorschauStand = null;
         $("#s-ergebnis-titel").textContent = "Vorschau";
         $("#s-ergebnis").textContent = "Noch keine Vorschau.";
       }
       ladeProtokolle();
       ergebnisNeu();
     } catch (e) { b.disabled = false; b.textContent = "Rückgängig"; toast(e.message, true); ladeProtokolle().catch(() => {}); }
+    finally { S.zurueckFrage = false; }
   });
 }
 
@@ -1950,24 +1997,39 @@ function ergebnisOhne(ids) {
 }
 
 // anzeigen: Gruppen erst nach Klick auf „Ergebnis anzeigen“ laden (bei zehntausenden Gruppen dauert das)
-const D = { gruppen: [], wahl: new Map(), timer: null, geladen: false, ordnerWeg: new Set(), anzeigen: false, stand: null };
+const D = { gruppen: [], wahl: new Map(), timer: null, abruf: 0, ordnerWeg: new Set(), anzeigen: false, stand: null };
 
 function gbText(n) {
   return n >= 1073741824 ? `${(n / 1073741824).toLocaleString("de", { maximumFractionDigits: 1 })} GB` : groesseText(n);
 }
 
+// Ziel und Quarantäne-Ordner gelten für Dubletten und Kaputte Dateien gemeinsam: nur einmal vom Server übernehmen,
+// sonst verwarf das erste Öffnen der zweiten Ansicht, was in der ersten gerade eingestellt wurde
+let aussortierZielGeladen = false;
+function aussortierZielLaden(d) {
+  if (!aussortierZielGeladen) {
+    const ziel = d.ziel === "papierkorb" && d.papierkorb ? "papierkorb" : "quarantaene";
+    ["d", "k"].forEach((a) => {
+      $(`input[name=${a}-ziel][value=${ziel}]`).checked = true;
+      $(`#${a}-quarantaene`).value = d.quarantaene;
+    });
+    aussortierZielGeladen = true;
+  }
+  ["d", "k"].forEach((a) => {
+    // leer gelassen: der Server nimmt den Standardordner, dann auch hier zeigen
+    if (!$(`#${a}-quarantaene`).value.trim()) $(`#${a}-quarantaene`).value = d.quarantaene;
+    $(`#${a}-papierkorb-wahl`).hidden = !d.papierkorb;
+  });
+  dublettenFelder();
+  kaputtFelder();
+}
+
 async function ladeDubletten() {
+  const nr = ++D.abruf;
   let d = await api("/api/dubletten");
   if (D.anzeigen && !d.status.laeuft && d.ergebnis) d = await api("/api/dubletten?gruppen=true");
-  if (!D.geladen) {
-    $(`input[name=d-ziel][value=${d.ziel === "papierkorb" && d.papierkorb ? "papierkorb" : "quarantaene"}]`).checked = true;
-    $("#d-quarantaene").value = d.quarantaene;
-    D.geladen = true;
-  }
-  // leer gelassen: der Server nimmt den Standardordner, dann auch hier zeigen
-  if (!$("#d-quarantaene").value.trim()) $("#d-quarantaene").value = d.quarantaene;
-  $("#d-papierkorb-wahl").hidden = !d.papierkorb;
-  dublettenFelder();
+  if (nr !== D.abruf) return;  // inzwischen neu abgefragt: diese Antwort zeigte wieder den alten Stand
+  aussortierZielLaden(d);
   zeigeDublettenStatus(d);
 }
 
@@ -1994,7 +2056,9 @@ function datumQuelle(q) {
 function zeigeDublettenStatus(d) {
   const st = d.status;
   clearTimeout(D.timer);
-  $("#d-suchen").textContent = st.laeuft ? "Anhalten" : (d.ergebnis ? "Erneut suchen" : "Dubletten suchen");
+  if (!st.laeuft) D.haelt = false;
+  $("#d-suchen").disabled = !!D.haelt;
+  $("#d-suchen").textContent = st.laeuft ? (D.haelt ? "Wird angehalten …" : "Anhalten") : (d.ergebnis ? "Erneut suchen" : "Dubletten suchen");
   $("#d-balken-box").hidden = !st.laeuft;
   $("#d-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
   D.sucht = st.laeuft;
@@ -2007,7 +2071,15 @@ function zeigeDublettenStatus(d) {
   }
   if (st.phase === "fehler") $("#d-meldung").textContent = st.meldung;
   $("#d-anzeigen").hidden = !d.ergebnis || d.mit_gruppen || d.ergebnis.anzahl === 0;
-  if (d.ergebnis && !d.mit_gruppen) {
+  if (!d.ergebnis) {
+    // Index zurückgesetzt (z. B. in einem zweiten Fenster): alte Gruppen nicht stehen lassen
+    if (st.phase !== "fehler") $("#d-meldung").textContent = "Noch nicht gesucht. Die Suche nutzt den vorhandenen Index, es wird nichts neu analysiert.";
+    $("#d-zaehler").innerHTML = $("#d-gruppen").innerHTML = "";
+    $("#d-sammel").hidden = $("#d-ordner-karte").hidden = true;
+    D.gruppen = [];
+    return;
+  }
+  if (!d.mit_gruppen) {
     // nur die Zahlen: Gruppen und Vorschaubilder erst auf Knopfdruck
     const e = d.ergebnis;
     if (st.phase !== "fehler") $("#d-meldung").textContent = (e.abgebrochen
@@ -2191,7 +2263,7 @@ function zeichneDubletten() {
       <div class="d-bilder">${g.bilder.map((b) => {
         const beh = k.has(b.id);
         const px = (b.breite || 0) * (b.hoehe || 0);
-        return `<div class="d-bild ${beh ? "behalten" : "weg"}" data-id="${b.id}" title="Klick: behalten / aussortieren · Doppelklick: groß ansehen">
+        return `<div class="d-bild ${beh ? "behalten" : "weg"}" data-id="${b.id}" tabindex="0" role="button" aria-pressed="${beh}" title="Klick: behalten / aussortieren · Doppelklick: groß ansehen">
           <img src="/api/vorschau/${b.id}" loading="lazy" alt="">
           <div class="d-info"><b>${esc(b.name)}</b><span class="hinweis">${esc(b.ordner)}</span>
             <span class="${px === maxPx && px ? "d-besser" : ""}">${b.breite && b.hoehe ? `${b.breite} × ${b.hoehe}` : "Größe unbekannt"} · ${groesseText(b.groesse)}</span>
@@ -2252,6 +2324,15 @@ $("#d-gruppen").addEventListener("click", (ev) => {
     k.delete(id);
   } else k.add(id);
   zeichneDubletten();
+});
+// mit Tab erreichbar, Leertaste oder Eingabe schaltet um wie ein Klick
+$("#d-gruppen").addEventListener("keydown", (ev) => {
+  if ((ev.key !== " " && ev.key !== "Enter") || !ev.target.matches(".d-bild")) return;
+  ev.preventDefault();
+  if (ev.repeat) return;
+  const id = ev.target.dataset.id, nr = ev.target.closest(".d-gruppe").dataset.nr;
+  ev.target.click();
+  $(`#d-gruppen [data-nr="${nr}"] .d-bild[data-id="${id}"]`)?.focus({ preventScroll: true });  // neu gezeichnet
 });
 $("#d-gruppen").addEventListener("dblclick", (ev) => {
   const kachel = ev.target.closest(".d-bild");
@@ -2315,30 +2396,27 @@ $("#d-anzeigen").onclick = async () => {
   try { await ladeDubletten(); } catch (e) { toast(e.message, true); $("#d-anzeigen").disabled = false; $("#d-anzeigen").textContent = "Ergebnis anzeigen"; }
 };
 
-$("#d-suchen").onclick = async () => {
+$("#d-suchen").onclick = async (ev) => {
+  if (ev.detail > 1) return;  // Doppelklick: der zweite Klick hielte die Suche gleich wieder an
+  const anhalten = D.sucht;  // was auf dem Knopf steht, gilt: eine gerade fertige Suche nicht von vorn beginnen
   if (D.arbeitet) { toast("Es wird gerade noch aussortiert."); return; }
   try {
     const d = await api("/api/dubletten");
-    if (d.status.laeuft) await api("/api/dubletten/stop", { method: "POST" });
-    else { await api("/api/dubletten/suchen", { method: "POST" }); }
+    if (d.status.laeuft && anhalten) { await api("/api/dubletten/stop", { method: "POST" }); D.haelt = true; }
+    else if (!d.status.laeuft && !anhalten) await api("/api/dubletten/suchen", { method: "POST" });
     ladeDubletten();
   } catch (e) { toast(e.message, true); }
 };
 
 /* ------------------------------------------------------------ Kaputte Dateien */
 
-const KD = { dateien: [], wahl: new Set(), timer: null, geladen: false };
+const KD = { dateien: [], wahl: new Set(), timer: null, abruf: 0 };
 
 async function ladeKaputt() {
+  const nr = ++KD.abruf;
   const d = await api("/api/dateipruefung");
-  if (!KD.geladen) {
-    $(`input[name=k-ziel][value=${d.ziel === "papierkorb" && d.papierkorb ? "papierkorb" : "quarantaene"}]`).checked = true;
-    $("#k-quarantaene").value = d.quarantaene;
-    KD.geladen = true;
-  }
-  if (!$("#k-quarantaene").value.trim()) $("#k-quarantaene").value = d.quarantaene;
-  $("#k-papierkorb-wahl").hidden = !d.papierkorb;
-  kaputtFelder();
+  if (nr !== KD.abruf) return;  // siehe ladeDubletten
+  aussortierZielLaden(d);
   zeigeKaputtStatus(d);
 }
 
@@ -2356,10 +2434,13 @@ const K_TEXT = { schnell: "schnell", gruendlich: "gründlich" };
 function zeigeKaputtStatus(d) {
   const st = d.status;
   clearTimeout(KD.timer);
+  KD.laeuft = st.laeuft;
+  if (!st.laeuft) KD.haelt = false;
+  $("#k-starten").disabled = !!KD.haelt;
   $("#k-balken-box").hidden = !st.laeuft;
   $("#k-balken").style.width = st.gesamt ? `${(100 * st.fertig) / st.gesamt}%` : "4%";
   if (st.laeuft) {
-    $("#k-starten").textContent = "Anhalten";
+    $("#k-starten").textContent = KD.haelt ? "Wird angehalten …" : "Anhalten";
     $("#k-meldung").textContent = `${st.meldung} ${st.gesamt ? `${st.fertig.toLocaleString("de")} / ${st.gesamt.toLocaleString("de")}` : ""}`
       + (st.gefunden ? ` · ${st.gefunden.toLocaleString("de")} auffällig` : "");
     KD.timer = setTimeout(() => ladeKaputt().catch(() => {}), 1000);
@@ -2550,12 +2631,15 @@ $("#k-aussortieren").onclick = async () => {
   }
 };
 
-$("#k-starten").onclick = async () => {
+$("#k-starten").onclick = async (ev) => {
+  if (ev.detail > 1) return;  // siehe Dubletten
+  const anhalten = KD.laeuft;
   if (KD.arbeitet) { toast("Es werden gerade noch Dateien bearbeitet."); return; }
   try {
     const d = await api("/api/dateipruefung");
-    if (d.status.laeuft) await api("/api/dateipruefung/stop", { method: "POST" });
-    else {
+    if (d.status.laeuft) {
+      if (anhalten) { await api("/api/dateipruefung/stop", { method: "POST" }); KD.haelt = true; }
+    } else if (!anhalten) {
       const alles = $("#k-alles").checked, modus = $("input[name=k-modus]:checked").value;
       const u = d.ueberblick;
       if (!alles && u.gesamt && !u.uebersprungen && (modus === "schnell" ? u.geprueft : u.gruendlich) >= u.gesamt) {
