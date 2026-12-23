@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .datenbank import Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, normalisiere
+from .datenbank import (Datenbank, blob_zu_vektor, blobs_zu_matrix as _blobs_zu_matrix, neue_nummern,
+                        normalisiere)
 from .modelle import GESICHT_KENNUNG
 
 # Kosinus-Ähnlichkeit für ArcFace (w600k_r50). Gemessen: gleiche Person meist 0,55–0,9,
@@ -42,6 +43,10 @@ def schwellen(einstellungen: dict | None = None) -> dict:
         if k in s and isinstance(v, (int, float)):
             s[k] = float(v)
     return s
+
+
+def _anlegen(con, name: str | None = None) -> int:
+    return con.execute("INSERT INTO personen (id, name) VALUES (?,?)", (neue_nummern(con, "personen"), name)).lastrowid
 
 
 def _norm(v: np.ndarray) -> np.ndarray:
@@ -381,12 +386,18 @@ def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
             for c, pid in enumerate(pids):
                 if alt and _paar(alt, pid) in verschieden:
                     sim[c] = -1
+                # ähnelt die Gruppe den abgelehnten Gesichtern mehr als der Person (z. B. Geschwister): nicht dazu
+                elif pid in negativ and float((mat[negativ[pid]] @ z).max()) >= sim[c]:
+                    sim[c] = -1
             reihe = np.argsort(-sim)
             zweite = sim[reihe[1]] if len(reihe) > 1 else -1
             if sim[reihe[0]] >= s["vereinen"] and sim[reihe[0]] - zweite >= s["abstand"]:
                 ziel = pids[reihe[0]]
                 # Gesichter, die der Nutzer bei dieser Person abgelehnt hat, bleiben draußen
-                person[[i for i in idx if ziel not in abgelehnt.get(int(d["id"][i]), ())]] = ziel
+                raus = np.array([ziel in abgelehnt.get(int(d["id"][i]), ()) for i in idx])
+                person[idx[~raus]] = ziel
+                if raus.sum() >= 2:  # gehören trotzdem zusammen
+                    rest.append(idx[raus])
             else:
                 rest.append(idx)
         neue = rest
@@ -426,7 +437,7 @@ def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
             geaendert = np.array([i for i in geaendert
                                   if jetzt.get(int(d["id"][i])) == (int(vorher[i]), bool(fest[i]), 0)
                                   and frei_(int(vorher[i])) and frei_(int(person[i]))], dtype=np.int64)
-        angelegt = {pid: v.execute("INSERT INTO personen (name) VALUES (NULL)").lastrowid
+        angelegt = {pid: _anlegen(v)
                     for pid in sorted({int(person[i]) for i in geaendert if person[i] < 0}, reverse=True)}
         v.executemany("UPDATE gesichter SET person_id=? WHERE id=?",
                       [(angelegt.get(int(person[i]), int(person[i])) or None, int(d["id"][i])) for i in geaendert])
@@ -470,6 +481,11 @@ def vorschlaege(db: Datenbank, einstellungen: dict | None = None, limit: int = 8
     sims = zentren @ zentren.T
     np.fill_diagonal(sims, -1)
     verschieden = _verschieden(db)
+    # Gruppen, deren Gesichter der Nutzer überwiegend schon bei einer Person abgelehnt hat: nicht noch einmal fragen
+    abgelehnt = {(z["p"], z["a"]) for z in db.abfrage(
+        "SELECT g.person_id p, ab.person_id a, COUNT(*) n, (SELECT COUNT(*) FROM gesichter g2 WHERE "
+        "g2.person_id=g.person_id AND g2.ignoriert=0) alle FROM gesicht_abgelehnt ab JOIN gesichter g ON g.id=ab.gesicht_id "
+        "WHERE g.person_id IS NOT NULL GROUP BY g.person_id, ab.person_id HAVING n * 2 >= alle")}
 
     def rang(p):  # wer ist "Anker": benannt vor unbenannt, dann mehr Bilder
         return (liste[p]["name"] is not None, liste[p]["bilder"], -p)
@@ -484,7 +500,7 @@ def vorschlaege(db: Datenbank, einstellungen: dict | None = None, limit: int = 8
             if sim < s["vorschlag"]:
                 break
             a = pids[i]
-            if rang(a) <= rang(b) or _paar(a, b) in verschieden:
+            if rang(a) <= rang(b) or _paar(a, b) in verschieden or (b, a) in abgelehnt:
                 continue
             if max(liste[a]["bilder"], liste[b]["bilder"]) < 3:
                 continue
@@ -703,9 +719,9 @@ def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None
     with db.verbindung() as con:
         if not person_id and name:
             r = _person_mit_namen(db, name)
-            person_id = r[0] if r else con.execute("INSERT INTO personen (name) VALUES (?)", (name,)).lastrowid
+            person_id = r[0] if r else _anlegen(con, name)
         if not person_id:
-            person_id = con.execute("INSERT INTO personen (name) VALUES (NULL)").lastrowid
+            person_id = _anlegen(con)
         for gid in gesicht_ids:
             con.execute("UPDATE gesichter SET person_id=?, person_fest=1, ignoriert=0 WHERE id=?", (person_id, gid))
             con.execute("DELETE FROM gesicht_abgelehnt WHERE gesicht_id=? AND person_id=?", (gid, person_id))
@@ -744,6 +760,9 @@ def _namen_woerter(db: Datenbank, anfrage: str):
                 for z in db.abfrage("SELECT id, name FROM personen p WHERE name IS NOT NULL AND EXISTS "
                                     "(SELECT 1 FROM gesichter g WHERE g.person_id=p.id)")]
     namen = {n for _, name in personen for n in name}
+    # "Hans-Peter" meint auch "Hans Peter" (umgekehrt findet es schon der Wortanfang)
+    woerter = [t for w in woerter for t in (w.split("-") if w not in namen and "-" in w
+                                            and all(t in namen for t in w.split("-")) else [w])]
     woerter = [w for w in woerter if w in namen or (w not in FUELLWOERTER and any(c.isalnum() for c in w))]
     if not woerter:
         return [], {}, "", False
