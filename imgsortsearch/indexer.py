@@ -370,6 +370,13 @@ def lade_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle, laden: bool 
     return Themen(themen, vek) if vek is not None else None
 
 
+def bekannte_themen(db: Datenbank, e: Einstellungen, modelle_: Modelle) -> Themen | None:
+    """Nur die Themen, deren Vektoren schon im Zwischenspeicher liegen, ohne das Bildmodell zu laden."""
+    bekannt = [(t, v) for t in e["themen"]
+               if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
+    return Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt])) if bekannt else None
+
+
 def alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur: list[int] | None = None) -> int:
     """Wendet Themen, Arbeitszeit und Regeln auf alle Bilder an (ohne neue Analyse).
     ``nur``: nur diese Bilder (z. B. nachdem ihr Datum im Metadaten-Editor geändert wurde).
@@ -394,11 +401,9 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
         if themen is None:
             # Bildmodell lässt sich gerade nicht laden: mit den schon bekannten Themen einordnen. Sonst verlor wegen
             # eines einzigen neuen Themas jedes Bild die Kategorie, die es aus dem Bildinhalt hatte
-            bekannt = [(t, v) for t in e["themen"]
-                       if (v := db.textvektoren([thema_prompt(t)], modelle_.clip_kennung())) is not None]
-            if bekannt:
+            themen = bekannte_themen(db, e, modelle_)
+            if themen is not None:
                 log.warning("Bildmodell nicht verfügbar, neue Themen zählen beim Einordnen noch nicht")
-                themen = Themen([t for t, _ in bekannt], np.concatenate([v for _, v in bekannt]))
     if themen is not None and len(ids) and mat.shape[1] != themen.vektoren.shape[1]:
         log.warning("Bildvektoren passen nicht zum Bildmodell, Inhalt wird beim Einordnen ignoriert")
         themen = None

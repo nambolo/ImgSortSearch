@@ -278,14 +278,16 @@ async function status() {
       ladeProtokolle();
       // umbenannt oder verschoben: Suchergebnis und Detailansicht zeigten sonst weiter die alten Namen und Pfade
       if (e.pfade_geaendert) ergebnisNeu();
+      if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
     if (S.indexLief && !i.laeuft) {
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
       if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
-      // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“
-      if ($("#ansicht-kaputt").classList.contains("aktiv")) ladeKaputt().catch(() => {});
+      // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“.
+      // Gelöschte Bilder sind aus den Dublettengruppen gefallen
+      aussortierAnsichtNeu();
       ladeFilter().catch(() => {}).then(() => {
         personNochDa().catch(() => {}).then(ergebnisNeu);
         // offene Karte: neue Fotos und Jahre zeigen (nach ladeFilter, von dort kommt die Jahresauswahl)
@@ -1319,7 +1321,7 @@ document.addEventListener("keydown", (e) => {
   }
   // markierte Gesichter abwählen, wie in der Suche die Bilder. In einem Feld gehört Esc dem Feld.
   if (e.key === "Escape" && PD.wahl.size && !PD.laeuft && $("#ansicht-personen").classList.contains("aktiv")
-    && !document.activeElement.matches("input:not([type=checkbox]), select")) { PD.wahl.clear(); pdAuswahlZeigen(); return; }
+    && !document.activeElement.matches("input:not([type=checkbox]), select")) { PD.wahl.clear(); PD.spanne = []; pdAuswahlZeigen(); return; }
   if (!$("#ansicht-suche").classList.contains("aktiv")) return;
   if (!$("#vollbild").hidden || !$("#dialog").hidden || !$("#meta").hidden) return;  // nichts darunter verändern
   const feld = document.activeElement;
@@ -1463,7 +1465,8 @@ function zeichneThemen() {
     + (kats.some((k) => k.zusatz) ? `<optgroup label="Zusätzlich">${kats.filter((k) => k.zusatz).map((k) => opt(k, wert)).join("")}</optgroup>` : "");
   $("#themen-gitter").innerHTML = themenDaten.themen.map((t, i) =>
     `<div class="thema" style="border-left-color:${farbeAus(kats, t.kategorie)}">
-      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="Bilder zu diesem Thema anzeigen">${bilderText(t.anzahl)}</span></div>
+      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="${t.offen
+        ? "Das Bildmodell wird noch geladen oder ist nicht verfügbar (siehe Einstellungen)" : "Bilder zu diesem Thema anzeigen"}">${t.offen ? "noch nicht gezählt" : bilderText(t.anzahl)}</span></div>
       <input value="${esc(t.prompt || "")}" data-prompt="${i}" placeholder="Beschreibung für das Bildmodell">
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
       ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="${vorschauUrl(id)}" alt="">`).join("")}</div>` : ""}
@@ -1542,11 +1545,16 @@ $("#kat-neu").onclick = kategorieHinzufuegen;
 $("#neue-kat").addEventListener("keydown", (e) => { if (e.key === "Enter") kategorieHinzufuegen(); });
 $("#thema-neu").onclick = themaHinzufuegen;
 ["#neues-thema", "#neues-thema-prompt"].forEach((s) => $(s).addEventListener("keydown", (e) => { if (e.key === "Enter") themaHinzufuegen(); }));
+// Kategorien der Arbeitszeit-Regel (Einstellungen), die es nicht als Hauptkategorie gibt: die Regel zählt dann nicht
+function arbeitszeitOhneKategorie() {
+  const az = S.einst.arbeitszeit || {};
+  return az.aktiv === false ? [] : [az.kategorie, az.kategorie_freizeit].filter((k) => k && !S.kategorien.includes(k));
+}
 $("#themen-speichern").onclick = async () => {
   // Eingetippt, aber „Hinzufügen“ nicht gedrückt: ging beim Speichern still verloren
   if (!kategorieHinzufuegen() || !themaHinzufuegen()) return;
   const themen = themenDaten.themen.map(({ name, prompt, kategorie }) => ({ name, prompt, kategorie }));
-  const stand = themenStand;
+  const stand = themenStand, vorherOhne = arbeitszeitOhneKategorie();
   const knopf = $("#themen-speichern");
   knopf.disabled = true;  // Doppelklick: nicht zweimal speichern und einordnen
   try {
@@ -1554,7 +1562,11 @@ $("#themen-speichern").onclick = async () => {
     if (themenStand === stand) themenGeaendert = false;
     zeigeThemenStand();
     await ladeGrundlagen();
-    toast("Gespeichert. Bilder werden neu eingeordnet …");
+    // entfernt oder auf „zusätzlich“ gestellt: sonst rutschten Bilder ohne erkennbaren Grund nach „Unklar“
+    const ohne = arbeitszeitOhneKategorie().filter((k) => !vorherOhne.includes(k));
+    if (ohne.length) toast(`Gespeichert. Achtung: Arbeitszeit und Freizeit zählen nicht mehr für ${ohne.map((k) => `„${k}“`).join(" und ")}. `
+      + "In den Einstellungen kannst du dafür eine andere Kategorie wählen.", true);
+    else toast("Gespeichert. Bilder werden neu eingeordnet …");
     setTimeout(status, 800);  // status() frischt Zahlen und Treffer auf, sobald das Einordnen fertig ist
   } catch (e) { toast(e.message, true); } finally { knopf.disabled = false; }
 };
@@ -1727,7 +1739,7 @@ async function ladeVorschlaege() {
   const name = (p) => p.name ? esc(p.name) : "unbenannt";
   $("#pv-liste").innerHTML = r.gruppen.map((g, i) => `<div class="vorschlag" data-i="${i}">
     <div class="pv-person pv-anker"><img src="/api/gesicht/${g.person.titel_gesicht}" alt="" data-p="${g.person.id}">
-      <span>${name(g.person)}</span><small>${bilderText(g.person.bilder)}</small></div>
+      <span title="${name(g.person)}">${name(g.person)}</span><small>${bilderText(g.person.bilder)}</small></div>
     <div class="pv-kandidaten">${g.kandidaten.map((k) => `<label class="pv-person pv-kandidat" title="Ähnlichkeit ${Math.round(k.aehnlichkeit * 100)} %">
       <img src="/api/gesicht/${k.titel_gesicht}" alt="" data-p="${k.id}"><input type="checkbox" ${pvAb.has(`${g.person.id}:${k.id}`) ? "" : "checked"} data-k="${k.id}">
       <small>${bilderText(k.bilder)}</small></label>`).join("")}</div>
@@ -1777,6 +1789,7 @@ async function vergleichZeigen(a, b) {
   if (nr !== PV.vergleichNr) return;  // inzwischen ein anderes Gesicht angeklickt
   const reihe = (liste) => liste.gesichter.map((id) => `<img src="/api/gesicht/${id}" alt="" loading="lazy">`).join("");
   $("#pv-v-a").textContent = `${a.name || "Gruppe"} (${bilderText(a.bilder)})`;
+  $("#pv-v-a").title = a.name || "";  // sehr lange Namen sind in der Zeile gekürzt
   $("#pv-v-b").textContent = `Vorschlag (${bilderText(b.bilder)}, ${Math.round(b.aehnlichkeit * 100)} % ähnlich)`;
   $("#pv-v-a-bilder").innerHTML = reihe(ga);
   $("#pv-v-b-bilder").innerHTML = reihe(gb);
@@ -1789,7 +1802,7 @@ $("#pv-spaeter").onclick = () => {
 };
 
 /* Gesichter einer Person: Fehler finden und korrigieren */
-const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null, laeuft: false };
+const PD = { id: null, name: "", gesichter: [], wahl: new Set(), letzter: null, spanne: [], laeuft: false };
 let personNr = 0;
 async function personOeffnen(id, name, scrollen = true) {
   const nr = ++personNr;
@@ -1797,8 +1810,10 @@ async function personOeffnen(id, name, scrollen = true) {
   if (!scrollen) await mausGedrueckt;  // nur aufgefrischt: der Klick auf ein Gesicht ginge sonst verloren
   if (nr !== personNr) return;  // inzwischen eine andere Person geöffnet oder geschlossen
   // dieselbe Person nur aufgefrischt: markierte Gesichter, die noch da sind, bleiben markiert
-  const bleibt = PD.id === id && !$("#person-detail").hidden ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
-  Object.assign(PD, { id, name, gesichter: r.gesichter, gesamt: r.gesamt, letzter: null });
+  const dieselbe = PD.id === id && !$("#person-detail").hidden;
+  const bleibt = dieselbe ? r.gesichter.filter((g) => PD.wahl.has(g.id)).map((g) => g.id) : [];
+  Object.assign(PD, { id, name, gesichter: r.gesichter, gesamt: r.gesamt });
+  if (!dieselbe) Object.assign(PD, { letzter: null, spanne: [] });
   PD.wahl.clear();
   bleibt.forEach((g) => PD.wahl.add(g));
   $("#pd-titel").textContent = `${name || "Unbenannte Person"} · ${anzahlText(r.gesamt, "Gesicht", "Gesichter")}`
@@ -1817,14 +1832,17 @@ async function personOeffnen(id, name, scrollen = true) {
         vollbildZeigen(ansichtUrl(PD.gesichter[i].bild_id, 2000));
         return;
       }
-      if (e.shiftKey && PD.letzter != null) {
-        const [a, b] = [Math.min(PD.letzter, i), Math.max(PD.letzter, i)];
-        for (let k = a; k <= b; k++) PD.wahl.add(PD.gesichter[k].id);
+      const ids = PD.gesichter.map((g) => g.id), anfang = ids.indexOf(PD.letzter);
+      if (e.shiftKey && anfang >= 0) {
+        // wie in der Suche (waehle): der Anfang bleibt fest, ein kürzerer Bereich nimmt die zu viel markierten wieder weg
+        PD.spanne.forEach((g) => PD.wahl.delete(g));
+        PD.spanne = ids.slice(Math.min(anfang, i), Math.max(anfang, i) + 1).filter((g) => !PD.wahl.has(g));
+        PD.spanne.forEach((g) => PD.wahl.add(g));
       } else {
-        const gid = PD.gesichter[i].id;
-        PD.wahl.has(gid) ? PD.wahl.delete(gid) : PD.wahl.add(gid);
+        PD.wahl.has(ids[i]) ? PD.wahl.delete(ids[i]) : PD.wahl.add(ids[i]);
+        PD.letzter = ids[i];
+        PD.spanne = [];
       }
-      PD.letzter = i;
       pdAuswahlZeigen();
     };
   });
@@ -1837,6 +1855,7 @@ async function personOeffnen(id, name, scrollen = true) {
     `<option value="neu">Neue Person …</option>`;
   pdAuswahlZeigen();
   $("#person-detail").hidden = false;
+  if (!dieselbe) $("#pd-gesichter").scrollTop = 0;  // die unsichersten stehen oben, die Scrollstelle galt der vorigen Person
   if (scrollen) $("#person-detail").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 function pdAuswahlZeigen() {
@@ -2028,6 +2047,12 @@ function sortierVorschauPruefen() {
   if (sortierVorschauStand === null) return;
   $("#s-ergebnis-titel").textContent = sortierStand() === sortierVorschauStand ? "Vorschau" : "Vorschau (Einstellungen seitdem geändert)";
 }
+// Bilder der gezeigten Vorschau wurden inzwischen aussortiert
+function sortierVorschauVeraltet(anzahl) {
+  if (!anzahl || sortierVorschauStand === null) return;
+  sortierVorschauStand = null;
+  $("#s-ergebnis-titel").textContent = "Vorschau (seitdem wurden Bilder aussortiert)";
+}
 // capture: „Wählen …“ löst ein input-Ereignis aus, das nicht nach oben steigt
 ["input", "change"].forEach((art) => $("#ansicht-sortieren").addEventListener(art, sortierVorschauPruefen, true));
 
@@ -2208,6 +2233,13 @@ async function trefferAuffrischen() {
   if (await ladeFilter().catch(() => false)) filterGeaendert(); else ergebnisNeu();
 }
 
+// Indexlauf oder Sortieren fertig, während Dubletten oder Kaputte Dateien offen sind: Liste mit neuen Pfaden holen.
+// Mit den alten Ordnern traf „Gewählte Ordner bereinigen“ nur noch einen Teil der angekündigten Dateien
+function aussortierAnsichtNeu() {
+  if ($("#ansicht-dubletten").classList.contains("aktiv")) ladeDubletten().catch(() => {});
+  if ($("#ansicht-kaputt").classList.contains("aktiv")) ladeKaputt().catch(() => {});
+}
+
 // aussortierte Bilder sind nicht mehr im Index: Suchergebnis und Zähler sonst veraltet.
 // Eine Suche per Foto bleibt bestehen, die aussortierten Bilder fallen nur heraus.
 function ergebnisOhne(ids) {
@@ -2355,6 +2387,7 @@ function zeigeDublettenStatus(d) {
       + (d.ergebnis.gespeichert ? " Gespeichertes Ergebnis, bereits aussortierte oder verschobene Bilder sind herausgenommen. Neue Dubletten findet „Erneut suchen“." : "")
       + (d.ergebnis.zurueckgelegt ? " Seitdem wurden aussortierte Dateien zurückgelegt: „Erneut suchen“ bezieht sie wieder ein." : "");
     D.gruppen = d.ergebnis.gruppen;
+    D.zurueckgelegt = !!d.ergebnis.zurueckgelegt;
     // Auswahl merken, solange die Gruppe noch da ist. Ein neues Suchergebnis vergibt die Nummern neu: dann von
     // vorn. Erst hier leeren, nicht beim Start der Suche: bis dahin sind die alten Gruppen noch bedienbar.
     if (D.stand !== d.ergebnis.zeit) { D.wahl = new Map(); D.stand = d.ergebnis.zeit; }
@@ -2489,7 +2522,7 @@ function zeichneDubletten() {
   dubSperren();
   if (!D.gruppen.length) {
     // nach dem Bereinigen der letzten Gruppe hieß es, es seien keine gefunden worden
-    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${D.hatte === D.stand ? "Alle Gruppen sind erledigt. Neue Dubletten findet „Erneut suchen“." : "Keine Dubletten gefunden."}</div>`;
+    $("#d-gruppen").innerHTML = `<div class="karte hinweis">${D.zurueckgelegt ? "Keine Gruppen mehr in der Liste. Die zurückgelegten Dateien findet „Erneut suchen“." : D.hatte === D.stand ? "Alle Gruppen sind erledigt. Neue Dubletten findet „Erneut suchen“." : "Keine Dubletten gefunden."}</div>`;
     return;
   }
   if (!gr.length) {
@@ -2619,15 +2652,16 @@ async function dubBereinigen(gruppen, teil = false) {
     const m = r.erledigt.length;
     if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`);
     else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
-    await ladeDubletten();
+    await ladeDubletten();  // vor der Mitteilung: dahinter stand sonst weiter „Dateien werden aussortiert …“
     if ($("#d-filter").value === "ordner" && !D.ordnerWeg.size) {
       // die gewählten Ordner sind jetzt sauber: sonst bliebe nur „Keine Gruppen in gewählten Ordnern“ stehen
       $("#d-filter").value = "";
       zeichneDubletten();
     }
     ergebnisOhne(r.erledigt);
+    sortierVorschauVeraltet(m);
     status();
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
   } catch (e) {
     D.arbeitet = false;
     toast(e.message, true);
@@ -2722,7 +2756,7 @@ function zeigeKaputtStatus(d) {
   KD.wahl = new Set([...KD.wahl].filter((i) => ids.has(i)));
   const kaputt = KD.dateien.filter((f) => f.schwere === "kaputt").length;
   $("#k-zaehler").innerHTML = u.geprueft ? `
-    <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.gruendlich < u.geprueft ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
+    <div><b>${u.geprueft.toLocaleString("de")}</b>geprüft${u.nur_schnell ? ` <small class="hinweis">(${u.gruendlich.toLocaleString("de")} gründlich)</small>` : ""}</div>
     <div><b>${kaputt.toLocaleString("de")}</b>kaputt</div>
     <div><b>${(KD.dateien.length - kaputt).toLocaleString("de")}</b>beschädigt</div>
     ${u.uebersprungen ? `<div title="Nur in der Cloud oder gesperrt, beim nächsten Lauf wieder dran"><b>${u.uebersprungen.toLocaleString("de")}</b>nicht prüfbar</div>` : ""}` : "";
@@ -2880,14 +2914,15 @@ $("#k-aussortieren").onclick = async () => {
     kaputtArbeitet("");
     const m = r.erledigt.length;
     const heil = r.in_ordnung || 0;  // seit der Prüfung ersetzt oder repariert
-    if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})`
-      + (heil ? `. ${heil.toLocaleString("de")} ${heil === 1 ? "ist inzwischen in Ordnung und bleibt" : "sind inzwischen in Ordnung und bleiben"} liegen.` : ""));
-    else if (r.fehlen) toast(`${r.fehlen === 1 ? "Die Datei gibt" : "Die Dateien gibt"} es nicht mehr, aus der Liste genommen.`);
-    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
+    const heilText = heil ? ` ${heil.toLocaleString("de")} ${heil === 1 ? "ist inzwischen in Ordnung und bleibt" : "sind inzwischen in Ordnung und bleiben"} liegen.` : "";
+    if (m) toast(`${m.toLocaleString("de")} ${m === 1 ? "Datei" : "Dateien"} aussortiert (${gbText(r.bytes)})${heil ? "." : ""}${heilText}`);
+    else if (r.fehlen) toast(`${anzahlText(r.fehlen, "Datei gibt", "Dateien gibt")} es nicht mehr, aus der Liste genommen.${heilText}`);
     r.erledigt.forEach((i) => KD.wahl.delete(i));
     await ladeKaputt();
     ergebnisOhne(r.erledigt);
+    sortierVorschauVeraltet(m);
     status();
+    if (r.fehler.length) await mitteilung("Nicht alles hat geklappt", meldungenHtml(r.fehler, r.fehler_anzahl));
   } catch (e) {
     kaputtArbeitet("");
     toast(e.message, true);
@@ -2906,7 +2941,7 @@ $("#k-starten").onclick = async (ev) => {
     } else if (!anhalten) {
       const alles = $("#k-alles").checked, modus = $("input[name=k-modus]:checked").value;
       const u = d.ueberblick;
-      if (!alles && u.gesamt && !u.uebersprungen && (modus === "schnell" ? u.geprueft : u.gruendlich) >= u.gesamt) {
+      if (!alles && u.gesamt && !u.uebersprungen && u.geprueft >= u.gesamt && (modus === "schnell" || !u.nur_schnell)) {
         toast("Alle Bilder sind schon geprüft und unverändert. Zum Wiederholen „Alles neu prüfen“ einschalten.");
         return;
       }

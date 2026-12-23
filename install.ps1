@@ -346,7 +346,8 @@ if (-not (ExiftoolLaeuft $exDir)) {   # fehlt oder ist unvollstaendig
 
 # Gewaehlte Beschleunigung als Voreinstellung merken (in der Oberflaeche aenderbar)
 $einst = Join-Path $Daten "einstellungen.json"
-if (-not (Test-Path $einst)) {
+# Fehlt sie, gibt es aber den vorigen Stand, holt das Programm ihn beim Start zurueck: nicht mit einer leeren verdecken
+if (-not (Test-Path $einst) -and -not (Test-Path "$einst.sicherung")) {
     Set-Content -Path $einst -Value ('{"beschleunigung": "' + $(if ($Beschleunigung -eq "cpu") { "cpu" } else { "auto" }) + '"}') -Encoding ASCII
 }
 

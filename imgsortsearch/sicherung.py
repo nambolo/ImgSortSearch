@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import dateipruefung
-from .datenbank import Datenbank, ist_beschaedigt
+from .datenbank import Datenbank, ist_beschaedigt, neue_nummern
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,10 @@ ALTE_BEHALTEN = 7        # frühere Stände (einer je Tag)
 # Automatisch zugeordnete Gesichter je Person: so viele der besten genügen, um die übrigen wiederzuerkennen.
 # Vom Nutzer bestätigte, abgelehnte und "kein Gesicht" kommen immer alle mit.
 GESICHTER_JE_PERSON = 300
+# So viele Nummern nach der Wiederherstellung überspringen: seit der Sicherung vergebene stehen noch in Protokollen und
+# in den aufgehobenen Einträgen aussortierter Bilder (ausgetragen.py). Bekam sie eine andere Person, holte Rückgängig
+# deren Gesichter unter falschem Namen zurück
+NUMMERN_LUECKE = 1_000_000
 TABELLEN = ("bilder", "personen", "gesichter", "bild_zusatz", "personen_verschieden", "gesicht_abgelehnt",
             "dateipruefung", "protokolle", "meta")
 
@@ -248,6 +252,10 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
         dateipruefung.schema(db)
         _einspielen(db, stand, info)
         _laeufe_nachtragen(db, index.parent / "protokolle", info["zeit"])
+        try:
+            _pfade_nachfuehren(db, index.parent / "protokolle", info["zeit"])
+        except Exception:  # Zugabe: daran darf die Wiederherstellung nicht scheitern
+            log.exception("Pfade verschobener Bilder nicht nachgeführt")
         db.abfrage("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         db.schliessen()
@@ -304,6 +312,49 @@ def _laeufe_nachtragen(db: Datenbank, ordner: Path, seit: str) -> None:
         log.info("%d Läufe seit der letzten Sicherung aus den Protokollen nachgetragen", len(neu))
 
 
+def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
+    """Bilder, die seit der Sicherung sortiert (verschoben) oder zurückgeholt wurden, stehen in ihr noch unter dem alten
+    Pfad. Der nächste Indexlauf hielt sie für gelöscht: Kategorien von Hand und Personen gingen verloren."""
+    from .sortieren import _schon_zurueck, protokoll_zeilen  # erst hier: lädt vieles nach
+    vor, zurueck = [], []  # (Zeit, Reihenfolge, von, nach)
+    for datei in ordner.glob("*.jsonl"):
+        if datei.name.startswith(("dubletten-", "kaputt-", "gerettet-")):  # Aussortiertes gehört nicht in den Index
+            continue
+        try:
+            zeilen = protokoll_zeilen(datei.read_text("utf-8", errors="replace"))
+        except OSError:
+            continue
+        erledigt = _schon_zurueck(datei)
+        for n, zeile in enumerate(zeilen):
+            if '"verschoben"' not in zeile:
+                continue
+            try:
+                e = json.loads(zeile)
+            except ValueError:
+                continue
+            if e.get("op") != "verschoben" or not e.get("quelle") or not e.get("ziel"):
+                continue
+            zeit = str(e.get("zeit") or "")
+            if zeit >= seit:
+                vor.append((zeit, datei.name, n, e["quelle"], e["ziel"]))
+            if n in erledigt:
+                zurueck.append((zeit, datei.name, n, e["ziel"], e["quelle"]))
+    if not vor and not zurueck:
+        return
+    alt = {r["id"]: r["pfad"] for r in db.abfrage("SELECT id, pfad FROM bilder")}
+    wo = {pfad: i for i, pfad in alt.items()}
+    for *_, von, nach in sorted(vor) + sorted(zurueck, reverse=True):
+        if von in wo and nach not in wo:
+            wo[nach] = wo.pop(von)
+    neu = [(pfad, i) for pfad, i in wo.items() if pfad != alt[i] and os.path.isfile(pfad) and not os.path.isfile(alt[i])]
+    if neu:
+        belegt = set(alt.values()) - {alt[i] for _, i in neu}
+        neu = [(pfad, i) for pfad, i in neu if pfad not in belegt]
+        with db.verbindung() as v:
+            v.executemany("UPDATE bilder SET pfad=? WHERE id=?", neu)
+        log.info("%d seit der Sicherung verschobene Bilder unter ihrem neuen Pfad eingetragen", len(neu))
+
+
 def _einspielen(db: Datenbank, stand: Path, info: dict) -> None:
     con = db._con()
     con.execute("PRAGMA foreign_keys=OFF")
@@ -316,6 +367,8 @@ def _einspielen(db: Datenbank, stand: Path, info: dict) -> None:
                 if spalten:
                     v.execute(f"INSERT OR REPLACE INTO main.{t} ({spalten}) SELECT {spalten} FROM s.{t}")
             v.execute("UPDATE main.bilder SET fehler=?", (WIEDERHERGESTELLT,))
+            for t in ("personen", "gesichter", "bilder"):
+                neue_nummern(v, t, NUMMERN_LUECKE)
             # aus einem beschädigten Index Gerettetes kann lückenhaft sein: keine Verweise ins Leere
             v.execute("DELETE FROM main.gesichter WHERE bild_id NOT IN (SELECT id FROM main.bilder)")
             v.execute("UPDATE main.gesichter SET person_id=NULL, person_fest=0 WHERE person_id NOT IN (SELECT id FROM main.personen)")
