@@ -712,6 +712,20 @@ def _zurueckholen(sicherung: Path, ziel: Path) -> None:
         pass
 
 
+def _text_ersetzen(datei: Path, text: str) -> None:
+    """Vorhandene Datei neu schreiben, in einem Schritt: bei voller Platte bleibt die alte Fassung ganz."""
+    tmp = datei.with_name(datei.name + TEIL_ENDUNG)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, datei)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def vorhanden(p: Path) -> bool:
     """Wie Path.exists(). Lässt sich das nicht feststellen (Lesefehler der Platte, keine Rechte, Netzwerk gestört),
     wirft exists() einen Fehler: eine einzige solche Datei ließ dann den ganzen Vorgang scheitern. Sie zählt als da."""
@@ -1051,25 +1065,38 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         # vorher sichern, damit Rückgängig sie wiederherstellt
                         sicherungs_ordner.mkdir(parents=True, exist_ok=True)
                         sich = sicherungs_ordner / f"{n}.xmp"
-                        if shutil.which("exiftool"):
-                            shutil.copy2(xmp, sich)
-                            if exif is None:
-                                exif = _Exiftool()
-                            try:
-                                _einbetten(xmp, a, False, exif, schlagwoerter, ueberschreiben)
-                            except RuntimeError as ex:  # z. B. kaputte XMP: das Bild selbst ist trotzdem gut
-                                fehler.append(f"{a.pfad}: Tags nicht in die vorhandene XMP-Datei geschrieben ({ex})")
-                        elif _ist_eigene_xmp(xmp):
-                            if xmp.read_text("utf-8") != xmp_sidecar(a, schlagwoerter):
+                        gesichert = False
+                        try:
+                            if shutil.which("exiftool"):
                                 shutil.copy2(xmp, sich)
-                                xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
-                        else:
-                            fehler.append(f"{a.pfad}: Neben dem Bild liegt schon eine XMP-Datei (z. B. von Lightroom). "
-                                          "Um Tags darin zu ergänzen, wird exiftool gebraucht.")
-                        if sich.exists() and xmp.read_bytes() != sich.read_bytes():
-                            schreibe({"op": "xmp_ergaenzt", "ziel": str(xmp), "sicherung": str(sich),
-                                      "stand": _stand(xmp)})
-                        else:
+                                gesichert = True
+                                if exif is None:
+                                    exif = _Exiftool()
+                                try:
+                                    _einbetten(xmp, a, False, exif, schlagwoerter, ueberschreiben)
+                                except RuntimeError as ex:  # z. B. kaputte XMP: das Bild selbst ist trotzdem gut
+                                    fehler.append(f"{a.pfad}: Tags nicht in die vorhandene XMP-Datei geschrieben ({ex})")
+                            elif _ist_eigene_xmp(xmp):
+                                if xmp.read_text("utf-8") != xmp_sidecar(a, schlagwoerter):
+                                    shutil.copy2(xmp, sich)
+                                    gesichert = True
+                                    _text_ersetzen(xmp, xmp_sidecar(a, schlagwoerter))
+                            else:
+                                fehler.append(f"{a.pfad}: Neben dem Bild liegt schon eine XMP-Datei (z. B. von "
+                                              "Lightroom). Um Tags darin zu ergänzen, wird exiftool gebraucht.")
+                            ergaenzt = sich.exists() and xmp.read_bytes() != sich.read_bytes()
+                            if ergaenzt:
+                                schreibe({"op": "xmp_ergaenzt", "ziel": str(xmp), "sicherung": str(sich),
+                                          "stand": _stand(xmp)})
+                        except BaseException:
+                            # z. B. Protokoll nicht schreibbar: ohne Eintrag holte Rückgängig die Fassung von vorher
+                            # nie zurück
+                            if gesichert:
+                                _zurueckholen(sich, xmp)
+                            else:
+                                sich.unlink(missing_ok=True)  # Sicherung selbst nur halb geschrieben
+                            raise
+                        if not ergaenzt:
                             if sich.exists():  # gleicher Inhalt noch einmal geschrieben: auch die Zeit wie vorher,
                                 shutil.copystat(sich, xmp)  # sonst hält Rückgängig die Datei für bearbeitet
                                 sich.unlink()
@@ -1148,7 +1175,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             except Exception as ex:
                 zaehler["fehler"] += 1
                 fehler.append(f"{a.pfad}: {fehler_text(ex, a.pfad)}{_zu_lang(neu, ex)}")
-                if not neu.exists():  # nicht angekommen: ein gleiches Bild danach ist dort noch nicht vorhanden
+                if not vorhanden(neu):  # nicht angekommen: ein gleiches Bild danach ist dort noch nicht vorhanden
                     belegt.pop(neu, None)
             finally:
                 # Rückgängig löscht nur, was seitdem niemand verändert hat (z. B. in Lightroom bearbeitet).
@@ -1256,7 +1283,7 @@ def _spaeter_geaendert(eintraege: list[dict], protokolle) -> dict[Path, set[str]
                 erg.setdefault(datei, set()).add(plaetze[e["quelle"]])
             if op in ("verschoben", "kopie") and ziel in ziele and vorhanden(ziel):
                 erg.setdefault(datei, set()).add(_bild_von(ziel))
-            elif op in ("eingebettet", "xmp_ergaenzt") and Path(e.get("sicherung") or "").is_file():
+            elif op in ("eingebettet", "xmp_ergaenzt") and e.get("sicherung") and vorhanden(e["sicherung"]):
                 treffer = set(veraendert.get(tuple(e.get("stand") or ()), ()))
                 if ziel in beschrieben and vorhanden(ziel):
                     treffer.add(ziel)
@@ -1337,6 +1364,19 @@ def _schon_zurueck(protokoll: Path) -> set[int]:
         return set()
 
 
+def _zurueckgesetzt(protokoll: Path) -> dict[str, list]:
+    """XMP-Dateien, die ein unvollständiges Rückgängig schon wiederhergestellt hat -> Stand danach."""
+    erg = {}
+    try:
+        for z in _merkdatei(protokoll).read_text("utf-8").split("\n"):
+            if z.startswith("{"):
+                e = json.loads(z)
+                erg[e["ziel"]] = e["stand"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return erg
+
+
 def _offene_zeilen(protokoll: Path) -> list[str]:
     """Zeilen des Protokolls ohne die, die schon zurückgenommen sind. OSError, wenn es nicht lesbar ist."""
     erledigt = _schon_zurueck(protokoll)
@@ -1410,6 +1450,18 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     for e in eintraege:
         if e.get("stand") and e.get("op") in ("kopie", "sidecar", "stand"):
             staende[e["ziel"]] = e["stand"]
+    for e in eintraege:
+        if e["nr"] not in schon_zurueck:
+            continue
+        if e.get("op") == "verschoben" and echt and e.get("quelle") and e.get("ziel") \
+                and vorhanden(e["quelle"]) and not vorhanden(e["ziel"]):
+            # Endete das Programm mitten im ersten Versuch (Absturz, Stromausfall), erfuhr der Index die Pfade der
+            # schon zurückgelegten Bilder nie. Kennt er sie schon, ändert die Meldung nichts
+            pfad_aenderungen.append((e.get("bild_id"), e["ziel"], e["quelle"]))
+
+    # Kopie einer XMP-Datei: der erste Versuch hat sie auf die Fassung vor dem Ergänzen gesetzt, konnte sie dann aber
+    # nicht löschen. Sie gilt nicht als seit dem Lauf verändert, sonst bliebe sie für immer liegen
+    staende.update({z: s for z, s in _zurueckgesetzt(protokoll).items() if z in staende})
 
     def veraendert(ziel: Path) -> bool:
         soll = staende.get(str(ziel))
@@ -1423,11 +1475,13 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
 
     merker = None
 
-    def erledigt(e: dict) -> None:
+    def erledigt(e: dict, stand: list | None = None) -> None:
         nonlocal merker
         try:
             merker = merker or open(_merkdatei(protokoll), "a", encoding="utf-8")
             merker.write(f"{e['nr']}\n")
+            if stand:
+                merker.write(json.dumps({"ziel": e["ziel"], "stand": stand}, ensure_ascii=False) + "\n")
             merker.flush()
         except OSError:  # Platte voll: ohne Merker wie früher
             pass
@@ -1543,7 +1597,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                         # in einem Schritt: bei voller Platte blieb sonst eine halbe XMP-Datei stehen, die der
                         # nächste Versuch für seitdem bearbeitet hielt
                         _zurueckholen(sicherung, ziel)
-                        erledigt(e)
+                        erledigt(e, _stand(ziel))
             elif op == "einbetten_beginn":
                 # Lauf brach mitten im Schreiben ab (kein "eingebettet" danach): Sicherung dieses Laufs zurück
                 sicherung = Path(e["sicherung"])

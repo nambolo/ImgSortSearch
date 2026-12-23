@@ -35,7 +35,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, TiffImagePlugin, UnidentifiedImageError
 
 from . import modelle  # noqa: F401  (HEIC-Unterstützung und Pixelgrenze registrieren)
 from .datenbank import Datenbank
@@ -251,14 +251,33 @@ def _luecken(d: bytes, a: int, b: int, erg: dict) -> None:
 
 def _jpeg_lesbarer_teil(d: bytes, kante: int = 512):
     """Entschlüsselt, was von einem abgeschnittenen JPEG da ist (fehlendes Ende = grau)."""
-    img = Image.open(io.BytesIO(d + b"\xff\xd9"))
-    if kante:
-        w, h = img.size
-        f = kante / max(w, h, 1)
-        if f < 1:
-            img.draft("RGB", (max(1, int(w * f)), max(1, int(h * f))))
-    img.load()
-    return img
+    def lesen(daten: bytes):
+        img = Image.open(io.BytesIO(daten + b"\xff\xd9"))
+        if kante:
+            w, h = img.size
+            f = kante / max(w, h, 1)
+            if f < 1:
+                img.draft("RGB", (max(1, int(w * f)), max(1, int(h * f))))
+        img.load()
+        return img
+
+    try:
+        return lesen(d)
+    except Exception:
+        # Progressives JPEG, das mitten in einer Tabelle zwischen zwei Durchgängen endet: die Durchgänge davor sind
+        # vollständig, das Bild ist nur weniger scharf. Also vor dem angefangenen Abschnitt enden
+        ende = len(d)
+        for _ in range(4):
+            ende = d.rfind(b"\xff", 2, ende)
+            while ende > 0 and (ende + 1 >= len(d) or d[ende + 1] in (0x00, 0xFF) or 0xD0 <= d[ende + 1] <= 0xD7):
+                ende = d.rfind(b"\xff", 2, ende)
+            if ende <= 0:
+                break
+            try:
+                return lesen(d[:ende])
+            except Exception:
+                continue
+        raise
 
 
 def _anteil_erhalten(img: Image.Image) -> float:
@@ -337,6 +356,8 @@ def pruefen(pfad: Path, modus: str = "gruendlich") -> dict | None:
                     return dict(erg, modus="schnell")
                 f.seek(0)
             daten = f.read()
+    except MemoryError:
+        return dict(_befund("ok", "Zu groß für den Arbeitsspeicher, nicht entschlüsselt"), modus=modus)
     except PermissionError as ex:
         return dict(_befund("gesperrt", f"Zugriff verweigert: {ex}"), modus=modus)
     except OSError as ex:
@@ -424,11 +445,31 @@ def _gruendlich(d: bytes) -> dict:
     except MemoryError:
         return _befund("ok", "Zu groß für den Arbeitsspeicher, nicht entschlüsselt")
     except Exception as ex:
+        if fmt == "tiff" and isinstance(ex, UnidentifiedImageError) and _tiff_vollstaendig(d):
+            # z. B. HDR-Bilder mit Kommazahlen: Pillow kennt die Art nicht, die Datei ist aber heil
+            return _befund("ok", "Seltene TIFF-Art, nur auf Vollständigkeit geprüft")
         art = _fehlerart(ex)
         if fmt == "webp" and int.from_bytes(d[4:8], "little") + 8 > len(d):
             art = "abgeschnitten"
         return _befund(art, _text(ex), {"art": "versuch"})
     return _befund("ok")
+
+
+def _tiff_vollstaendig(d: bytes) -> bool:
+    """Liegen alle Bilddaten, die das erste Verzeichnis nennt, in der Datei?"""
+    try:
+        verz = TiffImagePlugin.ImageFileDirectory_v2(d[:8])
+        f = io.BytesIO(d)
+        f.seek(verz.next)
+        verz.load(f)
+        for anfang, laenge in ((273, 279), (324, 325)):  # Streifen, Kacheln
+            if anfang in verz and laenge in verz:
+                a, b = verz[anfang], verz[laenge]
+                return (len(a) == len(b) > 0 and all(x > 0 and x + y <= len(d) for x, y in zip(a, b))
+                        and any(not _ist_null(d[x:x + y]) for x, y in zip(a, b)))
+    except Exception:
+        pass
+    return False
 
 
 def _gif_vollstaendig(d: bytes) -> bool:
