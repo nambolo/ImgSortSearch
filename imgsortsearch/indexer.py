@@ -634,6 +634,9 @@ class Indexer:
 
         # Nach einem Schaden aus der Sicherung (nur Pfad, Kategorie, Personen): Metadaten in jedem Fall lesen
         einlesen = {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE fehler=?", (WIEDERHERGESTELLT,))}
+        # Früher übernommene Daten in ferner Zukunft (verstellte Kamerauhr): noch einmal lesen, danach gibt es sie nicht mehr
+        einlesen |= {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE datum>=?",
+                                                      (str(metadata.spaetestes_jahr() + 1),))}
 
         bekannt = self._schreibweise_angleichen(bekannt, gefunden)
 
