@@ -17,6 +17,7 @@ import traceback
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from . import metadata, modelle, personen
 from .drossel import Drossel
@@ -36,7 +37,7 @@ VORLADEN_STAPEL = 2
 METADATEN_THREADS = max(2, min(4, (os.cpu_count() or 2) // 2))
 METADATEN_STAPEL = 200
 HAENGT = "Datei reagiert nicht beim Lesen"  # steht in bilder.fehler
-DATUM_STAND = "datum_nachgeholt2"  # Eintrag in meta; neuer Name, wenn metadata.py mehr Datumsangaben erkennt
+DATUM_STAND = "datum_nachgeholt3"  # Eintrag in meta; neuer Name, wenn metadata.py mehr Datumsangaben erkennt
 LEER_AB = 10  # so viele Bilder auf einen Schlag weg, und der Bilder-Ordner ist ganz leer: nicht austragen
 HAENGT_ZEITLIMIT = 15.0  # Sekunden beim erneuten Versuch in einem späteren Lauf
 
@@ -744,6 +745,7 @@ class Indexer:
             self._datum_nachholen(datum_offen)
         if not self._stop.is_set():
             self._raw_drehung_nachholen()
+            self._schlagwoerter_nachholen()
         # ältere Indexe: Bilder, die nie analysiert werden konnten, hatten keinen Suchtext
         if not self._stop.is_set():
             self.db.suchtext_aktualisieren_viele(
@@ -927,6 +929,22 @@ class Indexer:
                 return
             self.db.meta_setzen(DATUM_STAND, str(teil[-1][0]))
         self.db.meta_setzen(DATUM_STAND, "fertig")
+
+    def _schlagwoerter_nachholen(self) -> None:
+        """Einmalig: falsch gelesene Umlaute in schon eingelesenen Schlagwörtern (siehe metadata.umlaute_retten)."""
+        if self.db.meta("schlagwort_umlaute") == "1":
+            return
+        with self.db.schreib_lock:
+            neu = []
+            for r in self.db.abfrage("SELECT id, schlagwoerter FROM bilder WHERE schlagwoerter != ''"):
+                alt = r["schlagwoerter"].split(", ")
+                gut = [metadata.umlaute_retten(w) for w in alt]
+                if gut != alt:
+                    neu.append((", ".join(sorted(set(gut))), r["id"]))
+            with self.db.verbindung() as v:
+                v.executemany("UPDATE bilder SET schlagwoerter=? WHERE id=?", neu)
+        self.db.suchtext_aktualisieren_viele(i for _, i in neu)
+        self.db.meta_setzen("schlagwort_umlaute", "1")
 
     def _raw_drehung_nachholen(self) -> None:
         """Einmalig: hochkant aufgenommene RAW-Bilder lagen bisher quer (siehe modelle.bild_laden), samt Vorschau,
@@ -1113,7 +1131,7 @@ class Indexer:
             self._setze(gesamt=len(offen))
             if not offen:
                 return
-        stapel = int(e["clip"].get("stapel", 16))
+        stapel = max(1, int(e["clip"].get("stapel", 16)))  # 0 in der Einstellungsdatei: jeder Lauf brach ab
         self._gesicht_fehler = FehlerFolge(grenze=5)  # je Bild
         self._besch_fehler = FehlerFolge(grenze=3)    # je Stapel bzw. Einzelversuch
         self._ocr_fehler = FehlerFolge(grenze=5)      # je Bild
@@ -1230,7 +1248,7 @@ class Indexer:
     def _clip_stapel(self, clip, brauchen: list, tensoren: dict) -> tuple[list, np.ndarray]:
         """Bildvektoren für einen Stapel: (Bilder, Vektoren). Scheitert er, einzeln versuchen: ein einziges Bild, an
         dem das Modell scheitert, brach sonst jeden Lauf an derselben Stelle ab, und der Rest kam nie dran.
-        Scheitern alle, liegt es am Modell: dann bricht der Lauf wie bisher mit der Meldung ab."""
+        Scheitert auch ein Probebild, liegt es am Modell: dann bricht der Lauf mit der Meldung ab."""
         eingaben = [tensoren.pop(z["id"], img) for z, img in brauchen]
         try:
             return brauchen, clip.bilder(eingaben)
@@ -1245,8 +1263,13 @@ class Indexer:
                     self._fehler(f"Bildanalyse {Path(z['pfad']).name}: {ex}")
                     self._gesperrt.add(z["id"])  # in diesem Lauf nicht noch einmal, beim nächsten wieder
                     self._fehlt.add(z["id"])
-            if not gut and len(brauchen) > 1:
-                raise letzter
+            if not gut:
+                # Zwei unbrauchbare Bilder allein im Stapel: das hielt jeder Lauf für ein kaputtes Modell und brach vor dem
+                # Einordnen ab. Ein Probebild zeigt, woran es liegt
+                try:
+                    clip.bilder([Image.new("RGB", (224, 224), "gray")])
+                except Exception:
+                    raise letzter from None
             return gut, (np.stack(vek) if vek else np.zeros((0, 0), dtype=np.float32))
 
     def _bild_vorbereiten(self, z, zeiten: "Zeitmessung", clip=None, tensoren: dict | None = None):
