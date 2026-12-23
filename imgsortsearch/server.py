@@ -1444,12 +1444,13 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         _nicht_beim_sortieren()  # die Pfade im Index hinken dann hinterher: gerade verschobene Bilder „fehlten“
         s = dict(z.e["sortieren"], **daten.get("einstellungen", {}))
         _sortier_ziel_pruefen(s)
+        stand = _laeufe_stand()  # vorher: ein Lauf während der Berechnung macht die Vorschau hinfällig
         try:
             erg = sortieren.ausfuehren(_auftraege(daten.get("nur"), s, daten.get("ids")), s,
                                        daten_ordner() / "protokolle", echt=False)
         except ValueError as ex:
             raise HTTPException(400, str(ex))
-        return erg
+        return dict(erg, laeufe=stand)
 
     @app.post("/api/sortieren/ausfuehren")
     def sortieren_start(daten: dict = Body(...)):
@@ -2263,6 +2264,24 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             laeuft = z.sortier_status["laeuft"]
         if laeuft:
             raise HTTPException(409, "Das Sortieren läuft noch. Bitte warten, bis es fertig ist.")
+
+    @app.get("/api/dateien-sperre")
+    def dateien_sperre(fuer: str):
+        """Warum sich gerade nicht sortieren, aussortieren oder zurücknehmen lässt (leer: geht). Die Oberfläche fragt
+        vor der Rückfrage; entscheidend bleiben die Prüfungen beim Ausführen selbst."""
+        if fuer not in ("sortieren", "rueckgaengig", "dubletten", "kaputt"):
+            raise HTTPException(400, "Unbekannter Vorgang")
+        if grund := z.dateien_sperre():
+            return {"grund": grund}
+        if fuer in ("sortieren", "rueckgaengig") and z.indexer.status["laeuft"]:
+            return {"grund": "Der Index wird gerade erstellt. Bitte warten oder den Lauf anhalten."}
+        try:
+            if fuer != "kaputt":  # kaputte Dateien darf man auch während der Dublettensuche aussortieren
+                _nicht_bei_dublettensuche()
+            _nicht_bei_dateipruefung()
+        except HTTPException as ex:
+            return {"grund": ex.detail}
+        return {"grund": ""}
 
     # ------------------------------------------------------------ Kaputte Dateien
 

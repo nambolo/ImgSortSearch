@@ -313,8 +313,13 @@ async function status() {
     if (S.laeufe !== undefined && s.laeufe !== S.laeufe) {
       if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle().catch(() => {});
       aussortierAnsichtNeu();
+      // fertig: auch das Suchergebnis, in einem zweiten Fenster blieben aussortierte Bilder sonst darin stehen
+      if (!sortLaeuft && !s.laeufe.split("-")[3]) ergebnisNeu();
     }
     S.laeufe = s.laeufe;
+    if (sortierVorschauStand !== null && s.laeufe !== sortierVorschauLaeufe) {
+      sortierVorschauVeraltet(1, "kam ein Lauf dazu oder wurde zurückgenommen");
+    }
     // Einstellungen offen: Zeit und Zahlen der letzten Sicherung nachführen
     if (s.sicherungen !== S.sicherungen && $("#ansicht-einstellungen").classList.contains("aktiv")) sicherungZeigen();
     S.sicherungen = s.sicherungen;
@@ -946,6 +951,7 @@ $("#auswahl-beschreibung").onclick = () => beschreibungInDatei([...S.gewaehlt]);
 /* Bildbeschreibungen der markierten Bilder in die Dateien schreiben (wie Sortieren „An Ort und Stelle“) */
 async function beschreibungInDatei(ids) {
   if (!ids.length) return;
+  try { if (await dateienGesperrt("sortieren")) return; } catch (e) { toast(e.message, true); return; }
   const w = await frage("Beschreibung in die Dateien schreiben",
     `<p>Die Bildbeschreibung von ${ids.length.toLocaleString("de-DE")} Bild(ern) wird in die Metadaten geschrieben
       (XMP, IPTC, EXIF). Windows-Explorer, Lightroom und Google Fotos zeigen sie dann an.</p>
@@ -2069,6 +2075,19 @@ ablage.addEventListener("dragover", (e) => { e.preventDefault(); ablage.classLis
 ablage.addEventListener("dragleave", () => ablage.classList.remove("drueber"));
 ablage.addEventListener("drop", (e) => { e.preventDefault(); ablage.classList.remove("drueber"); const f = e.dataTransfer.files[0]; if (f) personSuchen(f); });
 
+// Läuft gerade etwas, weswegen der Server ablehnen würde (Dateiprüfung, Indexlauf …)? Gleich sagen statt erst nach
+// der Rückfrage und, beim Sortieren, nach einer langen Vorschau.
+let sperreFrage = false;
+async function dateienGesperrt(fuer) {
+  if (sperreFrage) return true;  // Doppelklick: sonst käme dieselbe Rückfrage zweimal
+  sperreFrage = true;
+  try {
+    const { grund } = await api(`/api/dateien-sperre?fuer=${fuer}`);
+    if (grund) toast(grund, true);
+    return !!grund;
+  } finally { sperreFrage = false; }
+}
+
 /* ------------------------------------------------------------ Sortieren */
 
 function sortierEinstellungen() {
@@ -2098,7 +2117,7 @@ $$("input[name=modus]").forEach((r) => r.onchange = sortierFelder);
 
 let sortierFormular = false;  // schon ausgefüllt: Eingaben beim Wechsel der Ansicht behalten
 async function ladeSortieren() {
-  if (sortierFormular) { sortierNurZeichnen(); ladeProtokolle(); return; }
+  if (sortierFormular) { sortierNurZeichnen(); sortierVorschauPruefen(); ladeProtokolle(); return; }
   sortierFormular = true;
   const s = S.einst.sortieren;
   $(`input[name=modus][value=${s.modus}]`).checked = true;
@@ -2135,6 +2154,8 @@ $("#s-ziel-waehlen").onclick = () => ordnerWaehlen("#s-ziel");
 // Einstellungen, zu denen die gezeigte Vorschau gehört. Danach geändert: dazusagen, sonst sieht es so aus,
 // als gälte sie auch für die neuen
 let sortierVorschauStand = null;
+let sortierVorschauLaeufe = null;  // Stand der Läufe (status.laeufe), mit dem sie berechnet wurde
+let sortierVorschauGrund = "";     // wurde schon während der Berechnung überholt
 function sortierStand() { return JSON.stringify([sortierEinstellungen(), $$("#s-nur input:checked").map((i) => i.value)]); }
 function sortierVorschauPruefen() {
   if (sortierVorschauStand === null) return;
@@ -2142,7 +2163,9 @@ function sortierVorschauPruefen() {
 }
 // Bilder der gezeigten Vorschau wurden inzwischen aussortiert, neu eingelesen oder anders eingeordnet
 function sortierVorschauVeraltet(anzahl, grund = "wurden Bilder aussortiert") {
-  if (!anzahl || sortierVorschauStand === null) return;
+  if (!anzahl) return;
+  if (S.sortierVorschau) sortierVorschauGrund = grund;  // wird gerade berechnet: danach dazusagen
+  if (sortierVorschauStand === null) return;
   sortierVorschauStand = null;
   $("#s-ergebnis-titel").textContent = `Vorschau (seitdem ${grund})`;
 }
@@ -2176,11 +2199,14 @@ async function sortierVorschau(einstellungen, nur) {
   $("#s-ergebnis").innerHTML = "Vorschau wird berechnet …";
   knoepfe.forEach((k) => k.disabled = true);
   S.sortierVorschau = true;
+  sortierVorschauGrund = "";
   try {
     const r = await api("/api/sortieren/vorschau", { json: { einstellungen, nur } });
     zeigeSortierErgebnis(r, false);
     sortierVorschauStand = stand;
+    sortierVorschauLaeufe = r.laeufe;
     sortierVorschauPruefen();  // während der Berechnung schon weitergetippt
+    if (sortierVorschauGrund) sortierVorschauVeraltet(1, sortierVorschauGrund);
     return r;
   } catch (e) {
     $("#s-ergebnis").innerHTML = `<span style="color:var(--schlecht)">${esc(e.message)}</span>`;
@@ -2197,7 +2223,12 @@ $("#s-ausfuehren").onclick = async () => {
   try {
     // einmal lesen: ausgeführt wird genau das, was die Vorschau gezeigt hat
     const s = sortierEinstellungen(), nur = sortierNur();
+    if (await dateienGesperrt("sortieren")) return;
     const v = await sortierVorschau(s, nur);
+    if (sortierVorschauGrund) {
+      toast(`Während der Berechnung ${sortierVorschauGrund}. Bitte noch einmal auf „Ausführen“ klicken.`, true);
+      return;
+    }
     const vz = v.zaehler;
     if (!vz.ok) {
       toast(vz.fehler ? "Keines der Bilder lässt sich so verarbeiten. Die Gründe stehen in der Vorschau."
@@ -2272,6 +2303,7 @@ async function ladeProtokolle() {
           : "Dieser Lauf hat keine Dateien verändert."));
         return;
       }
+      if (await dateienGesperrt("rueckgaengig")) return;
       const ok = nurAbschliessen || await frage("Lauf rückgängig machen?", `${v.anzahl.toLocaleString("de")} ${v.anzahl === 1 ? "Schritt wird" : "Schritte werden"} zurückgenommen.${probleme.length ? `<br><br>${nProbleme === 1 ? "1 Eintrag wird" : `${nProbleme.toLocaleString("de")} Einträge werden`} übersprungen:<br>${meldungenHtml(probleme, nProbleme, 10)}` : ""}`, "Rückgängig machen");
       S.zurueckFrage = false;
       if (!ok) return;
@@ -2745,6 +2777,7 @@ async function dubBereinigen(gruppen, teil = false) {
   const bytes = gruppen.flatMap(wegVon).reduce((s, b) => s + b.groesse, 0);
   const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
   const aehnlich = gruppen.filter((g) => g.art === "aehnlich").length;
+  try { if (await dateienGesperrt("dubletten")) return; } catch (e) { toast(e.message, true); return; }
   const ok = await frage(gruppen.length > 1 ? `${gruppen.length.toLocaleString("de")} Gruppen bereinigen?` : "Gruppe bereinigen?",
     `<b>${n.toLocaleString("de")}</b> ${n === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${n === 1 ? "wird" : "werden"} ${ort}<br><br>Je Gruppe bleibt das grün markierte Bild an seinem Platz.`
     + (aehnlich && gruppen.length > 1 ? `<br>${anzahlText(aehnlich, "Gruppe ist", "Gruppen sind")} nur ähnlich, nicht exakt gleich. Am besten vorher kurz durchsehen.` : "")
@@ -2939,8 +2972,7 @@ function kaputtAuswahlZeigen() {
     z.classList.toggle("gewaehlt", an);
     $("[data-wahl]", z).checked = an;
   });
-  const sichtbar = new Set(liste.map((x) => x.id));
-  const n = [...KD.wahl].filter((i) => sichtbar.has(i)).length;
+  const n = liste.filter((x) => KD.wahl.has(x.id)).length;
   $("#k-alle-wahl").checked = liste.length > 0 && n === liste.length;
   $("#k-wahl-info").textContent = n ? `${n.toLocaleString("de")} gewählt` : "Nichts gewählt";
   $("#k-ok").disabled = !n || gesperrt;
@@ -2948,10 +2980,11 @@ function kaputtAuswahlZeigen() {
   $("#k-aussortieren").disabled = !n || gesperrt || !!KD.laeuft;
   $("#k-aussortieren").title = KD.laeuft ? "Erst nach der Prüfung möglich. Sie lässt sich anhalten und später fortsetzen." : "";
   // Retten geht nur bei Dateien, von denen noch etwas lesbar ist
-  const rettbar = kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))).length;
+  const gewaehlt = liste.filter((x) => KD.wahl.has(x.id));
+  const rettbar = gewaehlt.filter(kaputtRettbar).length;
   $("#k-retten").disabled = !rettbar || gesperrt;
   $$("#k-liste [data-retten]").forEach((b) => b.disabled = gesperrt);
-  const gerettet = kaputtGewaehlt().some((i) => KD.dateien.find((x) => x.id === i)?.gerettet);
+  const gerettet = gewaehlt.some((x) => x.gerettet);
   $("#k-retten").title = n && !rettbar ? (gerettet ? "Die gewählten Dateien sind schon gerettet oder nicht mehr lesbar"
     : "Von den gewählten Dateien ist nichts mehr lesbar") : "";
 }
@@ -2960,7 +2993,8 @@ function kaputtAuswahlZeigen() {
 // angehakt stehen, als wäre nichts passiert
 function kaputtOhne(ids) {
   ids.forEach((i) => KD.wahl.delete(i));
-  KD.dateien = KD.dateien.filter((x) => !ids.includes(x.id));
+  const weg = new Set(ids);
+  KD.dateien = KD.dateien.filter((x) => !weg.has(x.id));
   zeichneKaputt();
 }
 
@@ -3018,7 +3052,7 @@ async function kaputtRetten(ids) {
   finally { kaputtArbeitet(""); await ladeKaputt().catch(() => zeichneKaputt()); }
 }
 
-$("#k-retten").onclick = () => kaputtRetten(kaputtGewaehlt().filter((i) => kaputtRettbar(KD.dateien.find((x) => x.id === i))))
+$("#k-retten").onclick = () => kaputtRetten(kaputtAngezeigt().filter((x) => KD.wahl.has(x.id) && kaputtRettbar(x)).map((x) => x.id))
   .then(() => {});
 $("#k-ok").onclick = async () => {
   const ids = kaputtGewaehlt();
@@ -3031,10 +3065,11 @@ $("#k-aussortieren").onclick = async () => {
   if (!ids.length) return;
   const ziel = $("input[name=k-ziel]:checked").value;
   const quarantaene = pfadAus("#k-quarantaene");
-  const gewaehlt = KD.dateien.filter((x) => ids.includes(x.id));
+  const gewaehlt = kaputtAngezeigt().filter((x) => KD.wahl.has(x.id));
   const bytes = gewaehlt.reduce((s, x) => s + x.groesse, 0);
   const ohneErsatz = gewaehlt.filter((x) => !x.ersatz && kaputtRettbar(x)).length;  // gerettete zählen nicht
   const ort = ziel === "papierkorb" ? "in den Windows-Papierkorb gelegt." : `in den Quarantäne-Ordner verschoben:<br><span class="hinweis">${esc(quarantaene || "Standardordner „dubletten-quarantaene“ im Datenordner")}</span>`;
+  try { if (await dateienGesperrt("kaputt")) return; } catch (e) { toast(e.message, true); return; }
   const ok = await frage(`${ids.length.toLocaleString("de")} ${ids.length === 1 ? "Datei" : "Dateien"} aussortieren?`,
     `<b>${ids.length.toLocaleString("de")}</b> ${ids.length === 1 ? "Datei" : "Dateien"} (${gbText(bytes)}) ${ids.length === 1 ? "wird" : "werden"} ${ort}`
     + (ohneErsatz ? `<br><br>${ohneErsatz.toLocaleString("de")} davon ${ohneErsatz === 1 ? "ist" : "sind"} noch teilweise rettbar und ${ohneErsatz === 1 ? "hat" : "haben"} keine heile Fassung woanders. Vielleicht vorher „Lesbares retten“.` : "")
