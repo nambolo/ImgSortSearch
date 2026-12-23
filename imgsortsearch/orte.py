@@ -164,17 +164,19 @@ def orte_zuordnen(db: Datenbank, stop: threading.Event | None = None, fortschrit
         updates = []
         for r in offen[start:start + 500]:
             if r["gps_lat"] is None or r["gps_lon"] is None:  # GPS weggefallen
-                updates.append(("", "", "", "", "", None, r["id"]))
+                updates.append(("", "", "", "", "", None, r["id"], r["gps_lat"], r["gps_lon"]))
                 continue
             k = _gps_schluessel(r["gps_lat"], r["gps_lon"])
             if k not in cache:
                 cache[k] = liste.ort(r["gps_lat"], r["gps_lon"])
             o = cache[k]
-            updates.append((o["text"], o["name"], o["stadt"], o["land"], o["such"], k, r["id"]))
+            updates.append((o["text"], o["name"], o["stadt"], o["land"], o["such"], k, r["id"],
+                            r["gps_lat"], r["gps_lon"]))
         with db.verbindung() as v:
+            # nur, wenn der Standort noch derselbe ist (inzwischen im Metadaten-Editor geändert: dort schon eingetragen)
             v.executemany("UPDATE bilder SET ort=?, ort_name=?, ort_stadt=?, ort_land=?, ort_such=?, ort_fuer=? "
-                          "WHERE id=?", updates)
-        geaendert += [u[-1] for u in updates]
+                          "WHERE id=? AND gps_lat IS ? AND gps_lon IS ?", updates)
+        geaendert += [u[6] for u in updates]
         if fortschritt is not None:
             fortschritt(len(geaendert), len(offen))
     db.suchtext_aktualisieren_viele(geaendert)
@@ -268,6 +270,8 @@ class Kacheln:
             da, frisch = self._gespeichert(p)
             if da is not None and frisch:
                 return da  # inzwischen von einer parallelen Anfrage geholt
+            if time.time() < self.offline_bis:
+                return alt  # beim Warten kam heraus: keine Verbindung. Nicht jede Kachel einzeln 10 s versuchen
             try:
                 daten = self._holen(url.format(z=z, x=x, y=y))
             except urllib.error.HTTPError as ex:

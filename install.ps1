@@ -56,6 +56,11 @@ function IstZip($datei) {
     $fs = [IO.File]::OpenRead($datei)
     try { return ($fs.ReadByte() -eq 0x50 -and $fs.ReadByte() -eq 0x4B) } finally { $fs.Close() }
 }
+function ExiftoolLaeuft($exDir) {
+    $exe = Join-Path $exDir "exiftool.exe"
+    if (-not (Test-Path $exe)) { return $false }
+    try { return ("$(& $exe -ver)".Trim() -match '^\d+\.\d+') } catch { return $false }
+}
 function ExiftoolLaden($exDir) {
     # exiftool.org hat nur die neueste Version; SourceForge ist der offizielle Spiegel (mit allen Versionen)
     $quellen = @(
@@ -92,13 +97,21 @@ function ExiftoolLaden($exDir) {
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
     $exe = Get-ChildItem $tmp -Recurse -Filter "exiftool*.exe" | Select-Object -First 1
     if (-not $exe) { throw "exiftool.exe nicht im Archiv gefunden" }
-    if (Test-Path $exDir) { Remove-Item $exDir -Recurse -Force }
-    Move-Item $exe.Directory.FullName $exDir
-    $neu = Join-Path $exDir $exe.Name
-    if ($exe.Name -ne "exiftool.exe") { Rename-Item -LiteralPath $neu -NewName "exiftool.exe" }
-    Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    & (Join-Path $exDir "exiftool.exe") -ver | Out-Null
-    Pruefe "exiftool-Test"
+    # Das bisherige exiftool erst wegwerfen, wenn das neue laeuft
+    $alt = Join-Path $Umg "exiftool-alt"
+    if (Test-Path $alt) { Remove-Item $alt -Recurse -Force }
+    if (Test-Path $exDir) { Move-Item $exDir $alt }
+    try {
+        Move-Item $exe.Directory.FullName $exDir
+        $neu = Join-Path $exDir $exe.Name
+        if ($exe.Name -ne "exiftool.exe") { Rename-Item -LiteralPath $neu -NewName "exiftool.exe" }
+        if (-not (ExiftoolLaeuft $exDir)) { throw "das geladene exiftool startet nicht" }
+    } catch {
+        if (Test-Path $exDir) { Remove-Item $exDir -Recurse -Force }
+        if (Test-Path $alt) { Move-Item $alt $exDir }
+        throw
+    }
+    Remove-Item $zip, $tmp, $alt -Recurse -Force -ErrorAction SilentlyContinue
     return $geladen
 }
 
@@ -120,6 +133,9 @@ function UmgebungReparieren {
     }
     if (-not (PythonLaeuft)) {
         Write-Host "Das hat nicht gereicht, die Umgebung wird neu angelegt (Pakete werden erneut geladen)."
+        # auch Python selbst neu holen, falls es beschaedigt ist
+        & $uv python install 3.12 --no-bin --no-registry --reinstall
+        Pruefe "Python-Installation"
         Remove-Item $Py -Force
     }
 }
@@ -153,7 +169,9 @@ $OnnxDirectml       = "onnxruntime-directml==1.20.1"      # Gesichtserkennung au
 Schritt "1/6  uv (Paketverwaltung) laden"
 $uv = Join-Path $UvDir "uv.exe"
 $uvOk = $false
-if (Test-Path $uv) { $uvOk = ((& $uv --version) -match [regex]::Escape($UvVersion)) }
+# "try": eine nur halb geschriebene uv.exe (Abbruch, Stromausfall) laesst sich nicht starten und braeche sonst jede
+# weitere Installation ab, statt neu geladen zu werden
+if (Test-Path $uv) { try { $uvOk = ((& $uv --version) -match [regex]::Escape($UvVersion)) } catch { } }
 if (-not $uvOk) {
     $zip = Join-Path $Umg "uv.zip"
     Laden "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-x86_64-pc-windows-msvc.zip" $zip
@@ -169,6 +187,10 @@ Schritt "2/6  Python 3.12 in den Ordner installieren"
 Pruefe "Python-Installation"
 UmgebungReparieren
 if (-not (Test-Path $Py)) { & $uv venv $Venv --python 3.12 --clear; Pruefe "Anlegen der Umgebung" }
+
+# Wurde eine fruehere Installation mittendrin abgebrochen, sind Pakete nur halb da; uv haelt sie fuer installiert
+$halb = @(& $Py -I (Join-Path $Root "imgsortsearch\paketpruefung.py") | Where-Object { $_ })
+if ($halb.Count) { Write-Host ("Unvollstaendige Pakete, werden neu installiert: " + ($halb -join ", ")) -ForegroundColor Yellow }
 
 Schritt "3/6  Grafikkarte erkennen und PyTorch installieren"
 $karten = @()
@@ -313,7 +335,7 @@ try {
 
 Schritt "5/6  exiftool laden"
 $exDir = Join-Path $Umg "exiftool"
-if (-not (Test-Path (Join-Path $exDir "exiftool.exe"))) {
+if (-not (ExiftoolLaeuft $exDir)) {   # fehlt oder ist unvollstaendig
     try {
         $ver = ExiftoolLaden $exDir
         Write-Host "exiftool $ver installiert."

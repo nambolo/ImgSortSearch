@@ -89,6 +89,7 @@ try {
         # Nicht waehrend eines Indexlaufs Programmdateien austauschen: lieber abbrechen
         Write-Warning "ImgSortSearch laeuft noch (z. B. ein Indexlauf). Update wird nicht ausgefuehrt."
         Write-Host "Bitte das Programm schliessen, wenn es fertig ist, und update.bat dann erneut starten."
+        Write-Host "Laeuft es im Browser: dort unten rechts auf 'Programm beenden' klicken (Tab schliessen genuegt nicht)."
         Ende 0
     }
 

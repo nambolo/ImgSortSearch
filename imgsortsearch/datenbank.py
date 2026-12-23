@@ -123,6 +123,19 @@ def blobs_zu_matrix(blobs: list[bytes], dtype=np.float32) -> np.ndarray:
     return np.frombuffer(b"".join(blobs), dtype=np.float16).reshape(len(blobs), -1).astype(dtype)
 
 
+def neue_nummern(con, tabelle: str, anzahl: int = 1) -> int:
+    """Erste von ``anzahl`` noch nie vergebenen Nummern für "personen" oder "gesichter".
+
+    SQLite vergibt die höchste Nummer nach dem Löschen neu: eine noch offene Ansicht benannte dann eine fremde
+    Person oder korrigierte ein fremdes Gesicht, statt "bitte neu laden" zu melden."""
+    schluessel = f"nummer_{tabelle}"
+    r = con.execute("SELECT wert FROM meta WHERE schluessel=?", (schluessel,)).fetchone()
+    hoechste = con.execute(f"SELECT COALESCE(MAX(id), 0) FROM {tabelle}").fetchone()[0]
+    erste = max(int(r[0]) if r else 0, hoechste) + 1
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (schluessel, str(erste + anzahl - 1)))
+    return erste
+
+
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 ZAEHL_SPALTEN = f"{KAT}, zusatz, schritt_clip, schritt_lang, fehler IS NULL, beschreibung_lang IS NOT NULL"
 
@@ -185,6 +198,8 @@ class Datenbank:
             if "fest" not in {r[1] for r in v.execute("PRAGMA table_info(personen)")}:
                 # fest: vom Nutzer bearbeitet (benannt, zusammengeführt, korrigiert), wird nie aufgelöst
                 v.execute("ALTER TABLE personen ADD COLUMN fest INTEGER DEFAULT 0")
+            for tabelle in ("personen", "gesichter"):  # ältere Indexe: bisher höchste Nummer festhalten
+                neue_nummern(v, tabelle, 0)
 
     def indexe_anlegen(self) -> list[str]:
         """Fehlende Oberflächen-Indexe anlegen (einmalig, bei 260.000 Bildern je einige Sekunden)."""
@@ -290,6 +305,8 @@ class Datenbank:
                     f"WHERE g.bild_id IN ({platz}) AND p.name IS NOT NULL ORDER BY p.name", teil):
                 personen.setdefault(p["bild_id"], []).append(p["name"])
             updates = []
+            # Nullzeichen (manche Kameras füllen damit auf) ersetzen: SQLite vergleicht bei LIKE nur bis dorthin,
+            # Themen, Namen und erkannter Text dahinter wären nicht zu finden
             for r in self.abfrage("SELECT id, pfad, kamera, hersteller, modell, tags, ocr_text, schlagwoerter, beschreibung, "
                                   f"beschreibung_en, beschreibung_lang, beschreibung_lang_en, zusatz, ort_such FROM bilder WHERE id IN ({platz})", teil):
                 # Hersteller und Modell wie in den Metadaten ("Samsung", "SM-A546B"): der Kurzname der Kamera
@@ -297,7 +314,7 @@ class Datenbank:
                 teile = [r["pfad"], r["kamera"], r["hersteller"], r["modell"], r["tags"], _ocr_varianten(r["ocr_text"]), r["schlagwoerter"], r["beschreibung"],
                          r["beschreibung_en"], " ".join(personen.get(r["id"], [])), (r["zusatz"] or "").replace(",", " "),
                          r["ort_such"], r["beschreibung_lang"], r["beschreibung_lang_en"]]
-                updates.append((normalisiere(" ".join(t or "" for t in teile)), r["id"]))
+                updates.append((normalisiere(" ".join(t or "" for t in teile)).replace("\0", " "), r["id"]))
             with self.verbindung() as v:
                 v.executemany("UPDATE bilder SET suchtext=? WHERE id=?", updates)
 
@@ -307,7 +324,8 @@ class Datenbank:
         with self.verbindung() as v:
             for tabelle in ("personen_verschieden", "gesicht_abgelehnt", "bild_zusatz", "gesichter", "personen", "bilder"):
                 v.execute(f"DELETE FROM {tabelle}")
-            v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand', 'daten_ordner')")
+            v.execute("DELETE FROM meta WHERE schluessel NOT IN ('gesicht_modell', 'clip_kennung', 'suchtext_stand', 'daten_ordner', "
+                      "'nummer_personen', 'nummer_gesichter')")
         self.clip_vergessen()
         with self.schreib_lock:
             con = self._con()
@@ -460,7 +478,10 @@ class Datenbank:
             zeilen = self.abfrage(
                 f"SELECT text, vektor FROM textvektoren WHERE kennung=? AND text IN ({','.join('?' * len(teil))})",
                 (kennung, *teil))
-            vorhanden.update({z["text"]: blob_zu_vektor(z["vektor"]) for z in zeilen})
+            for z in zeilen:
+                vek = blob_zu_vektor(z["vektor"])
+                if np.isfinite(vek).all():  # früher auch falsch gerechnete (NaN) gespeichert: neu berechnen
+                    vorhanden[z["text"]] = vek
         fehlend = [t for t in texte if t not in vorhanden]
         if fehlend:
             if clip is None:

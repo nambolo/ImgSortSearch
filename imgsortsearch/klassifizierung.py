@@ -92,6 +92,11 @@ def _datum(zeile) -> datetime | None:
         return None
 
 
+def _uhrzeit_bekannt(dt: datetime) -> bool:
+    """Genau 00:00:00 heißt: nur der Tag ist bekannt (WhatsApp "IMG-20230514-WA0001.jpg", eingescannte Fotos)."""
+    return dt.time() != time(0, 0)
+
+
 def _im_zeitfenster(t: time, von: time, bis: time) -> bool:
     """Auch Fenster über Mitternacht (Nachtschicht 22:00-06:00)."""
     return von <= t <= bis if von <= bis else (t >= von or t <= bis)
@@ -158,7 +163,7 @@ def _regel_trifft(regel: dict, z: dict) -> bool:
         if "uhrzeit" in regel:
             n += 1
             von, bis = (_uhrzeit(s) for s in regel["uhrzeit"].split("-"))
-            if not _im_zeitfenster(dt.time(), von, bis):
+            if not _uhrzeit_bekannt(dt) or not _im_zeitfenster(dt.time(), von, bis):
                 return False
     if "mit_gesichtern" in regel:
         n += 1
@@ -199,6 +204,10 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
         arbeit = in_arbeitszeit(dt, az) if az.get("aktiv", True) and dt is not None else None
     except (ValueError, TypeError, AttributeError):  # unlesbare Arbeitszeit: zählt nicht, bricht aber nichts ab
         arbeit = None
+    if arbeit is not None and not _uhrzeit_bekannt(dt):
+        # Nur der Tag steht fest: an einem freien Tag ist es Freizeit, an einem Arbeitstag weiß man es nicht. Früher
+        # zählte Mitternacht, und jedes WhatsApp-Bild von einem Arbeitstag bekam Punkte für Privat
+        arbeit = None if dt.isoweekday() in az.get("wochentage", [1, 2, 3, 4, 5]) else False
     if arbeit is not None:
         if arbeit:
             k, g, wort = az.get("kategorie", "Arbeit"), float(az.get("gewicht", 1.5)), "Arbeitszeit"
@@ -206,11 +215,17 @@ def einordnen(z: dict, inhalt: dict | None, e: dict) -> dict:
             k, g, wort = az.get("kategorie_freizeit", "Privat"), float(az.get("gewicht_freizeit", 1.0)), "Freizeit"
         if k in punkte and g:
             punkte[k] += g
-            gruende.append(f"{wort} {dt:%d.%m. %H:%M} (+{g:g} {k})")
+            zeit = f"{dt:%d.%m. %H:%M}" if _uhrzeit_bekannt(dt) else f"{dt:%d.%m.}"
+            gruende.append(f"{wort} {zeit} (+{g:g} {k})")
 
     for regel in e.get("regeln", []):
-        if regel.get("kategorie") in punkte and regel_trifft(regel, z):
+        try:
+            if regel.get("kategorie") not in punkte or not regel_trifft(regel, z):
+                continue
             g = float(regel.get("gewicht", 1))
+        except (ValueError, TypeError):  # "gewicht": "viel": die Regel zählt nicht, bricht aber nichts ab
+            continue
+        if math.isfinite(g):
             punkte[regel["kategorie"]] += g
             gruende.append(f"{regel.get('name', 'Regel')} (+{g:g} {regel['kategorie']})")
 

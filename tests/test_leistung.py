@@ -155,7 +155,8 @@ def test_gesichter_dml_faellt_spaeter_aus(monkeypatch):
     aus = g._ausfuehren("det", np.zeros((1, 3, 8, 8), np.float32))
     assert aus[0].shape == (1, 4)
     assert g.det.get_providers() == ["CPUExecutionProvider"]
-    assert g.geraet_name == "Prozessor (Finden), DirectML (Wiedererkennen)"
+    # der Fehler steht dabei, daran erkennt der nächste Lauf, dass er die Karte wieder versuchen soll
+    assert g.geraet_name == "Prozessor (Finden), DirectML (Wiedererkennen), Grafikkarte fehlgeschlagen: DML kaputt"
 
 
 # ------------------------------------------------------------------ DirectML-Anpassungen

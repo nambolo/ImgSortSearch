@@ -43,11 +43,13 @@ class Zustand:
         self.m = Modelle(self.e)
         self.indexer = Indexer(self.db, self.e, self.m)
         self.indexer.nach_lauf.append(self._personen_zuordnen)
+        self.indexer.nach_umzug.append(lambda umzug: self.pfad_umzug.extend(umzug))  # für das Dubletten-Ergebnis
         self.m.download.nach_download.append(self._nach_download)
         # neues Gesichtsmodell: nur den Gesichtsschritt neu einplanen, der Rest des Index bleibt
         if personen.modellwechsel_pruefen(self.db):
             log.info("Gesichtsmodell gewechselt, Gesichter werden beim nächsten Indexlauf neu erkannt")
         self.fenster = None           # pywebview-Fenster, falls vorhanden
+        self.im_browser = False       # ohne eigenes Fenster: die Oberfläche bietet „Programm beenden“ an
         self.einordnungen = 0         # fertige Neu-Einordnungen nach geänderten Einstellungen (für die Oberfläche)
         self.sortier_status = {"laeuft": False, "fertig": 0, "gesamt": 0, "ergebnis": None}
         # Prüfen und Setzen von "läuft" in einem Schritt: sonst starten zwei Anfragen zwei Läufe
@@ -202,7 +204,16 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
 
     @app.get("/api/version")
     def version():
-        return programm_version()
+        return dict(programm_version(), im_browser=z.im_browser)
+
+    @app.post("/api/beenden")
+    def programm_beenden():
+        """Nur im Browser: dort gibt es kein Fenster zum Schließen, und mit pythonw.exe auch keine Konsole für
+        Strg+C. Das Programm lief bis zum Neustart des Rechners weiter, und update.bat verweigerte das Update."""
+        if not z.im_browser:
+            raise HTTPException(409, "Bitte das Programmfenster schließen.")
+        z.beenden.set()  # app.main wartet darauf und hält alles ordentlich an
+        return {"ok": True}
 
     @app.get("/api/einstellungen")
     def einstellungen_lesen():
@@ -1151,7 +1162,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
     def _upload_bild(daten: bytes) -> Image.Image:
         try:
             img = Image.open(io.BytesIO(daten))
-            img = modelle.richtig_drehen(img).convert("RGB")
+            img = modelle._als_rgb(modelle.richtig_drehen(img))  # Transparenz und 16 Bit wie beim Einlesen
             img.thumbnail((2000, 2000))
             return img
         except Exception:
@@ -1968,7 +1979,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         schritte = []
         for datei in sorted((daten_ordner() / "protokolle").glob("gerettet-*.jsonl")):
             try:
-                schritte += [json.loads(zeile) for zeile in datei.read_text("utf-8").splitlines()]
+                schritte += [json.loads(zeile) for zeile in sortieren.protokoll_zeilen(datei.read_text("utf-8"))]
             except (OSError, ValueError):
                 continue
         # nach der Zeit: ein Umzug gilt nur für das, was davor gerettet wurde
