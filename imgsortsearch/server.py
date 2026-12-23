@@ -43,6 +43,7 @@ class Zustand:
         self.m = Modelle(self.e)
         self.indexer = Indexer(self.db, self.e, self.m)
         self.indexer.nach_lauf.append(self._personen_zuordnen)
+        self.indexer.nach_umzug.append(lambda umzug: self.pfad_umzug.extend(umzug))  # für das Dubletten-Ergebnis
         self.m.download.nach_download.append(self._nach_download)
         # neues Gesichtsmodell: nur den Gesichtsschritt neu einplanen, der Rest des Index bleibt
         if personen.modellwechsel_pruefen(self.db):

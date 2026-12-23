@@ -460,7 +460,10 @@ class Datenbank:
             zeilen = self.abfrage(
                 f"SELECT text, vektor FROM textvektoren WHERE kennung=? AND text IN ({','.join('?' * len(teil))})",
                 (kennung, *teil))
-            vorhanden.update({z["text"]: blob_zu_vektor(z["vektor"]) for z in zeilen})
+            for z in zeilen:
+                vek = blob_zu_vektor(z["vektor"])
+                if np.isfinite(vek).all():  # früher auch falsch gerechnete (NaN) gespeichert: neu berechnen
+                    vorhanden[z["text"]] = vek
         fehlend = [t for t in texte if t not in vorhanden]
         if fehlend:
             if clip is None:
