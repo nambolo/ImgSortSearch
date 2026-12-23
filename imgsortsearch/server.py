@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
-from . import ausgetragen, dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
+from . import absturz, ausgetragen, dateipruefung, dubletten, metabearbeiten, metadata, modellpflege, modelle, orte, papierkorb, personen, sortieren, umzug, zwischenablage
 from .version import programm_version
 from .datenbank import SCHADEN_TEXT, fehler_text
 from .drossel import Drossel
@@ -815,6 +815,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                         v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
                                   (erg["protokoll"], datetime.now().isoformat(timespec="seconds"),
                                    f"Metadaten bearbeitet: {p.name}"))
+                    sortieren.vorhaben_loeschen(Path(erg["protokoll"]))
                     _metadaten_nachtragen(r["id"], p)
                 felder = metabearbeiten.felder(p, exif)
             except (ValueError, RuntimeError) as ex:
@@ -1701,6 +1702,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         if r["rueckgaengig"]:  # z. B. in einem zweiten Fenster: nicht noch einmal, sonst träfe es spätere Läufe
             raise HTTPException(400, "Dieser Lauf ist schon rückgängig gemacht.")
         if echt:
+            _abstuerze_nachholen()  # beim Start war das Laufwerk womöglich abgezogen
             dubletten_auffrischen()  # vor dem Zurücklegen, siehe sortieren_start
         spaetere = z.db.abfrage("SELECT * FROM protokolle WHERE id>? AND COALESCE(rueckgaengig,0)=0 "
                                 "ORDER BY id DESC", (pid,))
@@ -1758,18 +1760,12 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             # (und nicht, wenn gar nichts zurückkam, z. B. Papierkorb geleert oder Laufwerk fehlt)
             # Fand ein zweiter Versuch nichts mehr zu tun, weil der erste alles übrige schon zurückgelegt hatte, ist
             # der Lauf auch erledigt: sonst blieb er für immer offen und hielt frühere Läufe auf
-            if not erg.get("fehlgeschlagen") and (erg["anzahl"] or erg["schon_zurueck"]):
+            if not erg.get("fehlgeschlagen") and (erg["anzahl"] or erg["schon_zurueck"] or erg["leer"]):
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET rueckgaengig=1 WHERE id=?", (pid,))
-                # Erst sichern, dann die Merker löschen: ging der Index vor der nächsten Sicherung kaputt, stand der Lauf
-                # danach wieder als offen da und ließ sich nie mehr abschließen, und die Kategorien und Personen
-                # zurückgeholter Bilder waren weg
-                if z.sicherung.bei_bedarf(z.db, sofort=True):
-                    sortieren.merker_loeschen(Path(r["datei"]))
-                    try:
-                        ausgetragen.datei_zu(r["datei"]).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _merker_aufraeumen(Path(r["datei"]))
+            sortieren.vorhaben_loeschen(Path(r["datei"]))
+        erg.pop("leer")
         erg.pop("pfad_aenderungen")
         erg.pop("geloescht")
         return erg
@@ -1784,6 +1780,63 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 alle_neu_einordnen(z.db, z.e, z.m, nur=ids)
         except Exception:
             log.exception("Index-Einträge der zurückgeholten Bilder nicht wiederhergestellt")
+
+    def _merker_aufraeumen(protokoll: Path) -> None:
+        """Lauf ganz zurückgenommen. Erst sichern, dann die Merker löschen: ging der Index vor der nächsten Sicherung
+        kaputt, stand der Lauf danach wieder als offen da und ließ sich nie mehr abschließen, und die Kategorien und
+        Personen zurückgeholter Bilder waren weg."""
+        if z.sicherung.bei_bedarf(z.db, sofort=True):
+            # das Vorhaben zuerst: ohne Merker sähe der Lauf nach einem Absturz aus wie nie zurückgenommen
+            sortieren.vorhaben_loeschen(protokoll)
+            sortieren.merker_loeschen(protokoll)
+            try:
+                ausgetragen.datei_zu(protokoll).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _abstuerze_nachholen() -> None:
+        """Läufe, bei denen das Programm mittendrin endete (Absturz, Stromausfall): Protokoll vervollständigen und dem Index
+        sagen, wo die Bilder jetzt liegen, bevor ein Indexlauf sie für gelöscht hält."""
+        for datei in absturz.abgebrochene(daten_ordner() / "protokolle"):
+            try:
+                _absturz_nachholen(datei)
+            except Exception:
+                log.exception("Abgebrochener Lauf %s nicht nachgetragen", datei.name)
+        # endete das Programm, als ein Lauf ohne Änderungen gerade ausgetragen wurde: sein Protokoll ist schon weg
+        try:
+            ohne = [r["id"] for r in z.db.abfrage("SELECT id, datei FROM protokolle WHERE COALESCE(rueckgaengig,0)=0 "
+                                                  "AND beschreibung LIKE '%, abgebrochen'")
+                    if sortieren._laufwerk_da(Path(r["datei"])) and not sortieren.vorhanden(r["datei"])]
+            if ohne:
+                with z.db.verbindung() as v:
+                    v.executemany("DELETE FROM protokolle WHERE id=?", [(i,) for i in ohne])
+        except sqlite3.Error:  # Index beschädigt: das Programm muss trotzdem starten
+            log.exception("Leere Läufe nicht ausgetragen")
+
+    def _absturz_nachholen(datei: Path) -> None:
+        if not absturz.reparieren(datei):
+            return
+        lauf = z.db.eins("SELECT * FROM protokolle WHERE datei=?", (str(datei),))
+        if not datei.exists():  # nichts geändert
+            with z.db.verbindung() as v:
+                v.execute("DELETE FROM protokolle WHERE datei=?", (str(datei),))
+            ausgetragen.datei_zu(datei).unlink(missing_ok=True)
+        else:
+            if not lauf:  # Absturz, bevor der Lauf unter „Bisherige Läufe“ stand
+                with z.db.verbindung() as v:
+                    v.execute("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)",
+                              (str(datei), datetime.fromtimestamp(datei.stat().st_mtime).isoformat(timespec="seconds"),
+                               ("Kaputte Bilder gerettet (Kopien)" if datei.name.startswith("gerettet-")
+                                else "Metadaten bearbeitet") + ", abgebrochen"))
+            _pfade_aktualisieren(absturz.pfad_aenderungen(
+                datei, {r["id"]: r["pfad"] for r in z.db.abfrage("SELECT id, pfad FROM bilder")}))
+            _dubletten_umziehen()
+            if sortieren._schon_zurueck(datei):
+                _index_zuruecklegen(datei)
+            if lauf and lauf["rueckgaengig"]:
+                _merker_aufraeumen(datei)
+        sortieren.vorhaben_loeschen(datei)
+        log.info("Abgebrochenen Lauf %s nachgetragen", datei.name)
 
     # ------------------------------------------------------------ Dubletten
 
@@ -2421,8 +2474,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         protokolle_ordner.mkdir(parents=True, exist_ok=True)
         prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
         gerettet, fehler = [], []
-        eintrag = None
+        eintrag = vorhaben = None
         try:
+            vorhaben = sortieren.Vorhaben(prot)
             pfade = _pfade_von(ids)
             schon = _schon_gerettet()
             with open(prot, "a", encoding="utf-8") as f:
@@ -2435,7 +2489,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                         fehler.append(f"{Path(pfade[i]).name}: schon gerettet als {Path(schon[pfade[i]]).name}")
                         continue
                     try:
-                        r = dateipruefung.retten(Path(pfade[i]))
+                        r = dateipruefung.retten(Path(pfade[i]),
+                                                 lambda ziel: vorhaben.setzen(op="gerettet", ziel=str(ziel)))
                     except FileNotFoundError:
                         fehler.append(f"{Path(pfade[i]).name}: Datei nicht mehr vorhanden")
                         continue
@@ -2471,6 +2526,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     prot.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if vorhaben:
+                vorhaben.fertig()
         return {"gerettet": gerettet, "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
     @app.post("/api/dateipruefung/in-ordnung")
@@ -2508,5 +2565,6 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         log.exception("Fehler")
         return JSONResponse({"detail": fehler_text(ex)}, status_code=500)
 
+    _abstuerze_nachholen()
     app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
     return app

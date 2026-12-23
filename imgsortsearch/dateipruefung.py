@@ -605,10 +605,11 @@ def _mit_aufnahmedaten(vorschau: bytes, original: bytes) -> bytes:
         return vorschau
 
 
-def retten(pfad: Path) -> dict:
+def retten(pfad: Path, vorher=lambda ziel: None) -> dict:
     """Speichert den lesbaren Teil eines kaputten Bildes als neue Datei neben dem Original
     (``name_repariert.jpg`` bzw. ``name_vorschau.jpg``). Das Original wird nur gelesen.
-    Liefert {"ziel", "art", "breite", "hoehe"}; wirft ValueError, wenn nichts zu retten ist."""
+    Liefert {"ziel", "art", "breite", "hoehe"}; wirft ValueError, wenn nichts zu retten ist.
+    ``vorher(ziel)``: wird aufgerufen, bevor die neue Datei entsteht."""
     pfad = Path(pfad)
     d = pfad.read_bytes()
     fmt = format_erkennen(d[:32])
@@ -625,6 +626,7 @@ def retten(pfad: Path) -> dict:
             vorschau = eingebettete_vorschau(d)
             if vorschau:
                 ziel = _freier_name(pfad.parent, f"{pfad.stem}_vorschau", ".jpg")
+                vorher(ziel)
                 _neu_schreiben(ziel, _mit_aufnahmedaten(vorschau, d))
                 _zeit_uebernehmen(pfad, ziel)
                 with Image.open(io.BytesIO(vorschau)) as t:
@@ -668,6 +670,7 @@ def retten(pfad: Path) -> dict:
             kw.pop(k, None)
         puffer = io.BytesIO()
         img.save(puffer, "JPEG" if endung == ".jpg" else "PNG", **kw)
+    vorher(ziel)
     _neu_schreiben(ziel, puffer.getvalue())
     _zeit_uebernehmen(pfad, ziel)
     return {"ziel": str(ziel), "art": art, "breite": img.width, "hoehe": img.height}

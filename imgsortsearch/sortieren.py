@@ -533,6 +533,8 @@ def _begleiter(pfad: Path, ordner: dict | None = None) -> list[Path]:
 
 
 TEIL_ENDUNG = ".imgsortsearch-teil"
+ZURUECK_ENDUNG = ".imgsortsearch-zurueck"
+VORHABEN_ENDUNG = ".vorhaben"
 MAX_PFAD = 259 if sys.platform == "win32" else 0
 
 
@@ -628,13 +630,19 @@ def _schreibschutz_weg(p: Path) -> None:
         os.chmod(p, modus | stat.S_IWRITE)
 
 
+def _teil_datei(ziel: Path) -> Path:
+    """Zwischendatei beim Kopieren nach ``ziel``."""
+    teil = ziel.with_name(ziel.name + TEIL_ENDUNG)
+    if _namenslaenge(teil.name) > MAX_NAME:  # langer, aber erlaubter Name: an der Zwischendatei darf es nicht scheitern
+        teil = ziel.with_name(hashlib.sha1(os.fsencode(ziel.name)).hexdigest()[:16] + TEIL_ENDUNG)
+    return teil
+
+
 def _sicher_kopieren(quelle, ziel, **_) -> str:
     """Wie shutil.copy2, aber erst in eine Zwischendatei: bricht das Kopieren ab (Platte voll, Laufwerk
     abgezogen, Programm beendet), bleibt keine halbe Datei unter dem richtigen Namen liegen."""
     ziel = Path(ziel)
-    teil = ziel.with_name(ziel.name + TEIL_ENDUNG)
-    if _namenslaenge(teil.name) > MAX_NAME:  # langer, aber erlaubter Name: an der Zwischendatei darf es nicht scheitern
-        teil = ziel.with_name(hashlib.sha1(os.fsencode(ziel.name)).hexdigest()[:16] + TEIL_ENDUNG)
+    teil = _teil_datei(ziel)
     try:
         shutil.copy2(quelle, teil)
         if ziel.exists():  # in der Zwischenzeit belegt: nie überschreiben
@@ -657,9 +665,10 @@ def ordner_anlegen(ordner: Path, schreibe) -> None:
     while not o.exists() and o.parent != o:
         neu.append(o)
         o = o.parent
-    Path(ordner).mkdir(parents=True, exist_ok=True)
+    # erst eintragen, dann anlegen: endet das Programm dazwischen, bliebe der Ordner sonst für immer stehen
     for x in reversed(neu):
         schreibe({"op": "ordner", "ziel": str(x)})
+    Path(ordner).mkdir(parents=True, exist_ok=True)
 
 
 MARKER = QUARANTAENE_KENNUNG  # liegt in jedem Quarantäne-Lauf: der Indexlauf lässt den Ordner aus
@@ -668,6 +677,15 @@ MARKER = QUARANTAENE_KENNUNG  # liegt in jedem Quarantäne-Lauf: der Indexlauf l
 def _leer(o: Path) -> bool:
     """Leer bis auf die Quarantäne-Kennung."""
     return all(x.name == MARKER for x in o.iterdir())
+
+
+def _leeren_ordner_entfernen(o: Path) -> None:
+    try:
+        if o.is_dir() and _leer(o):
+            (o / MARKER).unlink(missing_ok=True)
+            o.rmdir()
+    except OSError:
+        pass
 
 
 def _verschieben(quelle: Path, ziel: Path) -> None:
@@ -720,7 +738,7 @@ def _zurueckholen(sicherung: Path, ziel: Path) -> None:
     except OSError as ex:
         if ex.errno != errno.EXDEV:
             raise
-    tmp = ziel.with_name(ziel.name + ".imgsortsearch-zurueck")
+    tmp = ziel.with_name(ziel.name + ZURUECK_ENDUNG)
     try:
         shutil.copy2(sicherung, tmp)
         _ersetzen(tmp, ziel)
@@ -768,6 +786,51 @@ def _laufwerk_da(p: Path) -> bool:
 
 class ProtokollFehler(OSError):
     """Das Protokoll lässt sich nicht schreiben (z. B. Platte voll): ohne Protokoll keine Änderung."""
+
+
+class Vorhaben:
+    """Der Schritt, den ein Lauf gerade tut, steht in ``<Protokoll>.vorhaben``, bevor er geschieht. So lässt er sich nach
+    einem Absturz zwischen der Änderung und ihrem Eintrag im Protokoll nachtragen (siehe absturz.py). Die Datei wird
+    immer wieder überschrieben; es zählt nur ihre erste Zeile."""
+
+    def __init__(self, protokoll: Path):
+        self.datei = Path(protokoll).with_suffix(VORHABEN_ENDUNG)
+        self.f = open(self.datei, "w", encoding="utf-8")
+
+    def setzen(self, **schritt) -> None:
+        try:
+            self.f.seek(0)
+            self.f.write(json.dumps(schritt, ensure_ascii=False) + "\n")
+            self.f.flush()
+        except OSError as ex:
+            raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({fehler_text(ex)})") from ex
+
+    def schliessen(self) -> None:
+        try:
+            self.f.close()
+        except OSError:
+            pass
+
+    def fertig(self) -> None:
+        """Der Lauf ist zu Ende (auch mit Fehlern): nichts nachzutragen."""
+        self.schliessen()
+        vorhaben_loeschen(self.datei)
+
+
+def vorhaben_loeschen(protokoll: Path) -> None:
+    try:
+        Path(protokoll).with_suffix(VORHABEN_ENDUNG).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def vorhaben_lesen(protokoll: Path) -> dict | None:
+    try:
+        zeile = Path(protokoll).with_suffix(VORHABEN_ENDUNG).read_text("utf-8", errors="replace").split("\n")[0]
+        v = json.loads(zeile)
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) and v.get("op") and v.get("ziel") else None
 
 
 def protokoll_zeilen(text: str) -> list[str]:
@@ -892,7 +955,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
     sicherungs_ordner = None  # Sicherungen vorhandener XMP-Dateien vor dem Ergänzen (für Rückgängig)
     zaehler = {"ok": 0, "duplikat": 0, "fehlt": 0, "fehler": 0, "unveraendert": 0}
     vorschau, fehler, pfad_aenderungen = [], [], []
-    prot_datei = prot = exif = None
+    prot_datei = prot = exif = vorhaben = None
     angehalten = False
     am_platz = 0  # Vorschau: liegen schon richtig, es werden nur Tags geschrieben
     angelegte_ordner: list[Path] = []
@@ -908,6 +971,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
         # neue Protokolle führen angelegte Ordner auf: Rückgängig räumt nur diese weg
         prot.write(json.dumps({"op": "start", "ordner_protokolliert": True}) + "\n")
         prot.flush()
+        vorhaben = Vorhaben(prot_datei)
         sicherungs_ordner = prot_datei.with_suffix(".sicherungen")
         if protokoll_angelegt:
             protokoll_angelegt(str(prot_datei))
@@ -946,6 +1010,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 aenderungen += 1
 
     def kopieren(q: Path, z: Path, **mehr):
+        vorhaben.setzen(op="kopie", quelle=str(q), ziel=str(z), **mehr)
         _sicher_kopieren(q, z)
         try:
             schreibe({"op": "kopie", "quelle": str(q), "ziel": str(z), **mehr})
@@ -954,6 +1019,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
             raise
 
     def verschieben(q: Path, z: Path, **mehr):
+        vorhaben.setzen(op="verschoben", quelle=str(q), ziel=str(z), **mehr)
         _verschieben(q, z)
         try:
             schreibe({"op": "verschoben", "quelle": str(q), "ziel": str(z), **mehr})
@@ -1066,6 +1132,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                 elif art == "sidecar":
                     xmp = neu.with_name(neu.name + ".xmp")
                     if not xmp.exists():
+                        vorhaben.setzen(op="sidecar", ziel=str(xmp))
                         try:
                             xmp.write_text(xmp_sidecar(a, schlagwoerter), encoding="utf-8")
                             schreibe({"op": "sidecar", "ziel": str(xmp)})
@@ -1077,6 +1144,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         # mitkopierte XMP (z. B. Lightroom): Tags in die Kopie ergänzen, das Original bleibt
                         if exif is None:
                             exif = _Exiftool()
+                        vorhaben.setzen(op="einbetten", ziel=str(xmp))
                         try:
                             _einbetten(xmp, a, False, exif, schlagwoerter, ueberschreiben)
                         except RuntimeError as ex:  # z. B. kaputte XMP: die Kopie selbst ist trotzdem gut
@@ -1088,6 +1156,7 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         sicherungs_ordner.mkdir(parents=True, exist_ok=True)
                         sich = sicherungs_ordner / f"{n}.xmp"
                         gesichert = False
+                        vorhaben.setzen(op="xmp_ergaenzt", ziel=str(xmp), sicherung=str(sich), stand=_stand(xmp))
                         try:
                             if shutil.which("exiftool"):
                                 shutil.copy2(xmp, sich)
@@ -1152,6 +1221,9 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         schreibe({"op": "einbetten_beginn", "ziel": str(neu), "sicherung": str(sich),
                                   "sicherung_vorher": sich_vorher, "bild_id": a.bild_id, "mit_ende": True})
 
+                    vorhaben.setzen(op="einbetten", ziel=str(neu), sicherung=str(sich), sicherung_vorher=sich_vorher,
+                                    bild_id=a.bild_id, stand=_stand(neu))
+
                     def nichts_geschrieben():
                         # Ohne diesen Eintrag hielte Rückgängig die Sicherung, die ein späterer Lauf unter
                         # demselben Namen anlegt, für die eigene und setzte sie ein
@@ -1209,8 +1281,10 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                     pass  # der nächste Eintrag scheitert auch und hält den Lauf an
             melden()
     finally:
+        gemeldet = False
         try:
             melden(alles=True)
+            gemeldet = True
         finally:
             if prot:
                 try:
@@ -1228,6 +1302,10 @@ def ausfuehren(auftraege: list[Auftrag], s: dict, protokoll_ordner: Path, echt: 
                         prot_datei = None
                     except OSError:
                         pass
+            if vorhaben and gemeldet:
+                vorhaben.fertig()
+            elif vorhaben:  # der Index kennt die letzten Pfade nicht: beim nächsten Start nachholen (absturz.py)
+                vorhaben.schliessen()
         if exif is not None:
             exif.schliessen()
     return {"zaehler": zaehler, "vorschau": vorschau, "fehler": fehler[:100], "angehalten": angehalten,
@@ -1553,7 +1631,20 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     # sind. Zurückgelegt fände der nächste Versuch sie nicht mehr neben ihrer Sicherung, der Lauf galt als erledigt,
     # und das Bild behielt die Tags
     festgehalten: set[str] = set()
-    merker = None
+    merker = vorhaben = None
+    if echt:
+        try:
+            vorhaben = Vorhaben(protokoll)
+        except OSError:  # Platte voll: Zurücklegen geht trotzdem
+            pass
+
+    def gleich(e: dict, datei: Path) -> None:
+        """Vor dem Schritt aufrufen: danach lässt sich nach einem Absturz erkennen, ob er schon getan war."""
+        try:
+            if vorhaben:
+                vorhaben.setzen(op="zurueck", nr=e["nr"], ziel=str(datei))
+        except OSError:
+            pass
 
     def erledigt(e: dict, stand: list | None = None) -> None:
         nonlocal merker
@@ -1616,6 +1707,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                 if ziel.exists() and original_da:  # Original muss noch da sein
                     schritte.append(f"Kopie löschen: {ziel}")
                     if echt:
+                        gleich(e, ziel)
                         _loeschen(ziel)
                         erledigt(e)
                         geloescht.append(str(ziel))
@@ -1630,6 +1722,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                     schritte.append(f"Zurück: {ziel} -> {quelle}")
                     if echt:
                         quelle.parent.mkdir(parents=True, exist_ok=True)
+                        gleich(e, ziel)
                         _verschieben(ziel, quelle)  # über Laufwerke: nie eine halbe Datei am alten Platz
                         erledigt(e)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(quelle)))
@@ -1649,6 +1742,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                     probleme.append(f"Übersprungen (Platz schon belegt): {ziel}")
                 else:
                     schritte.append(f"Aus dem Papierkorb zurück: {ziel}")
+                    if echt:
+                        gleich(e, ziel)
                     if echt and papierkorb.herausholen(ziel, zeit=_zeitpunkt(e.get("zeit")), merker=korb):
                         erledigt(e)
                     elif echt:
@@ -1659,6 +1754,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                 if ziel.exists():
                     schritte.append(f"XMP löschen: {ziel}")
                     if echt:
+                        gleich(e, ziel)
                         _loeschen(ziel)
                         erledigt(e)
                     ordner.add(ziel.parent)
@@ -1681,6 +1777,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                     # als "seit dem Lauf verändert", sonst blieb sie nach dem Rückgängig im Ziel liegen
                     staende.pop(str(ziel), None)
                     if echt:
+                        gleich(e, ziel)
                         # in einem Schritt: bei voller Platte blieb sonst eine halbe XMP-Datei stehen, die der
                         # nächste Versuch für seitdem bearbeitet hielt
                         _zurueckholen(sicherung, ziel)
@@ -1698,6 +1795,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                     continue
                 schritte.append(f"Metadaten wiederherstellen (Lauf war abgebrochen): {ziel}")
                 if echt:
+                    gleich(e, ziel)
                     _zurueckholen(sicherung, ziel)
                     erledigt(e)
                     pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
@@ -1720,6 +1818,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
                 elif sicherung.exists():  # fehlt sie, hat ein späterer Lauf sie beim Rückgängig verbraucht
                     schritte.append(f"Metadaten wiederherstellen: {ziel}")
                     if echt:
+                        gleich(e, ziel)
                         _zurueckholen(sicherung, ziel)
                         erledigt(e)
                         pfad_aenderungen.append((e.get("bild_id"), str(ziel), str(ziel)))
@@ -1741,6 +1840,8 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             merker.close()
         except OSError:
             pass
+    if vorhaben:  # die Datei bleibt, bis auch der Index Bescheid weiß: der Aufrufer löscht sie (vorhaben_loeschen)
+        vorhaben.schliessen()
     if echt:
         # Leere Ordner wegräumen. Ein Fehler hier (Ordner im Explorer offen, keine Rechte) darf das Ergebnis
         # nicht verschlucken: die Dateien sind schon zurück, der Index muss das erfahren.
@@ -1751,12 +1852,7 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
             kandidaten = sorted(set(angelegt) | (hier & _angelegte_ordner(fruehere)),
                                 key=lambda p: len(p.parts), reverse=True)
             for o in kandidaten:
-                try:
-                    if o.is_dir() and _leer(o):
-                        (o / MARKER).unlink(missing_ok=True)
-                        o.rmdir()
-                except OSError:
-                    pass
+                _leeren_ordner_entfernen(o)
         if not nur_angelegte:  # ältere Protokolle: wie früher nach oben, solange leer
             for o in sorted(ordner, key=lambda p: len(p.parts), reverse=True):
                 try:
@@ -1777,7 +1873,9 @@ def rueckgaengig(protokoll: Path, echt: bool = False, abbrechen=None, spaetere=(
     return {"schritte": schritte[:500], "anzahl": len(schritte), "probleme": probleme[:100],
             "probleme_anzahl": probleme_anzahl,
             "pfad_aenderungen": pfad_aenderungen, "geloescht": geloescht, "fehlgeschlagen": fehlgeschlagen,
-            "schon_zurueck": len(schon_zurueck) + vom_spaeteren, "verloren": verloren, "uebersprungen": uebersprungen,
+            "schon_zurueck": len(schon_zurueck) + vom_spaeteren,
+            "leer": bool(eintraege) and all(e.get("op") in ("start", "ordner") for e in eintraege),
+            "verloren": verloren, "uebersprungen": uebersprungen,
             "spaeter": {p: len(b) for p, b in spaeter.items()}}
 
 

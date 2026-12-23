@@ -29,7 +29,7 @@ from . import dateipruefung, modelle, papierkorb
 from .datenbank import Datenbank, blob_zu_vektor
 from .drossel import OHNE
 from .sortieren import (MARKER, ProtokollFehler, _hash, _laufwerk_da, _sidecars, _verschieben, fehler_text,
-                        ordner_anlegen, vorhanden)
+                        ordner_anlegen, vorhanden, Vorhaben)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dubletten_cache (
@@ -518,7 +518,10 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
     lauf_ordner = quarantaene / lauf
     angelegt: list[Path] = []
     prot = open(prot_datei, "a", encoding="utf-8")
+    vorhaben = None
     try:
+        vorhaben = Vorhaben(prot_datei)
+
         def schreibe(e):
             e["zeit"] = datetime.now().isoformat(timespec="seconds")
             if e["op"] == "ordner":
@@ -530,6 +533,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                 raise ProtokollFehler(f"Protokoll nicht schreibbar, angehalten ({fehler_text(ex)})") from ex
 
         def verschieben(q: Path, z: Path):
+            vorhaben.setzen(op="verschoben", quelle=str(q), ziel=str(z))
             _verschieben(q, z)  # über Laufwerke: nie eine halbe Datei unter dem Zielnamen
             try:
                 schreibe({"op": "verschoben", "quelle": str(q), "ziel": str(z)})
@@ -612,6 +616,8 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
             prot.close()
         except OSError:  # Platte voll: steht schon in den Fehlern
             pass
+        if vorhaben:
+            vorhaben.schliessen()
     if not erledigt:
         prot_datei.unlink(missing_ok=True)
         # auch die für diesen Lauf angelegten, leer gebliebenen Quarantäne-Ordner wieder entfernen
@@ -622,6 +628,7 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                     o.rmdir()
             except OSError:
                 pass
+    vorhaben.fertig()
     return {"protokoll": str(prot_datei) if erledigt else None, "erledigt": erledigt, "bytes": bytes_,
             "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
