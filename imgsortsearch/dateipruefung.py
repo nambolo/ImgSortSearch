@@ -933,7 +933,8 @@ def _besser(alt, b, grund, sicher):
 def noch_kaputt(db: Datenbank, ids: list[int]) -> list[int]:
     """Vor dem Aussortieren: Ist die Datei noch die geprüfte? Wurde sie seitdem ersetzt oder repariert
     (andere Größe oder Zeit), wird sie jetzt neu geprüft. Liefert nur Bilder, die weiterhin auffällig
-    sind; eine inzwischen heile Datei bleibt liegen und verschwindet aus der Liste."""
+    sind; eine inzwischen heile Datei bleibt liegen und verschwindet aus der Liste. Eine, die sich gerade nicht lesen
+    lässt (gesperrt, nur in der Cloud), fehlt hier auch, behält aber ihren Befund."""
     schema(db)
     erg = []
     for a in range(0, len(ids), 900):
@@ -956,6 +957,8 @@ def noch_kaputt(db: Datenbank, ids: list[int]) -> list[int]:
             if neu is None:
                 erg.append(z["bild_id"])
                 continue
+            if neu["befund"] in UEBERSPRUNGEN:
+                continue  # weder aussortieren noch als heil austragen: ob sie noch kaputt ist, weiß gerade niemand
             with db.verbindung() as v:
                 v.execute("UPDATE dateipruefung SET modus=?, befund=?, detail=?, rettung=?, zeit=? WHERE bild_id=?",
                           (neu["modus"], neu["befund"], neu["detail"],

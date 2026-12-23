@@ -2275,6 +2275,11 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # nach der Prüfung ersetzt oder repariert? Dann jetzt neu prüfen, eine heile Datei bleibt liegen
         gewaehlt = _auffaellig(daten.get("ids", []))
         weg = dateipruefung.noch_kaputt(z.db, gewaehlt)
+        # seitdem geändert und gerade nicht lesbar (in einem anderen Programm geöffnet, nur in der Cloud)
+        unklar = [f"Lässt sich gerade nicht prüfen (gesperrt oder nur in der Cloud), bleibt liegen: {p}"
+                  for p in _pfade_von(set(_auffaellig(gewaehlt)) - set(weg)).values()]
+        if unklar and not weg:
+            raise HTTPException(400, unklar[0] + (f" (und {_dateien(len(unklar) - 1)} mehr)" if len(unklar) > 1 else ""))
         if gewaehlt and not weg:
             raise HTTPException(400, "Die gewählten Dateien sind inzwischen in Ordnung und bleiben liegen.")
         ort = "Papierkorb" if d.get("ziel") == "papierkorb" else "Quarantäne"
@@ -2292,13 +2297,14 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         # (nicht, wenn das ganze Laufwerk fehlt: abgezogene Platte, die Bilder sind nicht weg)
         fehlen = [i for i, p in _pfade_von(weg).items() if i not in erledigt and _wirklich_weg(p)]
         erg["fehlen"] = len(fehlen)
-        erg["in_ordnung"] = len(gewaehlt) - len(weg)  # seit der Prüfung ersetzt: bleiben liegen
+        erg["in_ordnung"] = len(gewaehlt) - len(weg) - len(unklar)  # seit der Prüfung ersetzt: bleiben liegen
         bilder_entfernen(z.db, erg["erledigt"] + fehlen)
         if _dubletten_ohne(set(erg["erledigt"]) | set(fehlen)):
             z.dubletten_ergebnis["kaputte_weg"] = True  # Rückgängig: dann fehlen sie dort, siehe _rueckgaengig
             dubletten_merken()
+        erg["fehler_anzahl"] += len(unklar)
         erg["fehler"] = [("Datei nicht mehr vorhanden: " + f[16:]) if f.startswith("Nicht gefunden: ") else f
-                         for f in erg["fehler"]]
+                         for f in (unklar + erg["fehler"])[:100]]
         return erg
 
     def _wirklich_weg(pfad: str) -> bool:
@@ -2413,6 +2419,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                     try:
                         f.write(json.dumps({"op": "kopie", "quelle": pfade[i], "ziel": r["ziel"],
                                             "stand": sortieren._stand(Path(r["ziel"])),
+                                            "original_stand": sortieren._stand(Path(pfade[i])),
                                             "zeit": datetime.now().isoformat(timespec="seconds")},
                                            ensure_ascii=False) + "\n")
                         f.flush()
