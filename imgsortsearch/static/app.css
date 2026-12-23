@@ -427,3 +427,11 @@ body:has(#ansicht-suche.aktiv #auswahl-leiste:not([hidden])):not(:has(#meta:not(
 
 .d-beschaedigt { color: var(--schlecht); font-weight: 600; font-size: 12px; }
 #ansicht-personen .titel > .zeile { flex: none; }
+/* Personen angehakt: „Auswahl zusammenführen“ bleibt beim Scrollen sichtbar */
+#ansicht-personen > .titel { margin: -22px -26px 6px; padding: 22px 26px 12px; background: var(--bg); }
+#ansicht-personen > .titel.haftet { position: sticky; top: -22px; z-index: 6; }
+#person-detail { scroll-margin-top: 10px; }
+.titel.haftet ~ #person-detail { scroll-margin-top: calc(var(--kopf) + 6px); }
+/* Klick auf ein Gesicht weiter unten in den Vorschlägen: der Vergleich darüber muss zu sehen sein */
+.pv-vergleich { position: sticky; top: -12px; z-index: 5; }
+.titel.haftet ~ #personen-vorschlaege .pv-vergleich { top: calc(var(--kopf) - 22px); }
