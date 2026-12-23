@@ -184,12 +184,13 @@ def _ersetzen(quelle: Path, ziel: Path) -> None:
             time.sleep(0.1)
 
 
-def _heil(index: Path) -> bool:
+def _heil(index: Path) -> bool | None:
+    """None: ließ sich nicht prüfen (Datei gesperrt, Laufwerk meldet Fehler)."""
     try:
         with closing(sqlite3.connect(index, timeout=30)) as con:
             return con.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
     except sqlite3.Error as ex:
-        return not ist_beschaedigt(ex)
+        return False if ist_beschaedigt(ex) else None
 
 
 def _fehlt(index: Path) -> bool:
@@ -210,8 +211,9 @@ def index_oeffnen(ordner: Path) -> tuple[Datenbank, Sicherung]:
         kaputt = False
         if merker.exists():  # beim letzten Mal ist ein Schaden aufgefallen: jetzt ganz prüfen
             log.warning("Index-Datei wird geprüft, beim letzten Mal gab es Lesefehler")
-            kaputt = not _heil(index)
-            if not kaputt:
+            heil = _heil(index)
+            kaputt = heil is False
+            if heil:  # nicht geprüft: der Merker bleibt, sonst geriete der Schaden in Vergessenheit
                 merker.unlink(missing_ok=True)
     fehler = None
     if not kaputt:
@@ -245,6 +247,7 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
     try:
         dateipruefung.schema(db)
         _einspielen(db, stand, info)
+        _laeufe_nachtragen(db, index.parent / "protokolle", info["zeit"])
         db.abfrage("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         db.schliessen()
@@ -261,6 +264,44 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
         for p in sorted(alte, key=lambda p: p.name != index.name):
             _ersetzen(p, ablage / p.name)
     _ersetzen(neu, index)
+
+
+def _laeufe_nachtragen(db: Datenbank, ordner: Path, seit: str) -> None:
+    """Läufe nach der letzten Sicherung stehen nicht in ihr, ihre Protokolle liegen aber im Datenordner. Ohne Eintrag ließen
+    sie sich nicht rückgängig machen: gerade Aussortiertes lag dann in der Quarantäne, ohne Knopf zum Zurückholen."""
+    bekannt = {r["datei"].replace("\\", "/").rsplit("/", 1)[-1]
+               for r in db.abfrage("SELECT datei FROM protokolle WHERE datei IS NOT NULL")}
+    neu = []
+    for datei in ordner.glob("*.jsonl"):
+        if datei.name in bekannt or datei.name == "gerettet-umzug.jsonl":  # kein Lauf, siehe server._gerettet_umziehen
+            continue
+        try:
+            zeilen = datei.read_text("utf-8", errors="replace").split("\n")
+        except OSError:
+            continue
+        zeiten, letzter = [], {}
+        for zeile in zeilen:
+            try:
+                e = json.loads(zeile)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and isinstance(e.get("zeit"), str):
+                zeiten.append(e["zeit"])
+                letzter = e
+        if zeiten and max(zeiten) >= seit:  # ältere fehlen in der Sicherung mit Absicht (nichts geändert)
+            art = ("Dubletten aussortiert" if datei.name.startswith("dubletten-")
+                   else "Kaputte Dateien aussortiert" if datei.name.startswith("kaputt-")
+                   else "Kaputte Bilder gerettet (Kopien)" if datei.name.startswith("gerettet-")
+                   else "Sortiert")
+            text = f"{art}, {len(zeiten)} {'Eintrag' if len(zeiten) == 1 else 'Einträge'}"
+            if letzter.get("op") == "eingebettet" and letzter.get("pruefsumme"):  # nur der Metadaten-Editor schreibt eine
+                text = f"Metadaten bearbeitet: {Path(str(letzter.get('ziel'))).name}"
+            neu.append((str(datei), min(zeiten), text))
+    if neu:
+        neu.sort(key=lambda x: x[1])  # Rückgängig geht nach der Reihenfolge der Nummern
+        with db.verbindung() as v:
+            v.executemany("INSERT INTO protokolle (datei, zeit, beschreibung) VALUES (?,?,?)", neu)
+        log.info("%d Läufe seit der letzten Sicherung aus den Protokollen nachgetragen", len(neu))
 
 
 def _einspielen(db: Datenbank, stand: Path, info: dict) -> None:

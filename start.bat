@@ -20,11 +20,18 @@ rem Von anderen Programmen gesetzt, liessen sie unser Python nicht oder mit frem
 set "PYTHONHOME="
 set "PYTHONPATH="
 set "PATH=%~dp0umgebung\exiftool;%PATH%"
-rem pythonw.exe zeigt Fehler nicht an: vorher pruefen, ob Python ueberhaupt startet
+rem pythonw.exe zeigt Fehler nicht an: vorher pruefen, ob Python startet und das Programm sich laden laesst
 "%~dp0umgebung\venv\Scripts\python.exe" -c pass >nul 2>nul
 if errorlevel 1 (
   echo Python startet nicht. Wurde der Programmordner verschoben oder umbenannt
   echo oder die Installation abgebrochen? Bitte install.bat ausfuehren.
+  pause
+  exit /b 1
+)
+"%~dp0umgebung\venv\Scripts\python.exe" -c "import imgsortsearch.app" >nul 2>nul
+if errorlevel 1 (
+  echo Programmdateien oder Pakete sind beschaedigt oder fehlen, z. B. nach einem Stromausfall.
+  echo Bitte update.bat ausfuehren. Bilder, Index und Einstellungen bleiben erhalten.
   pause
   exit /b 1
 )
