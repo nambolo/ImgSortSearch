@@ -52,15 +52,22 @@ class Themen:
         p = self.wahrscheinlichkeiten(bild_vek)
         kats = sorted(set(self.kategorie) - {""})
         summen = {k: p[:, self.kategorie == k].sum(axis=1) for k in kats}
+        ordnung, dabei = self.schlagwoerter(p, tag_schwelle, max_tags)
         erg = []
         for i in range(len(p)):
-            ordnung = np.argsort(-p[i])
-            tags = [self.themen[j]["name"] for j in ordnung[:max_tags] if p[i, j] >= tag_schwelle]
-            if not tags:
-                tags = [self.themen[ordnung[0]]["name"]]
+            tags = [self.themen[j]["name"] for j in ordnung[i][dabei[i]]]
             erg.append({"kategorien": {k: float(summen[k][i]) for k in kats}, "tags": tags,
-                        "top": self.themen[ordnung[0]]["name"]})
+                        "top": self.themen[ordnung[i, 0]]["name"]})
         return erg
+
+    @staticmethod
+    def schlagwoerter(p: np.ndarray, tag_schwelle: float = 0.15, max_tags: int = 3) -> tuple[np.ndarray, np.ndarray]:
+        """Welche Themen ein Bild als Schlagwort bekommt: (Themen-Nummern, Maske), je N x max_tags, wahrscheinlichstes
+        zuerst. Das wahrscheinlichste zählt immer, weitere ab ``tag_schwelle``."""
+        ordnung = np.argsort(-p, axis=1)[:, :max_tags]
+        dabei = np.take_along_axis(p, ordnung, axis=1) >= tag_schwelle
+        dabei[:, 0] = True
+        return ordnung, dabei
 
 
 # ------------------------------------------------------------------ Regeln

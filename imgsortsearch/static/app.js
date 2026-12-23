@@ -284,7 +284,7 @@ async function status() {
       nachholenLaden().catch(() => {});  // während des Laufs etwas eingeschaltet oder angehalten: was ist noch offen?
       // Der Lauf gruppiert Gesichter neu und zählt Themen neu: offene Ansicht nicht mit alten Nummern stehen lassen
       if ($("#ansicht-personen").classList.contains("aktiv")) ladePersonen().catch(() => {});
-      if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
+      if ($("#ansicht-themen").classList.contains("aktiv")) (themenGeaendert ? themenZahlen() : ladeThemen()).catch(() => {});
       // neue Bilder sind noch nicht geprüft: sonst stand weiter da „Alle Bilder im Index sind geprüft“.
       // Gelöschte Bilder sind aus den Dublettengruppen gefallen
       aussortierAnsichtNeu();
@@ -300,7 +300,7 @@ async function status() {
       trefferAuffrischen().then(() => {  // auch die offene Karte: ihr Kategoriefilter zeigte sonst die alte Einordnung
         if ($("#ansicht-karte").classList.contains("aktiv")) return window.ladeKarte();
       }).catch(() => {});
-      if ($("#ansicht-themen").classList.contains("aktiv") && !themenGeaendert) ladeThemen().catch(() => {});
+      if ($("#ansicht-themen").classList.contains("aktiv")) (themenGeaendert ? themenZahlen() : ladeThemen()).catch(() => {});
     }
     S.einordnungen = s.einordnungen;
     // Einstellungen offen: Zeit und Zahlen der letzten Sicherung nachführen
@@ -1422,7 +1422,30 @@ async function ladeThemen() {
     themenDaten = neu;
   }
   zeichneThemen();
+  if (themenGeaendert) await themenZahlen();
 }
+// Nur Zahlen und Beispiele auffrischen, solange es ungespeicherte Änderungen gibt: sonst blieb ein gespeichertes neues
+// Thema bei „0 Bilder“ stehen, wenn man gleich weitertippt. Ein Thema mit geänderter Beschreibung behält seine Zahl.
+async function themenZahlen() {
+  const neu = await api("/api/themen");
+  vorschauStandSetzen(neu.vorschau_stand);
+  themenDaten.themen.forEach((t, i) => {
+    const da = neu.themen.find((x) => x.name === t.name && (x.prompt || "") === (t.prompt || ""));
+    if (!da) return;
+    Object.assign(t, { anzahl: da.anzahl, beispiele: da.beispiele, offen: da.offen, neu: false });
+    // nur die Felder selbst ändern: Fokus, Schreibmarke und offene Auswahl bleiben
+    const el = $$("#themen-gitter .thema")[i];
+    if (!el) return;
+    Object.assign($(".anzahl", el), themaZahl(t));
+    $(".bsp", el)?.remove();
+    el.insertAdjacentHTML("beforeend", themaBeispiele(t));
+  });
+}
+const themaZahl = (t) => t.neu ? { textContent: "noch nicht gezählt", title: "Wird nach dem Speichern gezählt" }
+  : t.offen ? { textContent: "noch nicht gezählt", title: "Das Bildmodell wird noch geladen oder ist nicht verfügbar (siehe Einstellungen)" }
+    : { textContent: bilderText(t.anzahl), title: "Bilder zu diesem Thema anzeigen" };
+const themaBeispiele = (t) => t.beispiele.length
+  ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="${vorschauUrl(id)}" alt="">`).join("")}</div>` : "";
 let themenStand = 0;  // zählt Änderungen, damit Eingaben während des Speicherns nicht als gespeichert gelten
 function themenAenderung() {
   themenStand++;
@@ -1489,11 +1512,10 @@ function zeichneThemen() {
     + (kats.some((k) => k.zusatz) ? `<optgroup label="Zusätzlich">${kats.filter((k) => k.zusatz).map((k) => opt(k, wert)).join("")}</optgroup>` : "");
   $("#themen-gitter").innerHTML = themenDaten.themen.map((t, i) =>
     `<div class="thema" style="border-left-color:${farbeAus(kats, t.kategorie)}">
-      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="${t.offen
-        ? "Das Bildmodell wird noch geladen oder ist nicht verfügbar (siehe Einstellungen)" : "Bilder zu diesem Thema anzeigen"}">${t.offen ? "noch nicht gezählt" : bilderText(t.anzahl)}</span></div>
+      <div class="kopf"><b>${esc(t.name)}</b><span class="anzahl" data-zeige="${i}" title="${themaZahl(t).title}">${themaZahl(t).textContent}</span></div>
       <input value="${esc(t.prompt || "")}" data-prompt="${i}" placeholder="Beschreibung für das Bildmodell">
       <div class="zeile zwischen"><select data-kat="${i}">${optionen(t.kategorie)}</select><button class="loeschen" data-weg="${i}" title="Thema löschen">Löschen</button></div>
-      ${t.beispiele.length ? `<div class="bsp">${t.beispiele.map((id) => `<img loading="lazy" src="${vorschauUrl(id)}" alt="">`).join("")}</div>` : ""}
+      ${themaBeispiele(t)}
     </div>`).join("");
   $$("[data-prompt]").forEach((el) => el.oninput = () => { themenDaten.themen[el.dataset.prompt].prompt = el.value; themenAenderung(); });
   $$("[data-kat]", $("#themen-gitter")).forEach((el) => el.onchange = () => { const t = themenDaten.themen[el.dataset.kat]; t.kategorie = el.value; delete t.warIn; themenAenderung(); zeichneThemen(); });
@@ -1559,7 +1581,7 @@ function themaHinzufuegen() {
   // Themen stehen kommagetrennt in den Schlagwörtern eines Bildes: „Auto, Motorrad“ zerfiele in zwei Themen
   if (n.includes(",")) { toast("Der Name darf kein Komma enthalten. Für mehrere Begriffe die Beschreibung nutzen.", true); return false; }
   if (themenDaten.themen.some((t) => t.name.toLowerCase() === n.toLowerCase())) { toast(`Das Thema „${n}“ gibt es schon.`, true); return false; }
-  themenDaten.themen.unshift({ name: n, prompt: $("#neues-thema-prompt").value.trim() || n, kategorie: "", anzahl: 0, beispiele: [] });
+  themenDaten.themen.unshift({ name: n, prompt: $("#neues-thema-prompt").value.trim() || n, kategorie: "", anzahl: 0, beispiele: [], neu: true });
   $("#neues-thema").value = $("#neues-thema-prompt").value = "";
   themenAenderung();
   zeichneThemen();
