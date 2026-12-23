@@ -2817,9 +2817,16 @@ function einstStand() {
 // Änderungen nacheinander speichern: zwei schnelle Klicks konnten sich sonst überholen, und die ältere Wahl galt.
 // daten: Objekt oder Funktion, die es erst beim Senden liefert (Bilder-Ordner)
 let einstKette = Promise.resolve();
+let einstOffen = 0;           // so viele Änderungen sind noch unterwegs
+let einstNachladen = false;  // das Formular wurde inzwischen mit dem alten Stand gefüllt (Verwerfen, Ansicht gewechselt)
 function einstReihe(fn) {
+  einstOffen++;
   const p = einstKette.then(fn);
-  einstKette = p.catch(() => {});
+  einstKette = p.catch(() => {}).then(() => {
+    einstOffen--;
+    // erst wenn der Aufrufer S.einst übernommen hat
+    setTimeout(() => { if (!einstOffen && einstNachladen) { einstNachladen = false; ladeEinstellungen(); } });
+  });
   return p;
 }
 function einstSenden(daten) {
@@ -2851,7 +2858,9 @@ function drosselFelder() {
 function ladeEinstellungen() {
   modelleZeigen();
   sicherungZeigen();
+  if (einstOffen) einstNachladen = true;
   if (einstGeaendert) {
+    if (!einstOffen) { langFelder(); drosselFelder(); }  // werden sofort gespeichert, sind also nie „ungespeichert“
     // Eingaben behalten; die Kategorien können sich unter „Themen“ inzwischen geändert haben
     zeitKategorien($("#e-az-kat").value, $("#e-fz-kat").value);
     zeichneQuellen();
@@ -2978,7 +2987,17 @@ $("#e-modelle-entfernen").onclick = async () => {
   modelleZeigen();
 };
 $("#e-schwelle").oninput = (ev) => { $("#e-schwelle-wert").textContent = (+ev.target.value).toLocaleString("de"); };
-$("#e-verwerfen").onclick = () => { einstGeaendert = false; einstStand(); $("#e-quelle-neu").value = ""; ladeEinstellungen(); toast("Änderungen verworfen"); };
+$("#e-verwerfen").onclick = async () => {
+  // Wird gerade noch gespeichert, erst das Ergebnis abwarten: sonst füllte der alte Stand das Formular
+  const nr = einstNr;
+  while (einstOffen) { await einstKette; await new Promise((r) => setTimeout(r)); }
+  if (nr !== einstNr) return;  // inzwischen schon wieder etwas geändert: das nicht mit wegwerfen
+  einstGeaendert = false;
+  einstStand();
+  $("#e-quelle-neu").value = "";
+  ladeEinstellungen();
+  toast("Änderungen verworfen");
+};
 // Neuladen oder Schließen mit ungespeicherten Einstellungen oder Themen: der Browser fragt nach
 window.addEventListener("beforeunload", (ev) => { if (einstGeaendert || themenGeaendert) { ev.preventDefault(); ev.returnValue = ""; } });
 function zeichneQuellen() {
@@ -3055,6 +3074,10 @@ $("#e-speichern").onclick = async () => {
   if (!$("#e-von").value || !$("#e-bis").value) { toast("Bitte bei der Arbeitszeit eine Uhrzeit für „von“ und „bis“ eintragen.", true); return; }
   if ($("#e-az-aktiv").checked && $("#e-von").value === $("#e-bis").value) {
     toast("Bei der Arbeitszeit sind „von“ und „bis“ gleich. Für den ganzen Tag bitte 00:00 bis 23:59 eintragen.", true);
+    return;
+  }
+  if ($("#e-az-aktiv").checked && !$("#e-tage .an")) {  // sonst gälte jedes Foto als Freizeit
+    toast("Für die Arbeitszeit ist kein Tag gewählt. Bitte Arbeitstage anklicken oder „Aufnahmezeit berücksichtigen“ ausschalten.", true);
     return;
   }
   // Pfad eingetippt, aber nicht auf „Hinzufügen“ geklickt: gehört dazu, sonst hieße es „Gespeichert“ ohne den Ordner
