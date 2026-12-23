@@ -153,7 +153,8 @@ def _argumente(pfad: Path, aenderungen: list[dict], namen: set[str], sprachen: s
 
 def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_id: int | None,
               exif: sortieren._Exiftool) -> dict:
-    """Schreibt die Änderungen mit Sicherung. Liefert {"protokoll": Datei oder None, "warnungen": [...]}."""
+    """Schreibt die Änderungen mit Sicherung. Liefert {"protokoll": Datei oder None, "warnungen": [...]}. Wurde etwas
+    geändert, bleibt <Protokoll>.vorhaben liegen, bis der Aufrufer den Lauf eingetragen hat (sortieren.vorhaben_loeschen)."""
     darf, grund = datei_schreibbar(pfad)
     if not darf:
         raise ValueError(grund)
@@ -173,6 +174,21 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
     sicherung_neu = not sicherung.exists()
     protokoll_ordner.mkdir(parents=True, exist_ok=True)
     datei = sortieren.neue_protokolldatei(protokoll_ordner)
+    vorhaben = sortieren.Vorhaben(datei)
+    try:
+        erg = _schreiben(pfad, args, geaendert, datei, bild_id, exif, sicherung, sicherung_neu, vorhaben)
+    except BaseException:
+        vorhaben.fertig()
+        raise
+    if erg["protokoll"]:
+        vorhaben.schliessen()
+    else:
+        vorhaben.fertig()
+    return erg
+
+
+def _schreiben(pfad: Path, args: list[str], geaendert: list[str], datei: Path, bild_id: int | None,
+               exif: sortieren._Exiftool, sicherung: Path, sicherung_neu: bool, vorhaben: sortieren.Vorhaben) -> dict:
     zwischen = None
     if not sicherung_neu:
         # Die Sicherung neben dem Bild stammt von einer früheren Bearbeitung (exiftool lässt sie stehen).
@@ -192,6 +208,7 @@ def schreiben(pfad: Path, aenderungen: list[dict], protokoll_ordner: Path, bild_
         _weg(zwischen)
 
     vorher = sicherung if sicherung_neu else zwischen
+    vorhaben.setzen(op="metadaten", ziel=str(pfad), sicherung=str(vorher), bild_id=bild_id)
     try:
         if any(k.upper().startswith("IPTC") for k in geaendert):
             umgestellt = sortieren._iptc_umstellen(pfad, sicherung_neu, exif)
