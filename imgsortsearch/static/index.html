@@ -36,6 +36,7 @@
   </aside>
 
   <main>
+    <div class="index-hinweis" id="index-hinweis" role="alert" hidden><span></span><button class="knopf leicht" title="Hinweis schließen">✕</button></div>
     <!-- ======================= Suche ======================= -->
     <section id="ansicht-suche" class="ansicht aktiv">
       <header class="leiste">
@@ -395,6 +396,10 @@
             können gelöscht werden. Schaltest du die Funktion später wieder ein, wird ihr Modell automatisch neu geladen.</p>
           <div id="e-modelle" class="modelle"></div>
           <button class="knopf leicht" id="e-modelle-entfernen" hidden>Ungenutzte Modelle entfernen …</button>
+          <h2 class="abstand">Automatische Sicherung</h2>
+          <p class="hinweis">Personennamen und von Hand gesetzte Kategorien werden alle paar Minuten und beim Schließen gesichert.
+            Wird die Index-Datei beschädigt, stellt das Programm sie beim nächsten Start von selbst wieder her.
+            <span id="e-sicherung"></span></p>
           <h2 class="abstand">Von vorn anfangen</h2>
           <p class="hinweis">Löscht den Suchindex mit Personen, Namen, von Hand gesetzten Kategorien und Vorschaubildern.
             Deine Bilder, die Einstellungen, heruntergeladene Modelle und die Protokolle für „Rückgängig“ bleiben.</p>

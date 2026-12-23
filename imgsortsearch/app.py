@@ -13,6 +13,7 @@ import time
 import urllib.request
 import webbrowser
 
+from .datenbank import ist_beschaedigt
 from .einstellungen import PROGRAMM_ORDNER, daten_ordner
 
 
@@ -61,6 +62,7 @@ def main(argv=None) -> int:
     from .server import Zustand, erstelle_app
 
     zustand = Zustand()
+    zustand.sicherung_starten()
     port = _freier_port(args.port or int(zustand.e.get("port", 8765)))
     app = erstelle_app(zustand)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None))
@@ -194,9 +196,10 @@ def _abhilfe(ex: Exception) -> str:
     if isinstance(ex, PermissionError):
         return (f"Im Datenordner {ordner} darf das Programm nicht schreiben. Bitte den Programmordner an einen Ort "
                 "mit Schreibrechten legen (z. B. D:\\ImgSortSearch, nicht „Programme“) und install.bat ausführen.")
-    if isinstance(ex, sqlite3.DatabaseError) and ("malformed" in str(ex) or "not a database" in str(ex)):
+    if ist_beschaedigt(ex):
         return (f"Die Index-Datei ist beschädigt. Deine Bilder sind davon nicht betroffen.\n"
-                f"Bitte im Ordner {ordner} alle Dateien, die mit „index.sqlite“ beginnen, in einen anderen Ordner "
+                "Bitte das Programm noch einmal starten, es stellt Personennamen und Kategorien dann aus der Sicherung "
+                f"wieder her.\n\nHilft das nicht: im Ordner {ordner} alle Dateien, die mit „index.sqlite“ beginnen, in einen anderen Ordner "
                 "verschieben (nicht löschen) und das Programm neu starten. Der Index muss dann neu erstellt werden.")
     if isinstance(ex, sqlite3.OperationalError):
         if "readonly" in str(ex) or "unable to open" in str(ex):
@@ -300,4 +303,5 @@ def _beenden(zustand, server, t, warten: float = 60.0) -> int:
     server.should_exit = True
     if t is not None:
         t.join(timeout=5)
+    zustand.sicherung.bei_bedarf(zustand.db, sofort=True)
     return 0

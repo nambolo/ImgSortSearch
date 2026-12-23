@@ -148,6 +148,7 @@ async function status() {
   try {
     const sortierNr = S.sortierNr;
     const s = await api("/api/status");
+    indexHinweis(s.hinweis);
     const i = s.index;
     const knopf = $("#index-knopf");
     if (!i.laeuft) S.wirdAngehalten = false;
@@ -161,7 +162,8 @@ async function status() {
     $("#index-zahl").textContent = i.laeuft && i.gesamt ? `${i.fertig.toLocaleString("de")} / ${i.gesamt.toLocaleString("de")}` : `${s.gesamt.toLocaleString("de")} Bilder`;
     $("#index-balken").style.width = i.gesamt ? `${(100 * i.fertig) / i.gesamt}%` : (i.laeuft ? "5%" : "0");
     if (i.laeuft) S.nachholen = 0;
-    const meldung = S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
+    const meldung = !i.laeuft && s.hinweis && s.hinweis.art === "wiederhergestellt" ? "Bilder müssen neu eingelesen werden."
+      : S.nachholen ? `${bilderText(S.nachholen)} noch ohne die neu eingeschaltete Analyse.`
       : i.phase === "angehalten" && s.offen ? `Angehalten. ${s.offen.toLocaleString("de")} Bilder noch nicht analysiert.`
       : (i.phase === "angehalten" && offenLang ? `Angehalten. ${offenLang.toLocaleString("de")} Bilder noch ohne ausführliche Beschreibung.` : i.meldung);
     const fehlen = (s.quellen_fehlen || []).length ? ` ${s.quellen_fehlen.length} Bilder-Ordner nicht gefunden.` : "";
@@ -242,11 +244,34 @@ async function status() {
     S.einordnungen = s.einordnungen;
     setzeInhalt($("#e-status"), statusText(s));
     zeigeAusfuehrlich(s.ausfuehrlich);
-  } catch (e) { /* Server startet noch */ }
+  } catch (e) {  // Server startet noch, oder der Index lässt sich nicht mehr lesen
+    if (/^Die Index-Datei ist beschädigt/.test(e.message)) indexHinweis({ art: "beschaedigt", text: e.message });
+  }
   // Fenster im Hintergrund oder minimiert: seltener fragen, beim Zurückkommen sofort
   statusTimer = setTimeout(status, S.indexLief ? 1000 : (document.hidden ? 15000 : 2500));
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) status(); });
+
+// Leiste über allen Ansichten: Index beschädigt oder nach einem Schaden aus der Sicherung wiederhergestellt
+function indexHinweis(h) {
+  const box = $("#index-hinweis");
+  box.hidden = !h;
+  if (!h) return;
+  if ($("span", box).textContent !== h.text) $("span", box).textContent = h.text;
+  box.classList.toggle("beschaedigt", h.art === "beschaedigt");
+  $("button", box).hidden = h.art === "beschaedigt";  // bleibt stehen, bis neu gestartet wurde
+}
+$("#index-hinweis button").onclick = async () => {
+  try { await api("/api/sicherung/gelesen", { method: "POST" }); indexHinweis(null); } catch (e) { toast(e.message, true); }
+};
+async function sicherungZeigen() {
+  try {
+    const { stand, fehler } = await api("/api/sicherung");
+    $("#e-sicherung").textContent = (stand ? `Letzte Sicherung: ${new Date(stand.zeit).toLocaleString("de", { dateStyle: "short", timeStyle: "short" })} Uhr, `
+      + `${anzahlText(stand.personen, "benannte Person", "benannte Personen")}, ${bilderText(stand.bilder)} mit Kategorien von Hand.` : "Noch keine Sicherung.")
+      + (fehler ? ` Die letzte Sicherung ist fehlgeschlagen: ${fehler}` : "");
+  } catch { /* Anzeige bleibt */ }
+}
 
 function statusText(s) {
   const f = Object.entries(s.modell_fehler || {});
@@ -2557,6 +2582,7 @@ function ladeEinstellungen() {
   $("#e-karte-detail").checked = !!(e.karte && e.karte.detail);
   $("#e-karte-online").checked = !!(e.karte && e.karte.online);
   kartenSpeicher();
+  sicherungZeigen();
 }
 async function kartenSpeicher() {
   try {

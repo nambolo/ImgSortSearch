@@ -22,6 +22,7 @@ from . import metadata, modelle, personen
 from .drossel import Drossel
 from .datenbank import Datenbank, neue_nummern, normalisiere, saetze_zu_blob, vektor_zu_blob
 from .einstellungen import Einstellungen, daten_ordner
+from .sicherung import WIEDERHERGESTELLT
 from .klassifizierung import Themen, einordnen, thema_prompt, zusatz_kategorien
 
 log = logging.getLogger(__name__)
@@ -484,6 +485,9 @@ class Indexer:
             alle_neu_einordnen(self.db, self.e, self.m)
             for cb in self.nach_lauf:
                 cb()
+            if not self._stop.is_set() and self.db.meta("wiederhergestellt"):  # alles wieder da: Hinweis weg
+                with self.db.verbindung() as v:
+                    v.execute("DELETE FROM meta WHERE schluessel='wiederhergestellt'")
             self._setze(phase="fertig" if not self._stop.is_set() else "angehalten",
                         meldung="Index ist aktuell." if not self._stop.is_set() else "Angehalten.")
         except Exception as ex:
@@ -577,6 +581,9 @@ class Indexer:
         bekannt = {z["pfad"]: (z["id"], z["groesse"], z["mtime"])
                    for z in self.db.abfrage("SELECT id, pfad, groesse, mtime FROM bilder")}
 
+        # Nach einem Schaden aus der Sicherung (nur Pfad, Kategorie, Personen): Metadaten in jedem Fall lesen
+        einlesen = {z["id"] for z in self.db.abfrage("SELECT id FROM bilder WHERE fehler=?", (WIEDERHERGESTELLT,))}
+
         bekannt = self._schreibweise_angleichen(bekannt, gefunden)
 
         # verschwundene Dateien austragen (nur unterhalb erreichbarer Quellen)
@@ -612,13 +619,16 @@ class Indexer:
         neu_oder_geaendert, zeitumstellung = [], []
         for p, groesse, mtime in gefunden:
             alt = bekannt.get(str(p))
-            if not alt or alt[1] != groesse or abs((alt[2] or 0) - mtime) > 1:
-                if alt and alt[1] == groesse and abs(abs((alt[2] or 0) - mtime) - 3600) <= 2:
+            if not alt or alt[0] in einlesen or alt[1] != groesse or abs((alt[2] or 0) - mtime) > 1:
+                if alt and alt[0] not in einlesen and alt[1] == groesse and abs(abs((alt[2] or 0) - mtime) - 3600) <= 2:
                     # FAT32 (USB-Platten, SD-Karten) speichert Ortszeit: nach jeder Sommer-/Winterzeitumstellung
                     # meldet Windows alle Dateien um genau eine Stunde verschoben. Nicht alles neu analysieren.
                     zeitumstellung.append((mtime, alt[0]))
                 else:
                     neu_oder_geaendert.append(p)
+        if einlesen:  # auch außerhalb der Bilder-Ordner, z. B. in den Zielordner sortierte
+            neu_oder_geaendert += [Path(p) for p, (i, _, _) in bekannt.items()
+                                   if i in einlesen and not _unter(p, self._quellen_stand) and _datei_da(p)]
         if zeitumstellung:
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET mtime=? WHERE id=?", zeitumstellung)

@@ -139,6 +139,8 @@ class _Z:
         self.retten_lock = threading.Lock()
         self.beenden = threading.Event()
         self.indexer = type("I", (), {"gestoppt": 0, "stoppen": lambda s: setattr(s, "gestoppt", s.gestoppt + 1)})()
+        self.db, self.gesichert = None, []
+        self.sicherung = type("S", (), {"bei_bedarf": lambda s, db, sofort: self.gesichert.append(sofort)})()
 
 
 def _fertiger_thread():
@@ -166,7 +168,7 @@ def test_fenster_zu_wartet_aufs_aktuelle_bild(tmp_path):
     app._beenden(z, _Server(), _fertiger_thread())
     assert z.sortier_stop.is_set() and z.dubletten_stop.is_set() and z.pruef_stop.is_set()
     assert not z.sortier_status["laeuft"] and time.monotonic() - beginn >= 0.25
-    assert z.indexer.gestoppt == 2
+    assert z.indexer.gestoppt == 2 and z.gesichert == [True]
     t.join()
 
 
