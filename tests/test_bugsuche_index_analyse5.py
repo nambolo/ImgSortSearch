@@ -172,8 +172,9 @@ def test_raw_vorschau_wird_gedreht(tmp_path, monkeypatch, drehung):
     echt = subprocess.run
 
     def run(args, **k):  # exiftool kann hier keine Vorschau einbetten: nur diese Ausgabe ersetzen
-        if "-b" in args:
-            return subprocess.CompletedProcess(args, 0, b"kein Bild" if "-JpgFromRaw" in args else puffer.getvalue())
+        befehle = k.get("input", b"").split(b"\n")
+        if b"-b" in befehle:
+            return subprocess.CompletedProcess(args, 0, b"kein Bild" if b"-JpgFromRaw" in befehle else puffer.getvalue())
         return echt(args, **k)
     monkeypatch.setattr(modelle.subprocess, "run", run)
     img = modelle.bild_laden(pfad)
