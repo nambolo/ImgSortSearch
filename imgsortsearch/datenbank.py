@@ -386,7 +386,11 @@ class Datenbank:
         self.suchtext_aktualisieren_viele([bild_id])
 
     def suchtext_aktualisieren_viele(self, bild_ids) -> None:
-        """Suchtext für mehrere Bilder in einem Rutsch neu bilden (schnell auch für 10.000+ Bilder)."""
+        """Suchtext für mehrere Bilder in einem Rutsch neu bilden (schnell auch für 10.000+ Bilder).
+
+        Am besten noch im ``with db.verbindung()`` der Änderung aufrufen: dann werden beide zusammen gespeichert. Wurde
+        das Programm dazwischen geschlossen, galt der Schritt als erledigt, und erkannter Text oder Beschreibung waren
+        in der Suche nie zu finden."""
         bild_ids = sorted({int(i) for i in bild_ids if i is not None})
         if len(bild_ids) <= 500:
             if bild_ids:
@@ -461,8 +465,9 @@ class Datenbank:
         return n
 
     # erhöhen, wenn sich der Aufbau des Suchtexts ändert (2: ß-Varianten aus der Texterkennung,
-    # 3: Hersteller und Modell der Kamera, 4: ł, ø, ı ... vereinfacht, 5: typografische Apostrophe und Bindestriche)
-    SUCHTEXT_STAND = "5"
+    # 3: Hersteller und Modell der Kamera, 4: ł, ø, ı ... vereinfacht, 5: typografische Apostrophe und Bindestriche,
+    # 6: durch ein Programmende mitten im Indexlauf veraltete einmal nachholen)
+    SUCHTEXT_STAND = "6"
 
     def suchtext_auffrischen(self) -> int:
         """Suchtext aller Bilder einmal neu bilden, wenn er mit einer älteren Version erstellt wurde."""
@@ -508,7 +513,7 @@ class Datenbank:
         if updates:
             with self.verbindung() as v:
                 v.executemany("UPDATE bilder SET zusatz=? WHERE id=?", updates)
-            self.suchtext_aktualisieren_viele(i for _, i in updates)
+                self.suchtext_aktualisieren_viele(i for _, i in updates)
         return [i for _, i in updates]
 
     def zusatz_setzen(self, bild_ids, kategorie: str, an: bool | None, gueltig) -> None:

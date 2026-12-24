@@ -486,7 +486,7 @@ def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
                   "(SELECT DISTINCT person_id FROM gesichter WHERE person_id IS NOT NULL)")
         # wurde währenddessen etwas geändert, gruppiert der nächste Lauf noch einmal
         v.execute("INSERT OR REPLACE INTO meta VALUES ('personen_stand', ?)", (_stand(db, s) if unveraendert else "",))
-    db.suchtext_aktualisieren_viele({int(d["bild"][i]) for i in geaendert})
+        db.suchtext_aktualisieren_viele({int(d["bild"][i]) for i in geaendert})
     return {"zugeordnet": int((person != 0).sum()), "geaendert": int(len(geaendert)),
             "personen": int(len(set(person[person != 0].tolist())))}
 

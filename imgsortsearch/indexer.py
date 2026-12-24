@@ -446,7 +446,8 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             updates.append((tags, z_auto, d["id"]))
     with db.verbindung() as v:
         v.executemany("UPDATE bilder SET tags=?, zusatz_auto=? WHERE id=?", updates)
-    db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
+        # nur wo sich die Schlagwörter geändert haben; in derselben Verbindung, siehe Datenbank.suchtext_aktualisieren_viele
+        db.suchtext_aktualisieren_viele(tags_neu)
     zusatz_neu = db.zusatz_aktualisieren(zusatz, nur)
     suchtext_neu: dict[int, str] = {}
     if (updates or zusatz_neu) and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
@@ -846,9 +847,9 @@ class Indexer:
         umzug = [(bekannt[a][0], a, n) for a, n in paare]
         with self.db.verbindung() as v:
             v.executemany("UPDATE bilder SET pfad=? WHERE id=?", [(n, i) for i, _, n in umzug])
+            self.db.suchtext_aktualisieren_viele(i for i, _, _ in umzug)  # enthält den Ordner
         for a, n in paare:
             bekannt[n] = bekannt.pop(a)
-        self.db.suchtext_aktualisieren_viele(i for i, _, _ in umzug)  # enthält den Ordner
         log.info("%d verschobene Dateien wiedererkannt, z. B. %s -> %s", len(umzug), umzug[0][1], umzug[0][2])
         for cb in self.nach_umzug:
             cb(umzug)
@@ -977,7 +978,7 @@ class Indexer:
                     neu.append((", ".join(sorted(set(gut))), r["id"]))
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET schlagwoerter=? WHERE id=?", neu)
-        self.db.suchtext_aktualisieren_viele(i for _, i in neu)
+                self.db.suchtext_aktualisieren_viele(i for _, i in neu)
         self.db.meta_setzen("schlagwort_umlaute", "1")
 
     def _raw_drehung_nachholen(self) -> None:
@@ -1093,12 +1094,12 @@ class Indexer:
                     if ist_beschaedigt(ex):  # liegt nicht am Bild: merken, der nächste Start behebt es
                         raise
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
+            # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
+            # während der Analyse läuft, und auch Dateien, die sich nicht analysieren lassen
+            pfade = [str(i.pfad) for i in infos]
+            self.db.suchtext_aktualisieren_viele(r["id"] for r in self.db.abfrage(
+                f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(pfade))})", pfade))
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
-        # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
-        # während der Analyse läuft, und auch Dateien, die sich nicht analysieren lassen
-        pfade = [str(i.pfad) for i in infos]
-        self.db.suchtext_aktualisieren_viele(r["id"] for r in self.db.abfrage(
-            f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(pfade))})", pfade))
 
     # ---------------------------------------------------------- Schritt 2
 
@@ -1407,6 +1408,7 @@ class Indexer:
                 for (z, _), (de, en) in ergebnisse:
                     v.execute("UPDATE bilder SET beschreibung=?, beschreibung_en=?, "
                               "schritt_beschreibung=1 WHERE id=?", (de, en, z["id"]))
+                self.db.suchtext_aktualisieren_viele(z["id"] for (z, _), _ in ergebnisse)
             self._als_erledigt("schritt_beschreibung", folge.erfolg())
 
     def _schritt_aussetzen(self, schritt: str, name: str) -> None:
@@ -1460,6 +1462,7 @@ class Indexer:
                 # Inzwischen auf "alle" umgestellt: das Bild wurde nur übersprungen und soll noch gelesen werden
                 if lohnt or e["ocr"]["modus"] == modus:
                     v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
+                    self.db.suchtext_aktualisieren(z["id"])
 
     def _text_lesen(self, ocr, pfad: Path, img) -> str:
         if img.height > modelle.LANG_AB * img.width and hasattr(ocr, "lesen_lang"):
@@ -1573,7 +1576,7 @@ class Indexer:
                         v.execute("UPDATE bilder SET beschreibung_lang=?, beschreibung_lang_en=?, "
                                   "beschreibung_lang_vek=?, beschreibung_lang_modell=?, schritt_lang=1 WHERE id=?",
                                   (de, en, vek, kennung, z["id"]))
-                    self.db.suchtext_aktualisieren(z["id"])
+                        self.db.suchtext_aktualisieren(z["id"])
                     erledigt += 1
                 if folge.aus:  # Modell läuft gar nicht: nicht 10.000 Bilder lang probieren
                     self._ausgesetzt.add("lang")
@@ -1649,6 +1652,8 @@ class Indexer:
                                   [(gid, pid) for pid in abgelehnt.get(alt["id"], [])])
             v.execute("UPDATE bilder SET schritt_gesichter=1, anzahl_gesichter=? WHERE id=?",
                       (sum(1 for g, a in zip(gef, vorgaenger) if not (a and a["ignoriert"])), bild_id))
+            if alte:  # Personennamen stehen im Suchtext
+                self.db.suchtext_aktualisieren(bild_id)
         # auch unter den neuen Nummern: SQLite vergibt sie neu, und ein liegen gebliebener Ausschnitt (Datei war
         # beim Löschen gerade offen) zeigte sonst dauerhaft ein fremdes Gesicht
         caches_entfernen(gesicht_ids=[a["id"] for a in alte] + neue)
