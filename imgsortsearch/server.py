@@ -1496,6 +1496,9 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         def lauf():
             st = z.sortier_status
             try:
+                # Der Zielordner ist womöglich neu, und welche Bilder in die Sicherung gehören, hängt von ihm ab: ging der
+                # Index während des Laufs kaputt, fehlten die schon im Zielordner liegenden danach in der Suche
+                z.sicherung.bei_bedarf(z.db, sofort=True)
                 dubletten_auffrischen()  # vor dem Verschieben laden: danach passten die Pfade nicht mehr
                 erg = sortieren.ausfuehren(auftraege, s, daten_ordner() / "protokolle", echt=True,
                                            fortschritt=lambda n, g: st.update(fertig=n, gesamt=g),

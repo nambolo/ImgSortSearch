@@ -279,6 +279,7 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
     try:
         dateipruefung.schema(db)
         _einspielen(db, stand, info)
+        _abgebrochene_vervollstaendigen(index.parent / "protokolle")
         _laeufe_nachtragen(db, index.parent / "protokolle", info["zeit"])
         try:
             _pfade_nachfuehren(db, index.parent / "protokolle", info["zeit"])
@@ -300,6 +301,17 @@ def _wiederherstellen(index: Path, sicherung: Sicherung) -> None:
         for p in sorted(alte, key=lambda p: p.name != index.name):
             _ersetzen(p, ablage / p.name)
     _ersetzen(neu, index)
+
+
+def _abgebrochene_vervollstaendigen(ordner: Path) -> None:
+    """Endete das Programm mitten in einem Lauf, fehlt dessen letzter Schritt im Protokoll (absturz.py). Erst nachtragen, dann
+    die Protokolle auswerten: das zuletzt verschobene Bild fehlte sonst für immer in der Suche."""
+    from . import absturz  # erst hier: lädt vieles nach
+    for datei in absturz.abgebrochene(ordner):
+        try:
+            absturz.reparieren(datei)  # das Vorhaben bleibt liegen, den Rest erledigt der Server
+        except Exception:
+            log.exception("Abgebrochener Lauf %s nicht nachgetragen", datei.name)
 
 
 def _laeufe_nachtragen(db: Datenbank, ordner: Path, seit: str) -> None:
@@ -441,7 +453,11 @@ def _pfade_nachfuehren(db: Datenbank, ordner: Path, seit: str) -> None:
     platz = {i: pfad for pfad, i in wo.items()}
     vorher: dict[str, int] = {}  # Platz -> welches Bild dort zuletzt lag
     for zeit, _, _, _, zurueck, von, nach in verschoben:
-        if zeit < seit or zurueck or nach in wo:
+        if zurueck or nach in wo:
+            continue
+        # Vor der Sicherung verschoben: ihr Pfad ist schon der neue. Außer, sie entstand mitten im Lauf, denn der Index
+        # erfährt neue Pfade nur in Blöcken: dann liegt das Bild nicht mehr am alten Platz, aber am neuen
+        if zeit < seit and not (von in wo and not os.path.isfile(von) and os.path.isfile(nach)):
             continue
         # Nicht (mehr) dort, aber von dort verschoben und am neuen Platz nicht zu finden: der Lauf wurde ganz
         # zurückgenommen, dann merkt sich das niemand

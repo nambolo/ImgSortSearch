@@ -11,6 +11,8 @@ import logging
 import os
 from pathlib import Path
 
+from .sortieren import VORHABEN_ENDUNG
+
 log = logging.getLogger(__name__)
 PFAD_FELDER = ("quelle", "ziel", "sicherung")
 
@@ -65,8 +67,11 @@ def nachfuehren(db, e, ordner: Path) -> bool:
     if alte:
         liste = sorted(alte.values(), key=len, reverse=True)
         log.info("Datenordner liegt jetzt in %s (vorher %s), passe Protokolle an", neu, ", ".join(liste))
-        for datei in (ordner / "protokolle").glob("*.jsonl"):
-            _protokoll_anpassen(datei, liste, neu)
+        # auch das Vorhaben eines abgebrochenen Laufs (absturz.py): sonst fehlte sein letzter Schritt im Protokoll für
+        # immer, und das zuletzt aussortierte Bild ließ sich nicht mehr zurückholen
+        for muster in ("*.jsonl", "*" + VORHABEN_ENDUNG):
+            for datei in (ordner / "protokolle").glob(muster):
+                _protokoll_anpassen(datei, liste, neu)
         with db.verbindung() as v:
             v.executemany("UPDATE protokolle SET datei=? WHERE id=?",
                           [(_umschreiben(r["datei"], liste, neu), r["id"]) for r in zeilen])
