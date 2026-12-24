@@ -383,7 +383,9 @@ class ExiftoolLeser:
         self.nr = getattr(self, "nr", 0) + 1
         marke = f"{{start{self.nr}}}".encode()
         # -echo2: Marke auf stderr, damit späte Meldungen des vorigen Durchgangs nicht mitzählen
-        args = ["-echo2", marke.decode(), "-json", "-n", "-fast", "-progress", "-charset", "filename=utf8", *_EXIF_FELDER,
+        # -fast hört in GIF-Bildern beim ersten Kommentar auf, Datum und Schlagwörter stehen oft erst dahinter
+        fast = [] if all(p.suffix.lower() == ".gif" for p in pfade) else ["-fast"]
+        args = ["-echo2", marke.decode(), "-json", "-n", *fast, "-progress", "-charset", "filename=utf8", *_EXIF_FELDER,
                 *(str(p) for p in pfade), "-execute"]
         try:
             self.proc.stdin.write(("\n".join(args) + "\n").encode("utf-8"))
@@ -445,9 +447,11 @@ def lies_mit_exiftool(pfade: list[Path], stapel: int = 500,
     ergebnis: dict[Path, dict] = {}
     haenger: list[Path] = []
     try:
-        for i in range(0, len(pfade), stapel):
+        gif = [p for p in pfade if p.suffix.lower() == ".gif"]  # eigener Durchgang, siehe ExiftoolLeser._befehl
+        pfade = [p for p in pfade if p.suffix.lower() != ".gif"]
+        for teil in [liste[i:i + stapel] for liste in (pfade, gif) for i in range(0, len(liste), stapel)]:
             try:
-                erg, h = leser.lesen(pfade[i:i + stapel])
+                erg, h = leser.lesen(teil)
             except InterruptedError:  # angehalten (auch ein OSError)
                 raise
             except OSError:

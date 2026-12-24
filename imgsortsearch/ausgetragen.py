@@ -57,6 +57,14 @@ def merken(db: Datenbank, ids: list[int], datei: Path, quellen: list[str]) -> No
         con.execute("COMMIT")
 
 
+def gemerkte(datei: Path) -> dict[str, int]:
+    """Pfad -> Bildnummer der abgelegten Bilder."""
+    if not datei.is_file():
+        return {}
+    with closing(sqlite3.connect(datei, timeout=30)) as con:
+        return {pfad: i for i, pfad in con.execute("SELECT id, pfad FROM bilder")}
+
+
 def _einfuegen(v, tabelle: str, zeile: dict, spalten: set[str]) -> None:
     werte = {k: w for k, w in zeile.items() if k in spalten}  # Programmversion dazwischen: nur, was es noch gibt
     v.execute(f"INSERT OR REPLACE INTO {tabelle} ({','.join(werte)}) VALUES ({','.join('?' * len(werte))})",

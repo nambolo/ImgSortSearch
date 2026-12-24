@@ -285,8 +285,8 @@ async function status() {
       if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
     // In einem zweiten Fenster aussortiert oder zurückgelegt: die Suche zeigte sonst weiter Bilder, die es nicht mehr gibt
-    const andereZahl = !i.laeuft && !S.indexLief && S.gesamtStand !== undefined && s.gesamt !== S.gesamtStand;
-    if (andereZahl) trefferAuffrischen().catch(() => {});
+    const andereZahl = s.gesamt !== S.gesamtStand;
+    if (!i.laeuft && !S.indexLief && S.gesamtStand !== undefined && s.gesamt !== S.gesamtStand) trefferAuffrischen().catch(() => {});
     S.gesamtStand = s.gesamt;
     if (S.indexLief && !i.laeuft) {
       sortierVorschauVeraltet(1, "lief der Index");
@@ -886,8 +886,8 @@ function zeigeAusfuehrlich(a) {
 }
 async function langSpeichern() {
   try {
-    S.einst = await einstSenden({ beschreibung: { ausfuehrlich: {
-      aktiv: $("#e-lang").checked, modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } } });
+    grundlagenSetzen(await einstSenden({ beschreibung: { ausfuehrlich: {
+      aktiv: $("#e-lang").checked, modell: $("#e-lang-modell").value, stufe: $("#e-lang-stufe").value } } }));
     $("#e-lang-box").hidden = !$("#e-lang").checked;
     status();
     modelleZeigen();
@@ -897,8 +897,8 @@ async function langSpeichern() {
 async function drosselSpeichern() {
   $("#e-drossel-box").hidden = !$("#e-drossel").checked;
   try {
-    S.einst = await einstSenden({ drosselung: {
-      aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value } });
+    grundlagenSetzen(await einstSenden({ drosselung: {
+      aktiv: $("#e-drossel").checked, stufe: $("#e-drossel-stufe").value } }));
   } catch (e) { drosselFelder(); toast(e.message, true); }
 }
 $("#e-drossel").onchange = drosselSpeichern;
@@ -3263,7 +3263,10 @@ function einstSenden(daten) {
   einstAenderung();
 }));
 function zeitKategorien(arbeit, freizeit) {
-  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("");
+  // Entfernt oder auf „zusätzlich“ gestellt: trotzdem gewählt lassen. Mit „nichts“ im Feld löschte das nächste
+  // „Speichern“ die Regel, auch wenn es die Kategorie inzwischen wieder gab
+  const opt = (wert) => `<option value="">nichts</option>` + S.kategorien.map((k) => `<option ${k === wert ? "selected" : ""}>${esc(k)}</option>`).join("")
+    + (wert && !S.kategorien.includes(wert) ? `<option value="${esc(wert)}" selected>${esc(wert)} (keine Hauptkategorie)</option>` : "");
   $("#e-az-kat").innerHTML = opt(arbeit);
   $("#e-fz-kat").innerHTML = opt(freizeit);
 }
@@ -3289,7 +3292,7 @@ async function einstellungenOeffnen() {
   const alt = S.einst;
   let neu;
   try { neu = await api("/api/einstellungen"); } catch { return; }  // dann gilt der bekannte Stand
-  if (S.einst !== alt || einstGeaendert || einstOffen || JSON.stringify(neu) === JSON.stringify(alt)) return;
+  if (S.einst !== alt || einstOffen || JSON.stringify(neu) === JSON.stringify(alt)) return;
   grundlagenSetzen(neu);
   S.detailVeraltet = true;  // kleine Karte beim Bild
   if ($("#ansicht-einstellungen").classList.contains("aktiv")) ladeEinstellungen();
@@ -3330,8 +3333,9 @@ function ladeEinstellungen() {
   if (einstOffen) einstNachladen = true;
   if (einstGeaendert) {
     if (!einstOffen) { langFelder(); drosselFelder(); }  // werden sofort gespeichert, sind also nie „ungespeichert“
-    // Eingaben behalten; die Kategorien können sich unter „Themen“ inzwischen geändert haben
+    // Eingaben behalten; Kategorien (unter „Themen“) und Bilder-Ordner (im anderen Fenster) können sich geändert haben
     zeitKategorien($("#e-az-kat").value, $("#e-fz-kat").value);
+    quellenStand();
     zeichneQuellen();
     kartenSpeicher();
     return;
@@ -3499,7 +3503,7 @@ async function quelleEntfernen(pfad) {
       ausIndex = w === true;
     }
     const erg = await einstReihe(() => api("/api/quellen/entfernen", { json: { pfad, aus_index: ausIndex } }));
-    S.einst = erg.einstellungen;
+    grundlagenSetzen(erg.einstellungen);
     quellenStand();
     if (S.nachholen) await nachholenLaden().catch(() => {});  // zählte die Bilder dieses Ordners noch mit
     await status();
@@ -3515,10 +3519,10 @@ async function quellenSpeichern(neu) {
   try {
     // an die gespeicherte Liste anhängen, nicht die angezeigte schicken: im anderen Fenster hinzugefügte Ordner
     // fielen sonst heraus, dort entfernte kämen zurück
-    S.einst = await einstReihe(async () => {
+    grundlagenSetzen(await einstReihe(async () => {
       const da = await api("/api/einstellungen");
       return da.quellen.includes(neu) ? da : api("/api/einstellungen", { json: { quellen: [...da.quellen, neu] } });
-    });
+    }));
     quellenOffen.delete(neu);
     quellenStand();
     await status();
@@ -3572,7 +3576,7 @@ $("#e-speichern").onclick = async () => {
     const alt = S.einst;
     // ohne die Bilder-Ordner: die sind schon gespeichert. Der Unterschied wird erst beim Senden bestimmt: bis dahin
     // kann ein vorheriges Speichern fertig geworden sein
-    S.einst = await einstSenden(() => (einstBasis ? einstUnterschied(werte, einstBasis) : werte));
+    grundlagenSetzen(await einstSenden(() => (einstBasis ? einstUnterschied(werte, einstBasis) : werte)));
     einstBasis = werte;
     if (nr === einstNr) einstGeaendert = false;
     if (JSON.stringify(S.einst.karte) !== karteAlt) S.detailVeraltet = true;  // kleine Karte beim Bild
@@ -3610,6 +3614,8 @@ async function ladeGrundlagen() {
   grundlagenSetzen(await api("/api/einstellungen"));
   grundlagenFertig();
 }
+// Jede Antwort mit den Einstellungen hierüber übernehmen, nie nur S.einst setzen: im anderen Fenster angelegte
+// Kategorien fehlten hier sonst bis zum Neuladen
 function grundlagenSetzen(einst) {
   S.einst = einst;
   // Hauptkategorien: genau eine pro Bild (Ordner beim Sortieren). Zusatzkategorien: beliebig viele pro Bild.
