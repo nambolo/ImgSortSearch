@@ -573,8 +573,8 @@ def bereinigen(db: Datenbank, weg_ids: list[int], behalten_ids: set[int], art: s
                     bytes_ += groesse
                     for x in begleiter:
                         try:
+                            schreibe({"op": "papierkorb", "quelle": str(x), "ziel": str(x)})  # vorher, wie beim Bild
                             papierkorb.hineinlegen(x)
-                            schreibe({"op": "papierkorb", "quelle": str(x), "ziel": str(x)})
                         except ProtokollFehler:
                             raise
                         except OSError as ex:

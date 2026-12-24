@@ -31,7 +31,8 @@ def zusatz_kategorien(e: dict) -> list[str]:
     return [k["name"] for k in e.get("kategorien", []) if k.get("zusatz")]
 
 def thema_prompt(t: dict) -> str:
-    return f"ein Foto: {t.get('prompt') or t['name']}"
+    # nur Leerzeichen in der Beschreibung heißt: keine
+    return f"ein Foto: {t['prompt'] if (t.get('prompt') or '').strip() else t['name']}"
 
 
 class Themen:

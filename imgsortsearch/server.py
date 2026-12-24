@@ -37,6 +37,9 @@ STATIC = Path(__file__).with_name("static")
 KAT = "COALESCE(kategorie_manuell, kategorie_auto, 'Unklar')"
 
 
+_FOTOS_VON = re.compile(r"^\s*(?:alle\s+)?(?:fotos?|bild(?:er)?)\s+(?:von|vom|mit|aus)\s+(?=\w)", re.IGNORECASE)
+
+
 class Zustand:
     def __init__(self):
         self.e = Einstellungen()
@@ -576,6 +579,8 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                offset: int = 0, limit: int = 200, art: str = "beides", ort: str = "", bereich: str = ""):
         # "Anna,Ben" und "Strand;Meer" ohne Leerzeichen sind zwei Begriffe, "12,50" ist einer
         q = re.sub(r"(?<!\d)[,;](?=\S)|[,;](?=[^\s\d])", lambda m: m[0] + " ", q)
+        # "Fotos von Anna" fand nur Bilder, bei denen auch "Fotos" im Pfad oder Text steht
+        q = _FOTOS_VON.sub("", q)
         wo, par = bedingungen(kategorie, jahr, kamera, person, thema, nur_manuell, ort, bereich)
         erlaubt = _filter_ids(wo, par) if aehnlich_zu or q.strip() else None
 
@@ -1816,6 +1821,20 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         except sqlite3.Error:  # Index beschädigt: das Programm muss trotzdem starten
             log.exception("Leere Läufe nicht ausgetragen")
 
+    def _aussortierte_austragen(datei: Path) -> None:
+        """Endete das Programm mitten im Aussortieren, standen die schon aussortierten Bilder bis zum nächsten Indexlauf
+        weiter in der Suche und ließen sich nicht öffnen. Nur Bilder, deren Einträge für Rückgängig aufgehoben sind."""
+        try:
+            gemerkt = ausgetragen.gemerkte(ausgetragen.datei_zu(datei))
+            ids = [gemerkt[p] for p in absturz.ausgeraeumt(datei) if p in gemerkt] if gemerkt else []
+            pfade = _pfade_von(ids)
+            weg = [i for p, i in gemerkt.items() if pfade.get(i) == p]
+        except (sqlite3.Error, OSError):
+            log.exception("Aussortierte Bilder von %s nicht ausgetragen", datei.name)
+            return
+        if weg:
+            bilder_entfernen(z.db, weg)
+
     def _absturz_nachholen(datei: Path) -> None:
         if not absturz.reparieren(datei):
             return
@@ -1834,6 +1853,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
             _pfade_aktualisieren(absturz.pfad_aenderungen(
                 datei, {r["id"]: r["pfad"] for r in z.db.abfrage("SELECT id, pfad FROM bilder")}))
             _dubletten_umziehen()
+            _aussortierte_austragen(datei)
             if sortieren._schon_zurueck(datei):
                 _index_zuruecklegen(datei)
             if lauf and lauf["rueckgaengig"]:
@@ -2478,6 +2498,7 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
         prot = protokolle_ordner / f"gerettet-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
         gerettet, fehler = [], []
         eintrag = vorhaben = None
+        fertig = False
         try:
             vorhaben = sortieren.Vorhaben(prot)
             pfade = _pfade_von(ids)
@@ -2523,14 +2544,17 @@ def erstelle_app(z: Zustand | None = None) -> FastAPI:
                 with z.db.verbindung() as v:
                     v.execute("UPDATE protokolle SET beschreibung=? WHERE id=?",
                               (f"Kaputte Bilder gerettet (Kopien), {_dateien(len(gerettet))}", eintrag))
+            fertig = True
         finally:
-            if eintrag is None:
+            if not gerettet:
                 try:
                     prot.unlink(missing_ok=True)
                 except OSError:
                     pass
-            if vorhaben:
+            if vorhaben and (fertig or not gerettet):
                 vorhaben.fertig()
+            elif vorhaben:  # Kopie da, aber nicht unter „Bisherige Läufe“ (Index gesperrt): beim nächsten Start nachholen
+                vorhaben.schliessen()
         return {"gerettet": gerettet, "fehler": fehler[:100], "fehler_anzahl": len(fehler)}
 
     @app.post("/api/dateipruefung/in-ordnung")

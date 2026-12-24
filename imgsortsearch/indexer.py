@@ -446,7 +446,8 @@ def _alle_neu_einordnen(db: Datenbank, e: Einstellungen, modelle_: Modelle, nur:
             updates.append((tags, z_auto, d["id"]))
     with db.verbindung() as v:
         v.executemany("UPDATE bilder SET tags=?, zusatz_auto=? WHERE id=?", updates)
-    db.suchtext_aktualisieren_viele(tags_neu)  # nur wo sich die Schlagwörter geändert haben
+        # nur wo sich die Schlagwörter geändert haben; in derselben Verbindung, siehe Datenbank.suchtext_aktualisieren_viele
+        db.suchtext_aktualisieren_viele(tags_neu)
     zusatz_neu = db.zusatz_aktualisieren(zusatz, nur)
     suchtext_neu: dict[int, str] = {}
     if (updates or zusatz_neu) and any("beschreibung_enthaelt" in r for r in e.get("regeln") or []):
@@ -798,18 +799,25 @@ class Indexer:
     def _zielordner_durchsuchen(self, bekannt: dict, erreichbar: list[str], gefunden: list, unlesbar: list) -> list[str]:
         """In einen Zielordner außerhalb der Bilder-Ordner einsortierte Bilder stehen weiter im Index. Diesen Ordner sah
         sich kein Lauf an: dort im Explorer gelöschte Bilder blieben für immer in der Suche, verschobene waren nicht mehr
-        zu öffnen, geänderte wurden nie neu eingelesen. Liefert [Zielordner], wenn er durchsucht wurde."""
-        ziel = str((self.e.get("sortieren") or {}).get("ziel") or "").strip()
-        if not ziel or not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
-            return []
-        ziel = str(Path(ziel))
-        if ziel in erreichbar or _unter(ziel, erreichbar) or not any(
-                _unter(p, [ziel]) and not _unter(p, self._quellen_stand) for p in bekannt):
-            return []
+        zu öffnen, geänderte wurden nie neu eingelesen. Dasselbe gilt für Zielordner von früher, nachdem ein anderer
+        gewählt wurde. Liefert die durchsuchten Zielordner."""
+        ziele = [(self.e.get("sortieren") or {}).get("ziel")] + list(self.e.get("fruehere_ziele") or [])
+        ziele = list(dict.fromkeys(str(Path(z)) for z in (str(z or "").strip() for z in ziele) if z))
+        draussen = [p for p in bekannt if not _unter(p, self._quellen_stand)] if ziele else []
         schon = {os.path.normcase(str(t[0])) for t in gefunden}
-        gefunden += [t for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar)
-                     if os.path.normcase(str(t[0])) not in schon and not _unter(str(t[0]), self._quellen_stand)]
-        return [ziel]
+        durchsucht: list[str] = []
+        for ziel in ziele:
+            if not os.path.isdir(ziel):  # nicht angeschlossen: nichts austragen
+                continue
+            if ziel in erreichbar or _unter(ziel, erreichbar) or not any(_unter(p, [ziel]) for p in draussen):
+                continue
+            for t in metadata.finde_bilder_mit_stat(Path(ziel), unlesbar=unlesbar):
+                p = os.path.normcase(str(t[0]))
+                if p not in schon and not _unter(str(t[0]), self._quellen_stand):
+                    schon.add(p)  # Zielordner können ineinander liegen
+                    gefunden.append(t)
+            durchsucht.append(ziel)
+        return durchsucht
 
     def _verschobene_finden(self, bekannt: dict, weg: set[int], gefunden: list) -> set[int]:
         """Im Explorer verschobene Dateien oder umbenannte Ordner: am alten Platz weg, am neuen eine Datei mit
@@ -839,9 +847,9 @@ class Indexer:
         umzug = [(bekannt[a][0], a, n) for a, n in paare]
         with self.db.verbindung() as v:
             v.executemany("UPDATE bilder SET pfad=? WHERE id=?", [(n, i) for i, _, n in umzug])
+            self.db.suchtext_aktualisieren_viele(i for i, _, _ in umzug)  # enthält den Ordner
         for a, n in paare:
             bekannt[n] = bekannt.pop(a)
-        self.db.suchtext_aktualisieren_viele(i for i, _, _ in umzug)  # enthält den Ordner
         log.info("%d verschobene Dateien wiedererkannt, z. B. %s -> %s", len(umzug), umzug[0][1], umzug[0][2])
         for cb in self.nach_umzug:
             cb(umzug)
@@ -970,7 +978,7 @@ class Indexer:
                     neu.append((", ".join(sorted(set(gut))), r["id"]))
             with self.db.verbindung() as v:
                 v.executemany("UPDATE bilder SET schlagwoerter=? WHERE id=?", neu)
-        self.db.suchtext_aktualisieren_viele(i for _, i in neu)
+                self.db.suchtext_aktualisieren_viele(i for _, i in neu)
         self.db.meta_setzen("schlagwort_umlaute", "1")
 
     def _raw_drehung_nachholen(self) -> None:
@@ -1086,12 +1094,12 @@ class Indexer:
                     if ist_beschaedigt(ex):  # liegt nicht am Bild: merken, der nächste Start behebt es
                         raise
                     self._fehler(f"Metadaten {info.pfad.name}: {ex}")
+            # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
+            # während der Analyse läuft, und auch Dateien, die sich nicht analysieren lassen
+            pfade = [str(i.pfad) for i in infos]
+            self.db.suchtext_aktualisieren_viele(r["id"] for r in self.db.abfrage(
+                f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(pfade))})", pfade))
         self.db.clip_vergessen()  # geänderte Dateien verlieren ihren Bildvektor
-        # Suchtext (Dateiname, Ordner, Kamera) gleich anlegen: so findet die Suche neue Bilder schon
-        # während der Analyse läuft, und auch Dateien, die sich nicht analysieren lassen
-        pfade = [str(i.pfad) for i in infos]
-        self.db.suchtext_aktualisieren_viele(r["id"] for r in self.db.abfrage(
-            f"SELECT id FROM bilder WHERE pfad IN ({','.join('?' * len(pfade))})", pfade))
 
     # ---------------------------------------------------------- Schritt 2
 
@@ -1400,6 +1408,7 @@ class Indexer:
                 for (z, _), (de, en) in ergebnisse:
                     v.execute("UPDATE bilder SET beschreibung=?, beschreibung_en=?, "
                               "schritt_beschreibung=1 WHERE id=?", (de, en, z["id"]))
+                self.db.suchtext_aktualisieren_viele(z["id"] for (z, _), _ in ergebnisse)
             self._als_erledigt("schritt_beschreibung", folge.erfolg())
 
     def _schritt_aussetzen(self, schritt: str, name: str) -> None:
@@ -1453,6 +1462,7 @@ class Indexer:
                 # Inzwischen auf "alle" umgestellt: das Bild wurde nur übersprungen und soll noch gelesen werden
                 if lohnt or e["ocr"]["modus"] == modus:
                     v.execute("UPDATE bilder SET ocr_text=?, schritt_ocr=1 WHERE id=?", (text, z["id"]))
+                    self.db.suchtext_aktualisieren(z["id"])
 
     def _text_lesen(self, ocr, pfad: Path, img) -> str:
         if img.height > modelle.LANG_AB * img.width and hasattr(ocr, "lesen_lang"):
@@ -1566,7 +1576,7 @@ class Indexer:
                         v.execute("UPDATE bilder SET beschreibung_lang=?, beschreibung_lang_en=?, "
                                   "beschreibung_lang_vek=?, beschreibung_lang_modell=?, schritt_lang=1 WHERE id=?",
                                   (de, en, vek, kennung, z["id"]))
-                    self.db.suchtext_aktualisieren(z["id"])
+                        self.db.suchtext_aktualisieren(z["id"])
                     erledigt += 1
                 if folge.aus:  # Modell läuft gar nicht: nicht 10.000 Bilder lang probieren
                     self._ausgesetzt.add("lang")
@@ -1642,6 +1652,8 @@ class Indexer:
                                   [(gid, pid) for pid in abgelehnt.get(alt["id"], [])])
             v.execute("UPDATE bilder SET schritt_gesichter=1, anzahl_gesichter=? WHERE id=?",
                       (sum(1 for g, a in zip(gef, vorgaenger) if not (a and a["ignoriert"])), bild_id))
+            if alte:  # Personennamen stehen im Suchtext
+                self.db.suchtext_aktualisieren(bild_id)
         # auch unter den neuen Nummern: SQLite vergibt sie neu, und ein liegen gebliebener Ausschnitt (Datei war
         # beim Löschen gerade offen) zeigte sonst dauerhaft ein fremdes Gesicht
         caches_entfernen(gesicht_ids=[a["id"] for a in alte] + neue)
@@ -1702,16 +1714,19 @@ def text_suche_bedingung(begriffe: str) -> tuple[str, list]:
     woerter = [w for w, _ in paare if w]
     # einzelne Zeichen zwischen Wörtern ("Rechnung & Angebot", "Rom - Neapel") sind kein Suchbegriff
     woerter = [w for w in woerter if any(c.isalnum() for c in w)] or woerter
+    # "Strand auf Kreta" fand kein Foto von dort, in dessen Texten nicht zufällig auch "auf" vorkam
+    woerter = [w for w in woerter if w not in personen.FUELLWOERTER] or woerter
     # sehr langer eingefügter Text: SQLite nimmt höchstens 1000 verknüpfte Bedingungen
     woerter = list(dict.fromkeys(woerter))[:200]
     if not woerter:
         return ("0=1" if (begriffe or "").strip() else "1=1"), []  # nur Satzzeichen: nichts finden
-    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen
+    # _ und % sind in LIKE Platzhalter, in Dateinamen (IMG_2023) aber normale Zeichen. * ist wie im Explorer einer
+    # ("IMG_01*", "*.png"): als Zeichen gesucht fand es nie etwas
     bed, par = [], []
     for w in woerter:
         formen = list(dict.fromkeys((w, andere[w] or w)))
         bed.append("(" + " OR ".join("suchtext LIKE ? ESCAPE '\\'" for _ in formen) + ")")
-        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for f in formen]
+        par += ["%" + f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%") + "%" for f in formen]
     return " AND ".join(bed), par
 
 

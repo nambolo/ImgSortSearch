@@ -114,6 +114,27 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None, zeit: float | None
     pfad = Path(pfad)
     if pfad.exists():
         return False
+    info = _suchen(pfad, ordner, zeit, {} if merker is None else merker)
+    if info is None:
+        return False
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(info.with_name("$R" + info.name[2:])), str(pfad))
+    info.unlink(missing_ok=True)
+    return True
+
+
+def noch_drin(pfad: Path, zeit: float | None = None, merker: dict | None = None) -> bool:
+    """Liegt die Datei noch im Papierkorb? Im Zweifel (nicht lesbar) ja."""
+    if not verfuegbar():
+        return True
+    try:
+        return _suchen(Path(pfad), None, zeit, {} if merker is None else merker) is not None
+    except OSError:
+        return True
+
+
+def _suchen(pfad: Path, ordner: list[Path] | None, zeit: float | None, merker: dict) -> Path | None:
+    """$I-Datei zu der Datei, die zuletzt (oder zur Zeit ``zeit``) von ``pfad`` gelöscht wurde, siehe herausholen."""
     # hineinlegen übergibt Windows den aufgelösten Pfad; liegt der Bilder-Ordner hinter einer Verknüpfung
     # (Junction, subst-Laufwerk), steht im Papierkorb also nicht der Pfad aus dem Index
     pfade = [pfad]
@@ -121,7 +142,6 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None, zeit: float | None
         pfade.append(pfad.resolve())
     except OSError:
         pass
-    merker = {} if merker is None else merker
     if ordner is None:
         ordner = []
         for lw in dict.fromkeys(os.path.splitdrive(str(p))[0].upper() for p in pfade):
@@ -141,12 +161,6 @@ def herausholen(pfad: Path, ordner: list[Path] | None = None, zeit: float | None
     else:
         kandidaten.sort(key=lambda k: -k[0])
     for _zeit, info in kandidaten:
-        inhalt = info.with_name("$R" + info.name[2:])
-        if inhalt.exists():
-            break
-    else:
-        return False
-    pfad.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(inhalt), str(pfad))
-    info.unlink(missing_ok=True)
-    return True
+        if info.with_name("$R" + info.name[2:]).exists():
+            return info
+    return None
