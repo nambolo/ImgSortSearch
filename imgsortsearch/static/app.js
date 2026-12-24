@@ -285,7 +285,8 @@ async function status() {
       if (e.pfade_geaendert) aussortierAnsichtNeu();
     }
     // In einem zweiten Fenster aussortiert oder zurückgelegt: die Suche zeigte sonst weiter Bilder, die es nicht mehr gibt
-    if (!i.laeuft && !S.indexLief && S.gesamtStand !== undefined && s.gesamt !== S.gesamtStand) trefferAuffrischen().catch(() => {});
+    const andereZahl = !i.laeuft && !S.indexLief && S.gesamtStand !== undefined && s.gesamt !== S.gesamtStand;
+    if (andereZahl) trefferAuffrischen().catch(() => {});
     S.gesamtStand = s.gesamt;
     if (S.indexLief && !i.laeuft) {
       sortierVorschauVeraltet(1, "lief der Index");
@@ -316,8 +317,8 @@ async function status() {
     if (S.laeufe !== undefined && s.laeufe !== S.laeufe) {
       if ($("#ansicht-sortieren").classList.contains("aktiv")) ladeProtokolle().catch(() => {});
       aussortierAnsichtNeu();
-      // fertig: auch das Suchergebnis, in einem zweiten Fenster blieben aussortierte Bilder sonst darin stehen
-      if (!sortLaeuft && !s.laeufe.split("-")[3]) ergebnisNeu();
+      // fertig: auch das Suchergebnis (umbenannt oder verschoben: gleiche Zahl, aber neue Pfade)
+      if (!andereZahl && !sortLaeuft && !s.laeufe.split("-")[3]) ergebnisNeu();
     }
     S.laeufe = s.laeufe;
     if (sortierVorschauStand !== null && s.laeufe !== sortierVorschauLaeufe) {
