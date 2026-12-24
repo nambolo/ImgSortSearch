@@ -343,7 +343,14 @@ def _neu_gruppieren(db: Datenbank, s: dict, nur_wenn_geaendert: bool) -> dict:
     abgelehnt = _abgelehnt(db)
     index_von = {int(g): i for i, g in enumerate(d["id"])}
 
-    bleibende = {z["id"] for z in db.abfrage("SELECT id FROM personen WHERE fest=1 OR name IS NOT NULL")}
+    # Ausnahme: Von einer unbenannten Gruppe ist nach "Nicht diese Person" nur ein Bild ohne Bestätigung übrig. Die Liste
+    # zeigt sie nicht mehr (siehe personen_liste), das Gesicht bliebe dort für immer hängen und käme nie zu seiner Person.
+    # Hat der Nutzer sie von jemandem unterschieden ("Keine davon"), bleibt sie: sonst käme das Gesicht doch dorthin.
+    bleibende = {z["id"] for z in db.abfrage(
+        "SELECT id FROM personen p WHERE name IS NOT NULL OR (fest=1 AND ("
+        "(SELECT COUNT(DISTINCT bild_id) FROM gesichter g WHERE g.person_id=p.id AND g.ignoriert=0)<>1 "
+        "OR EXISTS (SELECT 1 FROM gesichter g WHERE g.person_id=p.id AND g.person_fest=1) "
+        "OR EXISTS (SELECT 1 FROM personen_verschieden v WHERE v.a=p.id OR v.b=p.id)))")}
     # 1./2. unbearbeitete Gruppen auflösen, bearbeitete bereinigen
     for i in np.where(~fest & (person > 0))[0]:
         if int(person[i]) not in bleibende:
@@ -774,8 +781,9 @@ def zuweisen(db: Datenbank, gesicht_ids: list[int], person_id: int | None = None
 
 # ------------------------------------------------------------------ Suche
 
-# Verbindungswörter neben Namen ("Anna und Ben", "Anna am Strand"): weder Name noch Suchbegriff
-FUELLWOERTER = {"und", "mit", "am", "im", "in", "an", "auf", "bei", "beim"}
+# Verbindungswörter neben anderen Wörtern ("Anna und Ben", "Strand auf Kreta"): weder Name noch Suchbegriff
+FUELLWOERTER = {"und", "mit", "am", "im", "in", "an", "auf", "bei", "beim", "aus", "von", "vom", "zu", "zum", "zur",
+                "der", "die", "das", "den", "dem", "des", "ein", "eine", "einem", "einen", "einer"}
 
 
 _NAMEN_TRENNER = re.compile(r"[-+&/]")
@@ -822,7 +830,12 @@ def _namen_woerter(db: Datenbank, anfrage: str):
     for n in sorted(namen):
         schreibweisen.setdefault(ohne_umlaut_e(n), n)
     woerter = [w if w in namen else schreibweisen.get(ohne_umlaut_e(w), w) for w in woerter]
-    woerter = [w for w in woerter if w in namen or (w not in FUELLWOERTER and any(c.isalnum() for c in w))]
+    woerter = [w for w in woerter if w in namen or any(c.isalnum() for c in w)]
+    # Füllwörter weglassen, außer jemand heißt so oder sie gehören zu einem gesuchten Namen: gab es eine Ursula von der
+    # Leyen, meinte "Dieter von Kreta" sonst auch sie. Allein steht "die" wohl am Anfang von "Dieter"
+    behalten = {n[0] for _, n in personen if n}
+    behalten.update(n for _, name in personen if any(w in name and w not in FUELLWOERTER for w in woerter) for n in name)
+    woerter = [w for w in woerter if w in behalten or w not in FUELLWOERTER] or woerter
     if not woerter:
         return [], {}, "", False
     # Wörter, die bei irgendeiner Person ein ganzer Name sind: "Jan" meint dann Jan, nicht auch Jana und Janine
@@ -846,6 +859,8 @@ def _namen_woerter(db: Datenbank, anfrage: str):
             treffer.append(pid)
             for i in passend:
                 je_wort.setdefault(i, set()).add(pid)
+    if not treffer and FUELLWOERTER.issuperset(woerter):
+        return [], {}, "", False
     rest = " ".join(w for i, w in enumerate(woerter) if i not in je_wort)
     return treffer, je_wort, rest, len(exakt) == len(woerter)
 

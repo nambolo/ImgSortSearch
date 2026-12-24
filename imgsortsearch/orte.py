@@ -24,6 +24,7 @@ import numpy as np
 from . import __version__
 from .datenbank import Datenbank
 from .einstellungen import daten_ordner
+from .klassifizierung import abstand_m
 
 log = logging.getLogger(__name__)
 ORTE_ORDNER = Path(__file__).with_name("orte")
@@ -39,8 +40,9 @@ BENUTZER_KENNUNG = f"ImgSortSearch/{__version__} (+https://github.com/nambolo/im
 
 # erhöhen, wenn sich die Ortssuche ändert: dann werden die Orte aller Bilder einmal neu bestimmt (2: Bezirke wie "Lyon 03"
 # zählen zu ihrer Stadt; 3: Stadt nur im selben Land, gebräuchliche Namen für Länder und Regionen; 4: deutsche Namen
-# weiterer Städte; 5: Stadtstaaten und Stadtteile wie Manhattan zählen zu ihrer Stadt, deutsche Regionsnamen)
-ORTE_STAND = "5"
+# weiterer Städte; 5: Stadtstaaten und Stadtteile wie Manhattan zählen zu ihrer Stadt, deutsche Regionsnamen; 6: weitere
+# Stadtteile wie Porz, Mestre und Venice Beach, Istanbul, Bangkok ... als Ganzes)
+ORTE_STAND = "6"
 
 # Die Liste nennt Länder amtlich ("Korea, Republik", "Russische Föderation"): "Südkorea" und "Russland" fanden nichts, und
 # die Karte, die das Land hinter dem letzten Komma liest, zeigte "Republik"
@@ -153,12 +155,43 @@ TEIL_VON = {
         "Manhattan", "Brooklyn", "Queens", "The Bronx", "Staten Island", "Bayside", "Briarwood", "Coney Island", "Fordham",
         "Jamaica", "Kings Bridge", "Parkchester", "Queens Village", "South Ozone Park", "Wakefield", "Washington Heights")},
     **{(n, "US", "NV"): ("Las Vegas", "US") for n in ("Enterprise", "Paradise", "Spring Valley", "Sunrise Manor")},
-    **{(n, "CA", "08"): ("Toronto", "CA") for n in ("Etobicoke", "Woburn")}, ("Old City", "PS", "WE"): ("Jerusalem", "IL")}
+    **{(n, "CA", "08"): ("Toronto", "CA") for n in ("Etobicoke", "Woburn")}, ("Old City", "PS", "WE"): ("Jerusalem", "IL"),
+    # Fotos aus Köln-Porz, Venedig-Mestre oder vom Flughafen Tokio-Haneda fehlten im Ortsfilter bei Köln, Venedig und Tokio
+    **{(n, "DE", "07"): ("Köln", "DE") for n in ("Porz am Rhein", "Rodenkirchen", "Wahn-Heide")},
+    ("Rheinhausen", "DE", "07"): ("Duisburg", "DE"), ("Wattenscheid", "DE", "07"): ("Bochum", "DE"),
+    ("Mestre", "IT", "20"): ("Venedig", "IT"),
+    **{(n, "IT", "07"): ("Rom", "IT") for n in ("Acilia-Castel Fusano-Ostia Antica", "Lido di Ostia")},
+    ("Quarto Oggiaro", "IT", "09"): ("Mailand", "IT"), ("Juan-les-Pins", "FR", "93"): ("Antibes", "FR"),
+    ("Praga Południe", "PL", "78"): ("Warschau", "PL"), ("Fordon", "PL", "73"): ("Bydgoszcz", "PL"),
+    ("Zemun", "RS", "SE"): ("Belgrad", "RS"), ("Petržalka", "SK", "02"): ("Bratislava", "SK"),
+    ("Kisela Voda", "MK", "F6"): ("Skopje", "MK"), ("East Helsinki", "FI", "01"): ("Helsinki", "FI"),
+    **{(n, "EE", "01"): ("Tallinn", "EE") for n in ("Haabersti", "Lasnamäe", "Mustamäe")},
+    ("Saltivka", "UA", "07"): ("Kharkiv", "UA"), ("Sykhiv", "UA", "15"): ("Lviv", "UA"),
+    ("Cheremushky", "UA", "17"): ("Odesa", "UA"),
+    ("Muratpaşa", "TR", "07"): ("Antalya", "TR"), ("Karşıyaka", "TR", "35"): ("Izmir", "TR"),
+    ("Nilüfer", "TR", "16"): ("Bursa", "TR"),
+    **{(n, "GB", "ENG"): ("London", "GB") for n in (
+        "Bexley", "Chingford", "Dagenham", "Enfield Town", "Feltham", "Harrow", "Hayes", "Hounslow", "Purley", "Romford",
+        "South Croydon", "Southall", "Sutton", "Uxbridge")},
+    ("Hove", "GB", "ENG"): ("Brighton", "GB"), ("Bletchley", "GB", "ENG"): ("Milton Keynes", "GB"),
+    **{(n, "US", "CA"): ("Los Angeles", "US") for n in ("Venice", "Wilmington")},
+    **{(n, "US", "FL"): ("Miami", "US") for n in ("Allapattah", "Flagami")},
+    ("Dorchester", "US", "MA"): ("Boston", "US"), ("Maryvale", "US", "AZ"): ("Phoenix", "US"),
+    **{(n, "CA", "10"): ("Québec", "CA") for n in ("Beauport", "Charlesbourg", "Sainte-Foy")},
+    **{(n, "CA", "08"): ("Ottawa", "CA") for n in ("Gloucester", "Nepean", "Orléans")},
+    **{(n, "JP", "40"): ("Tokio", "JP") for n in (
+        "Aoi", "Aoto", "Edogawe", "Funabori", "Haneda", "Hirai", "Horikiri", "Ichinoe", "Ikegami", "Kamata", "Kanamachi",
+        "Katsushika", "Mizue", "Rokuchō", "Takenotsuka", "Toneri", "Ōmorinaka", "Ōta")},
+    ("Soweto", "ZA", "06"): ("Johannesburg", "ZA"), ("Manukau City", "NZ", "E7"): ("Auckland", "NZ")}
+# weiter weg heißt nur zufällig so: Sutton gibt es in England mehrfach
+MAX_ABSTAND_TEIL_KM = 40
 # Stadtstaaten und Städte, die eine eigene Region sind ("Land.Region" oder "Land"): alles darin zählt zu ihnen. Fotos vom
 # Wannsee standen sonst unter Potsdam, und Singapur und Hongkong zerfielen in ihre Stadtteile
 STADT_REGION = {
-    "AT.09": "Wien", "CZ.52": "Prag", "DE.04": "Hamburg", "DE.16": "Berlin", "GI": "Gibraltar", "HK": "Hongkong",
-    "HU.05": "Budapest", "MC": "Monaco", "SG": "Singapur"}
+    "AE.03": "Dubai", "AT.09": "Wien", "CN.22": "Peking", "CN.23": "Shanghai", "CZ.52": "Prag", "DE.04": "Hamburg",
+    "DE.16": "Berlin", "GI": "Gibraltar", "HK": "Hongkong", "HU.05": "Budapest", "IN.07": "Delhi", "MC": "Monaco",
+    "MX.09": "Mexiko-Stadt", "MY.14": "Kuala Lumpur", "RU.48": "Moskau", "RU.66": "Sankt Petersburg", "SG": "Singapur",
+    "TH.40": "Bangkok", "TR.34": "Istanbul", "UA.12": "Kiew"}
 
 
 # ------------------------------------------------------------------ Ortsnamen
@@ -230,8 +263,11 @@ class Ortsliste:
         for i, (name, cc) in enumerate(roh):
             stadt = STADT_REGION.get(cc) or STADT_REGION.get(f"{cc}.{self.region[i]}")
             ziel = (stadt, cc) if stadt else TEIL_VON.get((name, cc, self.region[i]))
-            if ziel is not None and groesster[ziel] != i:
-                erg[i] = groesster[ziel]
+            if ziel is None or groesster[ziel] == i:
+                continue
+            z = groesster[ziel]
+            if stadt or abstand_m(self.lat[i], self.lon[i], self.lat[z], self.lon[z]) <= MAX_ABSTAND_TEIL_KM * 1000:
+                erg[i] = z
         return erg
 
     def _naechster(self, lat: float, lon: float, max_km: float, nur_staedte: bool = False,
